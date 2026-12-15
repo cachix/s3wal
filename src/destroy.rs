@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chroma_storage::{DeleteOptions, GetOptions, Storage, StorageError};
+use crate::storage::{Storage, StorageError};
 
 use crate::cursors::CursorStore;
 use crate::interfaces::{FragmentPointer, ManifestPublisher};
@@ -55,10 +55,7 @@ async fn destroy_garbage(storage: &Arc<Storage>, prefix: &str) -> Result<(), Err
 async fn destroy_dangling_snapshots(storage: &Arc<Storage>, prefix: &str) -> Result<(), Error> {
     loop {
         let possible_snapshots = match storage
-            .list_prefix(
-                &format!("{}/{}", prefix, snapshot_prefix()),
-                GetOptions::default(),
-            )
+            .list_prefix(&format!("{}/{}", prefix, snapshot_prefix()))
             .await
             .map_err(Arc::new)
         {
@@ -91,10 +88,10 @@ async fn destroy_dangling_snapshots(storage: &Arc<Storage>, prefix: &str) -> Res
 async fn destroy_dangling_fragments(storage: &Arc<Storage>, prefix: &str) -> Result<(), Error> {
     loop {
         let possible_fragments = match storage
-            .list_prefix(
-                &format!("{}/{}", prefix, FRAGMENT_PREFIX_WITH_TRAILING_SLASH),
-                GetOptions::default(),
-            )
+            .list_prefix(&format!(
+                "{}/{}",
+                prefix, FRAGMENT_PREFIX_WITH_TRAILING_SLASH
+            ))
             .await
             .map_err(Arc::new)
         {
@@ -133,7 +130,7 @@ async fn delete_file(
     relative_path: &str,
 ) -> Result<(), Error> {
     let path = format!("{}/{}", prefix, relative_path);
-    match storage.delete(&path, DeleteOptions::default()).await {
+    match storage.delete(&path).await {
         Ok(()) => Ok(()),
         Err(err) => match err {
             StorageError::NotFound { path: _, source: _ } => Ok(()),
@@ -142,7 +139,7 @@ async fn delete_file(
     }
 }
 
-/// Destroys a wal3 log under the assumption that there are no concurrent writers.
+/// Destroys a s3wal log under the assumption that there are no concurrent writers.
 pub async fn destroy<P: FragmentPointer>(
     storage: Arc<Storage>,
     prefix: &str,
@@ -163,10 +160,7 @@ pub async fn destroy<P: FragmentPointer>(
     destroy_dangling_snapshots(&storage, prefix).await?;
     destroy_dangling_fragments(&storage, prefix).await?;
     manifest_publisher.destroy().await?;
-    let possible_files = storage
-        .list_prefix(prefix, GetOptions::default())
-        .await
-        .map_err(Arc::new)?;
+    let possible_files = storage.list_prefix(prefix).await.map_err(Arc::new)?;
     if possible_files.is_empty() {
         Ok(())
     } else {

@@ -1,27 +1,25 @@
-//! Exercise the production S3 client and wal3 refresh path over HTTP, without Tilt.
+//! Exercise the production S3 client and s3wal refresh path over HTTP.
 //! This controls responses and counts wire requests; it does not emulate all of S3.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use chroma_config::{registry::Registry, Configurable};
-use chroma_storage::config::{S3CredentialsConfig, S3StorageConfig, StorageConfig};
-use chroma_storage::{ETag, Storage, StorageError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
-use wal3::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
-use wal3::{
+use object_store::{aws::AmazonS3Builder, ClientOptions, RetryConfig};
+use s3wal::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
+use s3wal::storage::{ETag, Storage, StorageError};
+use s3wal::{
     create_s3_factories, Error, LogReader, LogReaderOptions, LogWriterOptions, Manifest,
     ManifestAndWitness, ManifestRefresh, ManifestWitness,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
 
 #[derive(Clone, Debug)]
 struct Request {
     method: String,
     path: String,
     if_none_match: Option<String>,
-    sdk_request: Option<String>,
 }
 
 enum Response {
@@ -140,12 +138,6 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
                 key.eq_ignore_ascii_case("if-none-match")
                     .then(|| value.trim().to_string())
             }),
-        sdk_request: lines
-            .filter_map(|line| line.split_once(':'))
-            .find_map(|(key, value)| {
-                key.eq_ignore_ascii_case("amz-sdk-request")
-                    .then(|| value.trim().to_string())
-            }),
     };
     let (response, manifest, etag) = {
         let mut state = state.lock().unwrap();
@@ -194,27 +186,26 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(sdk_attempts: u32) -> Self {
+    async fn new(client_attempts: u32) -> Self {
         let endpoint = Endpoint::start().await;
-        let config = StorageConfig::S3(S3StorageConfig {
-            bucket: "test-bucket".to_string(),
-            credentials: S3CredentialsConfig::Explicit {
-                access_key_id: "test".to_string(),
-                secret_access_key: "test".to_string(),
-                session_token: None,
-                custom_endpoint: Some(endpoint.url.clone()),
-                region: "us-east-1".to_string(),
-            },
-            request_retry_count: sdk_attempts,
-            read_timeout_ms: 500,
-            request_timeout_ms: 5_000,
-            ..S3StorageConfig::default()
-        });
-        let storage = Arc::new(
-            Storage::try_from_config(&config, &Registry::new())
-                .await
-                .unwrap(),
-        );
+        let client = AmazonS3Builder::new()
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_access_key_id("test")
+            .with_secret_access_key("test")
+            .with_endpoint(&endpoint.url)
+            .with_client_options(
+                ClientOptions::new()
+                    .with_allow_http(true)
+                    .with_timeout(std::time::Duration::from_millis(500)),
+            )
+            .with_retry(RetryConfig {
+                max_retries: (client_attempts - 1) as usize,
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let storage = Arc::new(Storage::new(Arc::new(client)));
         let (fragments, manifests) = create_s3_factories(
             LogWriterOptions::default(),
             LogReaderOptions::default(),
@@ -343,7 +334,7 @@ async fn persistent_service_errors_propagate_after_bounded_retries() {
         (503, "SlowDown"),
     ] {
         let fixture = Fixture::new(1).await;
-        // Disable SDK retries to check wal3's initial attempt plus three retries.
+        // Disable client retries to check s3wal's initial attempt plus three retries.
         fixture
             .endpoint
             .enqueue((0..4).map(|_| Response::Error(status, code)));
@@ -352,7 +343,7 @@ async fn persistent_service_errors_propagate_after_bounded_retries() {
         };
         match status {
             403 => assert!(matches!(*error, StorageError::PermissionDenied { .. })),
-            503 => assert!(matches!(*error, StorageError::Backoff)),
+            412 => assert!(matches!(*error, StorageError::Precondition { .. })),
             _ => assert!(matches!(*error, StorageError::Generic { .. })),
         }
         fixture.endpoint.assert_conditional_gets(4, "\"first\"");
@@ -380,7 +371,7 @@ async fn transient_failures_retry_the_original_witness_and_return_fresh_state() 
 }
 
 #[tokio::test]
-async fn sdk_retry_preserves_the_conditional_header() {
+async fn client_retry_preserves_the_conditional_header() {
     let fixture = Fixture::new(2).await;
     let expected = fixture.endpoint.publish();
     fixture.endpoint.enqueue([Response::Error(503, "SlowDown")]);
@@ -389,17 +380,6 @@ async fn sdk_retry_preserves_the_conditional_header() {
         ManifestRefresh::Changed(Box::new(expected))
     );
     fixture.endpoint.assert_conditional_gets(2, "\"first\"");
-    let requests = fixture.endpoint.requests();
-    assert!(requests[0]
-        .sdk_request
-        .as_deref()
-        .unwrap()
-        .contains("attempt=1"));
-    assert!(requests[1]
-        .sdk_request
-        .as_deref()
-        .unwrap()
-        .contains("attempt=2"));
 }
 
 #[tokio::test]

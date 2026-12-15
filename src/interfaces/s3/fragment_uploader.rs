@@ -1,8 +1,8 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use chroma_storage::Storage;
-use chroma_types::Cmek;
+use crate::storage::Storage;
+use object_store::Attributes;
 
 use crate::interfaces::{FragmentUploader, UploadResult};
 use crate::{Error, FragmentSeqNo, LogPosition, LogWriterOptions, MarkDirty, StorageWrapper};
@@ -45,7 +45,7 @@ impl FragmentUploader<(FragmentSeqNo, LogPosition)> for S3FragmentUploader {
         &self,
         pointer: &(FragmentSeqNo, LogPosition),
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
         let messages_len = messages.len();
@@ -57,7 +57,7 @@ impl FragmentUploader<(FragmentSeqNo, LogPosition)> for S3FragmentUploader {
             pointer.0.into(),
             Some(pointer.1),
             messages,
-            cmek,
+            fragment_attributes,
             epoch_micros,
         );
         let fut2 = async {

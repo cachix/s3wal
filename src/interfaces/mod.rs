@@ -6,8 +6,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use setsum::Setsum;
 use tracing::Span;
 
-use chroma_storage::{ETag, Storage};
-use chroma_types::Cmek;
+use crate::storage::{ETag, Storage};
+use object_store::Attributes;
 
 use crate::{
     reader::Limits, AppendOptions, CursorWitness, Error, Fragment, FragmentIdentifier,
@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub mod batch_manager;
-pub mod repl;
+
 pub mod s3;
 
 pub use batch_manager::{BatchManager, FragmentPin};
@@ -93,16 +93,16 @@ pub trait FragmentManagerFactory {
 
 //////////////////////////////////// Fragment Upload Fault Injection ///////////////////////////////
 
-/// The label used by downstream services to target wal3 fragment uploads with fault injection.
-pub const FRAGMENT_UPLOAD_FAULT_LABEL: &str = "wal3.fragment_upload";
-/// The hard-coded fault labels used to target replicated wal3 fragment uploads by replica index.
+/// The label used by downstream services to target s3wal fragment uploads with fault injection.
+pub const FRAGMENT_UPLOAD_FAULT_LABEL: &str = "s3wal.fragment_upload";
+/// The hard-coded fault labels used to target replicated s3wal fragment uploads by replica index.
 pub const FRAGMENT_UPLOAD_REPLICA_FAULT_LABELS: [&str; 3] = [
-    "wal3.fragment_upload.0",
-    "wal3.fragment_upload.1",
-    "wal3.fragment_upload.2",
+    "s3wal.fragment_upload.0",
+    "s3wal.fragment_upload.1",
+    "s3wal.fragment_upload.2",
 ];
 
-/// Returns the fault label for a specific replicated wal3 fragment upload replica index.
+/// Returns the fault label for a specific replicated s3wal fragment upload replica index.
 pub fn fragment_upload_replica_fault_label(replica_idx: usize) -> Option<&'static str> {
     FRAGMENT_UPLOAD_REPLICA_FAULT_LABELS
         .get(replica_idx)
@@ -116,7 +116,7 @@ pub enum FragmentUploadFault {
     Delay(Duration),
 }
 
-/// Supplies optional upload faults to wal3 without coupling the crate to a specific registry.
+/// Supplies optional upload faults to s3wal without coupling the crate to a specific registry.
 pub trait FragmentUploadFaultInjector: Send + Sync + 'static {
     fn fault_for_upload(&self) -> Option<FragmentUploadFault>;
 
@@ -192,7 +192,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
         &self,
         pointer: &FP,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
         let fragment_identifier = pointer.identifier();
@@ -206,7 +206,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
                     fault_label = FRAGMENT_UPLOAD_FAULT_LABEL,
                     fragment_identifier = %fragment_identifier,
                     delay_seconds = delay.as_secs_f64(),
-                    "injecting wal3 upload delay fault"
+                    "injecting s3wal upload delay fault"
                 );
                 tokio::time::sleep(delay).await;
             }
@@ -214,17 +214,14 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
                 tracing::warn!(
                     fault_label = FRAGMENT_UPLOAD_FAULT_LABEL,
                     fragment_identifier = %fragment_identifier,
-                    "injecting wal3 upload unavailable fault"
+                    "injecting s3wal upload unavailable fault"
                 );
-                return Err(Error::TonicError(tonic::Status::unavailable(format!(
-                    "fault injected for {}",
-                    FRAGMENT_UPLOAD_FAULT_LABEL
-                ))));
+                return Err(Error::UploadUnavailable);
             }
             None => {}
         }
         self.inner
-            .upload_parquet(pointer, messages, cmek, epoch_micros)
+            .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
             .await
     }
 
@@ -317,18 +314,18 @@ where
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
         match self {
             Self::Plain(publisher) => {
                 publisher
-                    .upload_parquet(pointer, messages, cmek, epoch_micros)
+                    .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
                     .await
             }
             Self::FaultInjecting(publisher) => {
                 publisher
-                    .upload_parquet(pointer, messages, cmek, epoch_micros)
+                    .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
                     .await
             }
         }
@@ -355,7 +352,7 @@ where
         }
     }
 
-    async fn storages(&self) -> Vec<repl::StorageWrapper> {
+    async fn storages(&self) -> Vec<StorageWrapper> {
         match self {
             Self::Plain(publisher) => publisher.storages().await,
             Self::FaultInjecting(publisher) => publisher.storages().await,
@@ -487,7 +484,7 @@ pub trait FragmentUploader<FP: FragmentPointer>: Send + Sync + 'static {
         &self,
         pointer: &FP,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error>;
 
@@ -599,7 +596,7 @@ pub trait FragmentPublisher: Send + Sync + 'static {
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error>;
 
@@ -612,7 +609,7 @@ pub trait FragmentPublisher: Send + Sync + 'static {
     async fn preferred_prefix(&self) -> String;
 
     /// Returns all storages for this fragment publisher.
-    async fn storages(&self) -> Vec<repl::StorageWrapper>;
+    async fn storages(&self) -> Vec<StorageWrapper>;
 
     /// Start shutting down.  The shutdown is split for historical and unprincipled reasons.
     fn shutdown_prepare(&self);
@@ -983,8 +980,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::storage::Storage;
     use crate::{FragmentSeqNo, LogPosition};
-    use chroma_storage::Storage;
 
     const TEST_EPOCH_MICROS: u64 = 1234567890123456;
 
@@ -1131,15 +1128,15 @@ mod tests {
     fn fragment_upload_replica_fault_labels_are_hard_coded() {
         assert_eq!(
             fragment_upload_replica_fault_label(0),
-            Some("wal3.fragment_upload.0")
+            Some("s3wal.fragment_upload.0")
         );
         assert_eq!(
             fragment_upload_replica_fault_label(1),
-            Some("wal3.fragment_upload.1")
+            Some("s3wal.fragment_upload.1")
         );
         assert_eq!(
             fragment_upload_replica_fault_label(2),
-            Some("wal3.fragment_upload.2")
+            Some("s3wal.fragment_upload.2")
         );
         assert_eq!(fragment_upload_replica_fault_label(3), None);
     }
@@ -1169,7 +1166,7 @@ mod tests {
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
             self.upload_attempts.fetch_add(1, Ordering::Relaxed);
@@ -1264,7 +1261,7 @@ mod tests {
 
     #[tokio::test]
     async fn fault_injecting_fragment_manager_factory_short_circuits_uploads() {
-        let storage = Storage::Local(chroma_storage::local::LocalStorage::new("/tmp"));
+        let storage = Storage::in_memory();
         let upload_attempts = Arc::new(AtomicUsize::new(0));
         let factory = FaultInjectingFragmentManagerFactory::new(
             RecordingFactory {
@@ -1285,9 +1282,7 @@ mod tests {
             .await
             .expect_err("fault injection should reject upload");
 
-        assert!(
-            matches!(&err, Error::TonicError(status) if status.code() == tonic::Code::Unavailable)
-        );
+        assert!(matches!(&err, Error::UploadUnavailable));
         assert_eq!(upload_attempts.load(Ordering::Relaxed), 0);
     }
 }

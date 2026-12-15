@@ -1,10 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use chroma_storage::{
-    admissioncontrolleds3::StorageRequestPriority, ETag, GetOptions, PutMode, PutOptions, Storage,
-    StorageError,
-};
+use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
 
 use crate::{CursorStoreOptions, Error, LogPosition};
 
@@ -125,12 +122,7 @@ impl CursorStore {
         // SAFETY(rescrv):  Semaphore poisoning.
         let _permit = self.semaphore.acquire().await.unwrap();
         let path = format!("{}/{}", self.prefix, name.path());
-        let (data, e_tag) = match self
-            .storage
-            .get_with_e_tag(&path, GetOptions::new(StorageRequestPriority::P0))
-            .await
-            .map_err(Arc::new)
-        {
+        let (data, e_tag) = match self.storage.get_with_e_tag(&path).await.map_err(Arc::new) {
             Ok((data, e_tag)) => (data, e_tag),
             Err(err) => match &*err {
                 StorageError::NotFound { path: _, source: _ } => return Ok(None),
@@ -155,14 +147,8 @@ impl CursorStore {
         cursor: Cursor,
     ) -> Result<CursorWitness, Error> {
         // Semaphore taken by put.
-        self.put(
-            name,
-            cursor,
-            PutOptions::default()
-                .with_priority(StorageRequestPriority::P0)
-                .with_mode(PutMode::IfNotExist),
-        )
-        .await
+        self.put(name, cursor, PutOptions::from(PutMode::Create))
+            .await
     }
 
     pub async fn save(
@@ -175,9 +161,7 @@ impl CursorStore {
         self.put(
             name,
             cursor.clone(),
-            PutOptions::default()
-                .with_priority(StorageRequestPriority::P0)
-                .with_mode(PutMode::IfMatch(witness.e_tag.clone())),
+            PutOptions::from(witness.e_tag.update()),
         )
         .await
     }
@@ -211,11 +195,7 @@ impl CursorStore {
 
     pub async fn list(&self) -> Result<Vec<CursorName<'_>>, Error> {
         let curdir = format!("{}/cursor/", self.prefix);
-        let paths = self
-            .storage
-            .list_prefix(&curdir, GetOptions::default())
-            .await
-            .map_err(Arc::new)?;
+        let paths = self.storage.list_prefix(&curdir).await.map_err(Arc::new)?;
         let mut cursors = vec![];
         for path in paths {
             if let Some(mut cursor) = path.strip_prefix(&self.prefix) {
@@ -263,8 +243,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_save_and_load() {
-        let storage = Arc::new(chroma_storage::s3_client_for_test_with_new_bucket().await);
+    async fn test_save_and_load() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let store = CursorStore::new(
             CursorStoreOptions::default(),
             Arc::clone(&storage),

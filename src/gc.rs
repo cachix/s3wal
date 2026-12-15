@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use setsum::Setsum;
 
-use chroma_storage::{ETag, StorageError};
+use crate::storage::{ETag, StorageError};
 
 use crate::interfaces::{
     FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,

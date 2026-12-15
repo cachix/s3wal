@@ -1,0 +1,34 @@
+#![recursion_limit = "256"]
+
+mod common;
+mod mocks;
+mod s3_00_empty_and_initialize;
+mod s3_01_empty_and_open;
+mod s3_02_initialized_init_again;
+mod s3_03_initialized_append_succeeds;
+mod s3_04_initialized_append_until_snapshot;
+mod s3_05_crash_safety_initialize_fails;
+mod s3_06_parallel_open_or_initialize;
+mod s3_07_open_or_initialize_recovers_orphan;
+mod s3_10_properties;
+mod s3_70_load_and_scrub;
+mod s3_80_copy;
+mod s3_81_copy_then_update_src;
+mod s3_82_copy_comprehensive;
+mod s3_82_copy_edge_cases;
+mod s3_82_copy_empty_log_initializes;
+mod s3_82_copy_then_update_dst;
+mod s3_83_bootstrap;
+mod s3_84_bootstrap_empty;
+mod s3_85_copy_race_condition;
+mod s3_87_gc;
+mod s3_90_garbage_collect;
+mod s3_91_gc_intrinsic_cursor;
+mod s3_97_destroy;
+mod s3_97_destroy_wedge;
+mod s3_98_garbage_alternate;
+mod s3_99_contention;
+mod s3_ab_stringy_setsum_mismatch;
+mod s3_bad_manifest1;
+mod storage_contract;
+mod support;

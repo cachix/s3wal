@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use arrow::array::{ArrayRef, BinaryArray, RecordBatch, UInt64Array};
-use chroma_storage::{GetOptions, StorageError};
-use chroma_types::Cmek;
+use object_store::Attributes;
 use opentelemetry::trace::TraceContextExt;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -82,7 +81,7 @@ pub struct LogWriter<
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
     reopen_protection: tokio::sync::Mutex<()>,
-    cmek: Option<Cmek>,
+    fragment_attributes: Option<Attributes>,
 }
 
 impl<
@@ -104,7 +103,7 @@ impl<
         writer: &str,
         new_fragment_publisher: FP,
         new_manifest_publisher: MP,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
         let inner = EpochWriter::default();
         let writer = writer.to_string();
@@ -117,7 +116,7 @@ impl<
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
             reopen_protection,
-            cmek,
+            fragment_attributes,
         };
         this.ensure_open().await?;
         Ok(this)
@@ -130,7 +129,7 @@ impl<
         writer: &str,
         new_fragment_publisher: FP,
         new_manifest_publisher: MP,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
         let inner = EpochWriter::default();
         let writer = writer.to_string();
@@ -143,7 +142,7 @@ impl<
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
             reopen_protection,
-            cmek,
+            fragment_attributes,
         };
         let mut last_err = None;
         for _ in 0..3 {
@@ -187,7 +186,7 @@ impl<
         new_manifest_publisher: MP,
         first_record_offset: LogPosition,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
     ) -> Result<(), Error> {
         let num_records = messages.len();
         let start = first_record_offset;
@@ -207,7 +206,7 @@ impl<
             let pointer = P::bootstrap(first_record_offset);
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
-                .upload_parquet(&pointer, messages, cmek, epoch_micros)
+                .upload_parquet(&pointer, messages, fragment_attributes, epoch_micros)
                 .await?;
             let num_bytes = upload_result.num_bytes as u64;
             let frag = Fragment {
@@ -501,7 +500,7 @@ impl<
                 self.options.clone(),
                 batch_manager,
                 manifest_manager,
-                self.cmek.clone(),
+                self.fragment_attributes.clone(),
             )
             .await
             {
@@ -573,8 +572,8 @@ pub(crate) struct OnceLogWriter<
     manifest_manager: MP,
     /// BatchManager coordinates batching writes to the log.
     batch_manager: FP,
-    /// Customer-managed encryption key for encrypting log fragments.
-    cmek: Option<Cmek>,
+    /// Optional object attributes for fragment uploads.
+    fragment_attributes: Option<Attributes>,
 }
 
 impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
@@ -584,7 +583,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         options: LogWriterOptions,
         batch_manager: FP,
         mut manifest_manager: MP,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
     ) -> Result<Arc<Self>, Error> {
         let done = AtomicBool::new(false);
         manifest_manager.recover().await?;
@@ -593,7 +592,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             done,
             manifest_manager,
             batch_manager,
-            cmek,
+            fragment_attributes,
         });
         let that = Arc::downgrade(&this);
         let _flusher = tokio::task::spawn(async move {
@@ -640,7 +639,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             done,
             manifest_manager,
             batch_manager,
-            cmek: None, // Read-only operations don't need CMEK
+            fragment_attributes: None,
         }))
     }
 
@@ -776,7 +775,12 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let epoch_micros = now_micros();
         let upload_result = self
             .batch_manager
-            .upload_parquet(&pointer, messages, self.cmek.clone(), epoch_micros)
+            .upload_parquet(
+                &pointer,
+                messages,
+                self.fragment_attributes.clone(),
+                epoch_micros,
+            )
             .await
             .inspect_err(|_| {
                 self.shutdown();
@@ -1023,20 +1027,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let delete_batch = |batch: Vec<String>, exp_backoff: ExponentialBackoff| {
             let storage = storage.clone();
             async move {
-                let paths = batch.iter().map(String::as_str).collect::<Vec<_>>();
                 loop {
-                    match storage.delete_many(&paths).await {
-                        Ok(mut deleted_objects) => {
-                            for err in deleted_objects.errors.iter() {
-                                tracing::error!(error = ?err, "could not clean up");
-                            }
-                            if let Some(err) = deleted_objects.errors.pop() {
-                                return Err::<(), Error>(Arc::new(err).into());
-                            } else {
-                                return Ok(());
-                            }
-                        }
-                        Err(StorageError::NotFound { .. }) => break,
+                    match storage.delete_many(&batch).await {
+                        Ok(()) => break,
                         Err(err) => {
                             tracing::error!("could not cleanup garbage: {err:?}");
                             if start.elapsed() > Duration::from_secs(600) {
@@ -1075,7 +1068,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 let grace_cutoff = FragmentUuid::cutoff_for_grace_period(grace_period);
                 let fragment_root = format!("{}/log/", prefix);
                 let possible_fragments = storage
-                    .list_prefix(&fragment_root, GetOptions::default())
+                    .list_prefix(&fragment_root)
                     .await
                     .map_err(Arc::new)?;
                 tracing::info!(num_fragments = %possible_fragments.len(), "deleting possible paths");
@@ -1704,13 +1697,13 @@ mod tests {
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<crate::interfaces::UploadResult, Error> {
             unreachable!("upload_parquet is not used in this test")
         }
 
-        async fn preferred_storage(&self) -> chroma_storage::Storage {
+        async fn preferred_storage(&self) -> crate::storage::Storage {
             unreachable!("preferred_storage is not used in this test")
         }
 
@@ -1746,7 +1739,7 @@ mod tests {
             Ok(TestFragmentUploader)
         }
 
-        async fn preferred_storage(&self) -> chroma_storage::Storage {
+        async fn preferred_storage(&self) -> crate::storage::Storage {
             unreachable!("preferred_storage is not used in this test")
         }
 
@@ -1800,7 +1793,7 @@ mod tests {
             &self,
             _pointer: &Self::FragmentPointer,
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<crate::interfaces::UploadResult, Error> {
             unreachable!("upload_parquet is not used in this test")
@@ -1809,11 +1802,11 @@ mod tests {
         async fn read_json_file(
             &self,
             _path: &str,
-        ) -> Result<(Arc<Vec<u8>>, Option<chroma_storage::ETag>), Error> {
+        ) -> Result<(Arc<Vec<u8>>, Option<crate::storage::ETag>), Error> {
             unreachable!("read_json_file is not used in this test")
         }
 
-        async fn preferred_storage(&self) -> chroma_storage::Storage {
+        async fn preferred_storage(&self) -> crate::storage::Storage {
             unreachable!("preferred_storage is not used in this test")
         }
 
@@ -1832,16 +1825,16 @@ mod tests {
         async fn write_garbage(
             &self,
             _options: &crate::ThrottleOptions,
-            _existing: Option<&chroma_storage::ETag>,
+            _existing: Option<&crate::storage::ETag>,
             _garbage: &Garbage,
-        ) -> Result<Option<chroma_storage::ETag>, Error> {
+        ) -> Result<Option<crate::storage::ETag>, Error> {
             unreachable!("write_garbage is not used in this test")
         }
 
         async fn reset_garbage(
             &self,
             _options: &crate::ThrottleOptions,
-            _e_tag: &chroma_storage::ETag,
+            _e_tag: &crate::storage::ETag,
         ) -> Result<(), Error> {
             unreachable!("reset_garbage is not used in this test")
         }

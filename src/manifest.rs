@@ -420,7 +420,7 @@ impl Manifest {
 
     /// Can the fragment be applied to the manifest.  True iff sequentiality.
     ///
-    /// Once upon a time there was more parallelism in wal3 and this was a more interesting.  Now
+    /// Once upon a time there was more parallelism in s3wal and this was a more interesting.  Now
     /// it mostly returns true unless internal invariants are violated.
     pub fn can_apply_fragment(&self, fragment: &Fragment) -> bool {
         (Some(fragment.seq_no) == self.next_fragment_seq_no()
@@ -755,7 +755,7 @@ pub struct ManifestBoundsAndWitness {
 
 #[cfg(test)]
 mod tests {
-    use chroma_storage::ETag;
+    use crate::storage::ETag;
 
     use super::*;
     use crate::FragmentUuid;

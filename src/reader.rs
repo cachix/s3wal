@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use setsum::Setsum;
 
-use chroma_storage::Storage;
+use crate::storage::Storage;
 
 use crate::interfaces::s3;
 use crate::interfaces::{
@@ -39,7 +39,7 @@ impl Limits {
 }
 
 /// Do a consistent stale read of the manifest.  If the read can be returned without I/O,
-/// return Some(Vec<Fragment>).  If the read would require reading from the future or
+/// return `Some(Vec<Fragment>)`.  If the read would require reading from the future or
 /// snapshots, return None.  Scan is more appropriate for that.
 ///
 /// 1. Up to, but not including, the offset of the log position.  This makes it a half-open
@@ -571,7 +571,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use chroma_storage::ETag;
+    use crate::storage::ETag;
     use setsum::Setsum;
 
     use crate::interfaces::s3::{ManifestManager, ManifestReader};
@@ -3768,8 +3768,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_verify_returns_true_when_manifest_etag_matches() {
-        let storage = Arc::new(chroma_storage::s3::s3_client_for_test_with_new_bucket().await);
+    async fn test_verify_returns_true_when_manifest_etag_matches() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
@@ -3813,8 +3813,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_refresh_returns_unchanged_for_matching_etag() {
-        let storage = Arc::new(chroma_storage::s3::s3_client_for_test_with_new_bucket().await);
+    async fn test_refresh_returns_unchanged_for_matching_etag() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
@@ -3857,8 +3857,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_refresh_returns_changed_manifest_body() {
-        let storage = Arc::new(chroma_storage::s3::s3_client_for_test_with_new_bucket().await);
+    async fn test_refresh_returns_changed_manifest_body() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
@@ -3881,7 +3881,7 @@ mod tests {
             .put_bytes(
                 &crate::manifest::manifest_path(&prefix),
                 serde_json::to_vec(&second).unwrap(),
-                chroma_storage::PutOptions::default(),
+                crate::storage::PutOptions::default(),
             )
             .await
             .unwrap();
@@ -3915,8 +3915,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_verify_returns_false_when_manifest_etag_does_not_match() {
-        let storage = Arc::new(chroma_storage::s3::s3_client_for_test_with_new_bucket().await);
+    async fn test_verify_returns_false_when_manifest_etag_does_not_match() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
@@ -3945,7 +3945,7 @@ mod tests {
 
         let reader = LogReader::new(options, batch_manager, manifest_manager);
 
-        let fake_etag = chroma_storage::ETag("fake-etag-that-wont-match".to_string());
+        let fake_etag = crate::storage::ETag("fake-etag-that-wont-match".to_string());
         let manifest_and_witness = ManifestAndWitness {
             manifest,
             witness: crate::ManifestWitness::ETag(fake_etag),
@@ -3956,18 +3956,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_verify_handles_storage_errors_gracefully() {
-        use chroma_storage::local::LocalStorage;
-
-        let storage = Arc::new(chroma_storage::Storage::Local(LocalStorage::new(
-            "./test-local",
-        )));
+    async fn test_verify_handles_storage_errors_gracefully() {
+        let storage = Arc::new(Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
 
-        // Initialize a manifest first so we can create the managers
-        // but we'll point the reader at a nonexistent prefix
         let manifest = Manifest::new_empty("test-writer");
         ManifestManager::initialize_from_manifest(
             &writer_options,
@@ -3992,29 +3986,23 @@ mod tests {
 
         let reader = LogReader::new(options, batch_manager, manifest_manager);
 
-        let fake_etag = chroma_storage::ETag("fake-etag".to_string());
+        let fake_etag = crate::storage::ETag("fake-etag".to_string());
         let manifest_and_witness = ManifestAndWitness {
             manifest,
             witness: crate::ManifestWitness::ETag(fake_etag),
         };
 
-        let result = reader.verify(&manifest_and_witness).await;
-        match result {
-            Err(crate::Error::StorageError(storage_error)) => {
-                match storage_error.as_ref() {
-                    chroma_storage::StorageError::NotImplemented => {
-                        // This is expected for local storage
-                    }
-                    _ => panic!("Unexpected storage error: {:?}", storage_error),
-                }
-            }
-            _ => panic!("Expected storage error for local storage verify"),
-        }
+        storage
+            .delete(&crate::manifest::manifest_path(&prefix))
+            .await
+            .unwrap();
+        assert!(matches!(reader.verify(&manifest_and_witness).await,
+            Err(crate::Error::StorageError(err)) if matches!(&*err, crate::StorageError::NotFound { .. })));
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_manifest_and_witness_returns_both_manifest_and_witness() {
-        let storage = Arc::new(chroma_storage::s3::s3_client_for_test_with_new_bucket().await);
+    async fn test_manifest_and_witness_returns_both_manifest_and_witness() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();
@@ -4062,8 +4050,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_manifest_and_witness_returns_none_when_no_manifest() {
-        let storage = chroma_storage::s3::s3_client_for_test_with_new_bucket().await;
+    async fn test_manifest_and_witness_returns_none_when_no_manifest() {
+        let storage = crate::storage::Storage::in_memory();
         let prefix = "nonexistent-prefix".to_string();
         let options = LogReaderOptions::default();
         let writer_options = crate::LogWriterOptions::default();

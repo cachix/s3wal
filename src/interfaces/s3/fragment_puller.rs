@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use setsum::Setsum;
 
-use chroma_storage::{Storage, StorageError};
+use crate::storage::{Storage, StorageError};
 
 use crate::interfaces::FragmentConsumer;
 use crate::{Error, Fragment, LogPosition, LogReaderOptions};
@@ -25,7 +25,7 @@ impl FragmentConsumer for S3FragmentPuller {
             Some(bytes) => Ok(bytes),
             None => Err(Arc::new(StorageError::NotFound {
                 path: path.into(),
-                source: Arc::new(std::io::Error::other("file not found")),
+                source: Box::new(std::io::Error::other("file not found")),
             })
             .into()),
         }

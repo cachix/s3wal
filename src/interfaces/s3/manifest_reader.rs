@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use chroma_storage::ETag;
-use chroma_storage::Storage;
+use crate::storage::ETag;
+use crate::storage::Storage;
 
 use crate::interfaces::s3::ManifestManager;
 use crate::interfaces::{ManifestConsumer, ManifestWitness};
@@ -150,8 +150,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_update_intrinsic_cursor_initializes_when_absent() {
-        let storage = Arc::new(chroma_storage::s3_client_for_test_with_new_bucket().await);
+    async fn test_update_intrinsic_cursor_initializes_when_absent() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let reader = make_reader(Arc::clone(&storage), "init_absent");
 
         let result = reader
@@ -165,8 +165,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_update_intrinsic_cursor_advances_forward() {
-        let storage = Arc::new(chroma_storage::s3_client_for_test_with_new_bucket().await);
+    async fn test_update_intrinsic_cursor_advances_forward() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let reader = make_reader(Arc::clone(&storage), "advance_forward");
 
         reader
@@ -185,8 +185,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_update_intrinsic_cursor_rollback_guard_blocks() {
-        let storage = Arc::new(chroma_storage::s3_client_for_test_with_new_bucket().await);
+    async fn test_update_intrinsic_cursor_rollback_guard_blocks() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let reader = make_reader(Arc::clone(&storage), "rollback_guard");
 
         reader
@@ -217,8 +217,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_update_intrinsic_cursor_allow_rollback() {
-        let storage = Arc::new(chroma_storage::s3_client_for_test_with_new_bucket().await);
+    async fn test_update_intrinsic_cursor_allow_rollback() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let reader = make_reader(Arc::clone(&storage), "allow_rollback");
 
         reader

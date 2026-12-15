@@ -1,10 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chroma_storage::{
-    admissioncontrolleds3::StorageRequestPriority, ETag, PutMode, PutOptions, Storage, StorageError,
-};
-use chroma_types::Cmek;
+use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
+use object_store::Attributes;
 use setsum::Setsum;
 
 use crate::backoff::ExponentialBackoff;
@@ -124,7 +122,7 @@ impl FragmentPin {
         state: &mut ManagerState,
     ) -> Result<(), Error> {
         let Some(pinned) = self.coordination.take() else {
-            tracing::error!("consuming an already released wal3 fragment pin");
+            tracing::error!("consuming an already released s3wal fragment pin");
             return Err(Error::LogContentionRetry);
         };
         if !Arc::ptr_eq(&pinned, coordination) {
@@ -139,7 +137,7 @@ impl FragmentPin {
             tracing::error!(
                 pin_generation = self.generation,
                 current_generation = state.pin_generation,
-                "consuming stale wal3 fragment pin"
+                "consuming stale s3wal fragment pin"
             );
             release_pin_from_state(state, self.reserved_bytes);
             return Err(Error::LogContentionRetry);
@@ -172,7 +170,7 @@ impl Drop for FragmentPin {
                 pin_generation = self.generation,
                 current_generation = state.pin_generation,
                 fragment_pins = state.fragment_pins,
-                "dropping stale wal3 fragment pin"
+                "dropping stale s3wal fragment pin"
             );
         }
         release_pin_from_state(&mut state, self.reserved_bytes);
@@ -203,7 +201,7 @@ fn count_compatible_required_fragment_starts(
                     ?next_required_fragment_start,
                     selected_work_count = selected.len(),
                     compatible_work_count = index,
-                    "splitting wal3 batch on incompatible required_fragment_start"
+                    "splitting s3wal batch on incompatible required_fragment_start"
                 );
                 return (index, Some(current_required_fragment_start));
             }
@@ -481,7 +479,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     ?required_fragment_start,
                     ?assigned_fragment_start,
                     selected_work_count = split_off,
-                    "selected wal3 batch missed required_fragment_start"
+                    "selected s3wal batch missed required_fragment_start"
                 );
                 let work = take_selected_work(&mut state, split_off);
                 state.finish_write();
@@ -530,11 +528,11 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
-        cmek: Option<Cmek>,
+        fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
         self.fragment_uploader
-            .upload_parquet(pointer, messages, cmek, epoch_micros)
+            .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
             .await
     }
 
@@ -543,10 +541,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         let path = crate::fragment_path(&preferred.prefix, path);
         Ok(preferred
             .storage
-            .get_with_e_tag(
-                &path,
-                chroma_storage::GetOptions::new(StorageRequestPriority::P0),
-            )
+            .get_with_e_tag(&path)
             .await
             .map_err(Arc::new)?)
     }
@@ -601,12 +596,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     Error::CorruptManifest(format!("could not encode JSON garbage: {e:?}"))
                 })?
                 .into_bytes();
-            let put_options = PutOptions::default().with_priority(StorageRequestPriority::P0);
-            let put_options = if let Some(e_tag) = existing {
-                put_options.with_mode(PutMode::IfMatch(e_tag.clone()))
-            } else {
-                put_options.with_mode(PutMode::IfNotExist)
-            };
+            let put_options = PutOptions::from(existing.map_or(PutMode::Create, ETag::update));
             match preferred
                 .storage
                 .put_bytes(&path, payload, put_options)
@@ -672,7 +662,7 @@ pub async fn upload_parquet(
     fragment_identifier: FragmentIdentifier,
     log_position: Option<LogPosition>,
     messages: Vec<Vec<u8>>,
-    cmek: Option<Cmek>,
+    fragment_attributes: Option<Attributes>,
     epoch_micros: u64,
 ) -> Result<(String, Setsum, usize), Error> {
     // Upload the log.
@@ -681,11 +671,9 @@ pub async fn upload_parquet(
     let exp_backoff: ExponentialBackoff = options.throttle_fragment.into();
     let start = Instant::now();
     let (buffer, setsum) = crate::writer::construct_parquet(log_position, &messages, epoch_micros)?;
-    let mut put_options = PutOptions::default()
-        .with_priority(StorageRequestPriority::P0)
-        .with_mode(PutMode::IfNotExist);
-    if let Some(cmek) = cmek {
-        put_options = put_options.with_cmek(cmek);
+    let mut put_options = PutOptions::from(PutMode::Create);
+    if let Some(fragment_attributes) = fragment_attributes {
+        put_options.attributes = fragment_attributes;
     }
     loop {
         tracing::info!(path = %path, bytes_uploaded = %buffer.len(), num_records = %messages.len(), "upload_parquet");
@@ -736,7 +724,7 @@ pub async fn upload_parquet(
 mod tests {
     use std::sync::Arc;
 
-    use chroma_storage::{s3_client_for_test_with_new_bucket, test_storage, PutOptions};
+    use crate::storage::PutOptions;
 
     use super::*;
     use crate::interfaces::s3::manifest_manager::ManifestManager;
@@ -755,7 +743,7 @@ mod tests {
             &self,
             _pointer: &FragmentUuid,
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
             unreachable!("upload_parquet is not used in admission tests")
@@ -801,7 +789,7 @@ mod tests {
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
             unreachable!("upload_parquet is not used in required-start selection tests")
@@ -1545,8 +1533,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_upload_parquet_returns_retry_on_already_exists() {
-        let storage = s3_client_for_test_with_new_bucket().await;
+    async fn test_upload_parquet_returns_retry_on_already_exists() {
+        let storage = crate::storage::Storage::in_memory();
         let prefix = "test-upload-parquet-retry";
         let options = LogWriterOptions::default();
         let fragment_identifier = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42));
@@ -1557,7 +1545,7 @@ mod tests {
             .put_bytes(
                 &path,
                 b"pre-existing data".to_vec(),
-                chroma_storage::PutOptions::default(),
+                crate::storage::PutOptions::default(),
             )
             .await
             .expect("pre-population should succeed");
@@ -1582,8 +1570,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_batches() {
-        let storage = Arc::new(s3_client_for_test_with_new_bucket().await);
+    async fn test_batches() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-batches-prefix".to_string();
         let options = LogWriterOptions {
             throttle_fragment: ThrottleOptions {
@@ -1681,7 +1669,7 @@ mod tests {
             &self,
             _pointer: &FragmentUuid,
             _messages: Vec<Vec<u8>>,
-            _cmek: Option<Cmek>,
+            _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
             unreachable!("upload_parquet is not used in this test")
@@ -1706,8 +1694,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_json_file_uses_only_preferred_storage() {
-        let (_preferred_dir, preferred_storage) = test_storage();
-        let (_replica_dir, replica_storage) = test_storage();
+        let preferred_storage = Storage::in_memory();
+        let replica_storage = Storage::in_memory();
         let prefix = "test-read-json-file-preferred".to_string();
         let path = format!("{prefix}/gc/GARBAGE");
 

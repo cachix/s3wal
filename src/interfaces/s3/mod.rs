@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use chroma_storage::{
-    admissioncontrolleds3::StorageRequestPriority, ETag, GetOptions, Storage, StorageError,
-};
+use crate::storage::{ETag, Storage, StorageError};
 use setsum::Setsum;
 use tracing::Level;
 
@@ -199,11 +197,7 @@ async fn uncached_snapshot_load(
     let mut retries = 0;
     let path = format!("{}/{}", prefix, pointer.path_to_snapshot);
     loop {
-        match storage
-            .get_with_e_tag(&path, GetOptions::new(StorageRequestPriority::P0))
-            .await
-            .map_err(Arc::new)
-        {
+        match storage.get_with_e_tag(&path).await.map_err(Arc::new) {
             Ok((ref snapshot, _)) => {
                 let snapshot: Snapshot = serde_json::from_slice(snapshot).map_err(|e| {
                     Error::CorruptManifest(format!("could not decode JSON snapshot: {e:?}"))
@@ -212,11 +206,11 @@ async fn uncached_snapshot_load(
             }
             Err(err) => match &*err {
                 StorageError::NotFound { path: _, source: _ } => return Ok(None),
-                err => {
+                _ => {
                     let backoff = exp_backoff.next();
                     tokio::time::sleep(backoff).await;
                     if retries >= 3 {
-                        return Err(Error::StorageError(Arc::new(err.clone())));
+                        return Err(Error::StorageError(err));
                     }
                     retries += 1;
                 }
@@ -236,14 +230,7 @@ pub async fn manifest_load(
     let mut retries = 0;
     let path = crate::manifest::manifest_path(prefix);
     loop {
-        match storage
-            .get_with_e_tag(
-                &path,
-                GetOptions::new(StorageRequestPriority::P0).with_strong_consistency(),
-            )
-            .await
-            .map_err(Arc::new)
-        {
+        match storage.get_with_e_tag(&path).await.map_err(Arc::new) {
             Ok((ref manifest, e_tag)) => {
                 let Some(e_tag) = e_tag else {
                     return Err(Error::CorruptManifest(format!(
@@ -258,11 +245,11 @@ pub async fn manifest_load(
             }
             Err(err) => match &*err {
                 StorageError::NotFound { path: _, source: _ } => return Ok(None),
-                err => {
+                _ => {
                     let backoff = exp_backoff.next();
                     tokio::time::sleep(backoff).await;
                     if retries >= 3 {
-                        return Err(Error::StorageError(Arc::new(err.clone())));
+                        return Err(Error::StorageError(err));
                     }
                     retries += 1;
                 }
@@ -284,11 +271,7 @@ pub async fn manifest_refresh(
     let path = crate::manifest::manifest_path(prefix);
     loop {
         match storage
-            .get_if_modified(
-                &path,
-                e_tag,
-                GetOptions::new(StorageRequestPriority::P0).with_strong_consistency(),
-            )
+            .get_if_modified(&path, e_tag)
             .await
             .map_err(Arc::new)
         {
@@ -310,11 +293,11 @@ pub async fn manifest_refresh(
             }
             Err(err) => match &*err {
                 StorageError::NotFound { .. } => return Ok(ManifestRefresh::Missing),
-                err => {
+                _ => {
                     let backoff = exp_backoff.next();
                     tokio::time::sleep(backoff).await;
                     if retries >= 3 {
-                        return Err(Error::StorageError(Arc::new(err.clone())));
+                        return Err(Error::StorageError(err));
                     }
                     retries += 1;
                 }
@@ -333,7 +316,7 @@ pub async fn read_parquet(
     let bytes = read_bytes(storage, prefix, path).await?.ok_or_else(|| {
         Arc::new(StorageError::NotFound {
             path: path.into(),
-            source: Arc::new(std::io::Error::other("file not found")),
+            source: Box::new(std::io::Error::other("file not found")),
         })
     })?;
     parse_parquet(&bytes, starting_log_position).await
@@ -346,11 +329,7 @@ pub async fn read_bytes(
     path: &str,
 ) -> Result<Option<Arc<Vec<u8>>>, Error> {
     let path = fragment_path(prefix, path);
-    match storage
-        .get(&path, GetOptions::new(StorageRequestPriority::P0))
-        .await
-        .map_err(Arc::new)
-    {
+    match storage.get(&path).await.map_err(Arc::new) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) => {
             if matches!(&*err, StorageError::NotFound { .. }) {

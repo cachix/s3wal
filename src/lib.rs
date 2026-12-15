@@ -19,6 +19,7 @@ mod manifest;
 mod quorum_writer;
 mod reader;
 mod snapshot_cache;
+pub mod storage;
 mod writer;
 
 pub use backoff::ExponentialBackoff;
@@ -26,10 +27,6 @@ pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
 pub use gc::{Garbage, GarbageCollectionState, GarbageCollector};
-pub use interfaces::repl::{
-    create_repl_factories, ReplicatedFragmentManagerFactory, ReplicatedFragmentOptions,
-    ReplicatedManifestManagerFactory, StorageWrapper,
-};
 pub use interfaces::s3::{
     create_s3_factories, upload_parquet, ManifestManager, ManifestReader, S3FragmentManagerFactory,
     S3FragmentPuller, S3FragmentUploader, S3ManifestManagerFactory,
@@ -45,10 +42,39 @@ pub use manifest::{
     unprefixed_snapshot_path, Manifest, ManifestAndWitness, ManifestBounds,
     ManifestBoundsAndWitness, ManifestRefresh, Snapshot, SnapshotPointer,
 };
+pub use object_store;
 pub use quorum_writer::write_quorum;
 pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use snapshot_cache::SnapshotCache;
+pub use storage::{ETag, Storage, StorageError, StorageWrapper};
 pub use writer::{now_micros, LogWriter, MarkDirty};
+
+/// A writer backed by one S3-compatible bucket.
+pub type S3LogWriter =
+    LogWriter<(FragmentSeqNo, LogPosition), S3FragmentManagerFactory, S3ManifestManagerFactory>;
+
+/// Open a log, creating it if the manifest does not exist.
+///
+/// Use a distinct prefix for each log. The store must support conditional
+/// create and update by ETag. For custom options use [create_s3_factories]
+/// and [LogWriter::open_or_initialize].
+pub async fn open_or_initialize(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    writer: &str,
+) -> Result<S3LogWriter, Error> {
+    let options = LogWriterOptions::default();
+    let (fragments, manifests) = create_s3_factories(
+        options.clone(),
+        LogReaderOptions::default(),
+        Arc::new(Storage::new(store)),
+        prefix.to_owned(),
+        writer.to_owned(),
+        Arc::new(()),
+        Arc::new(()),
+    );
+    LogWriter::open_or_initialize(options, writer, fragments, manifests, None).await
+}
 
 /////////////////////////////////////////////// Error //////////////////////////////////////////////
 
@@ -120,23 +146,11 @@ pub enum Error {
     #[error("parquet error: {0}")]
     ParquetError(#[from] Arc<parquet::errors::ParquetError>),
     #[error("storage error: {0}")]
-    StorageError(#[from] Arc<chroma_storage::StorageError>),
+    StorageError(#[from] Arc<crate::storage::StorageError>),
     #[error("overflow error: {0}")]
     Overflow(String),
-    #[error("replication error:  failed to replicate")]
-    ReplicationError,
-    #[error("replication consistency error: {0}")]
-    ReplicationConsistencyError(String),
-    #[error("replication batch too large: {messages_len} messages exceeds limit {limit}")]
-    ReplicationBatchTooLarge { messages_len: u64, limit: u64 },
-    #[error("spanner-related error: {0}")]
-    SpannerError(#[from] Arc<google_cloud_spanner::client::Error>),
-    #[error("spanner-row-related error: {0}")]
-    SpannerRowError(#[from] Arc<google_cloud_spanner::row::Error>),
-    #[error("spanner-session-related error: {0}")]
-    SpannerSessionError(#[from] Arc<google_cloud_spanner::session::SessionError>),
-    #[error("tonic-related error: {0}")]
-    TonicError(#[from] tonic::Status),
+    #[error("fragment upload unavailable")]
+    UploadUnavailable,
 }
 
 impl Error {
@@ -145,96 +159,6 @@ impl Error {
         let file = file.into();
         let line = line.into();
         Self::Internal { file, line }
-    }
-
-    /// Returns true if this error represents an aborted transaction that may be retried.
-    pub fn is_aborted(&self) -> bool {
-        match self {
-            Self::TonicError(status) => status.code() == tonic::Code::Aborted,
-            Self::SpannerError(err) => {
-                matches!(
-                    err.as_ref(),
-                    google_cloud_spanner::client::Error::GRPC(status)
-                    if status.code() == tonic::Code::Aborted
-                )
-            }
-            Self::SpannerSessionError(err) => {
-                matches!(
-                    err.as_ref(),
-                    google_cloud_spanner::session::SessionError::GRPC(status)
-                    if status.code() == tonic::Code::Aborted
-                )
-            }
-            _ => false,
-        }
-    }
-}
-
-impl chroma_error::ChromaError for Error {
-    fn code(&self) -> chroma_error::ErrorCodes {
-        match self {
-            Self::Success => chroma_error::ErrorCodes::Success,
-            Self::UninitializedLog => chroma_error::ErrorCodes::FailedPrecondition,
-            Self::AlreadyInitialized => chroma_error::ErrorCodes::AlreadyExists,
-            Self::GarbageCollected => chroma_error::ErrorCodes::NotFound,
-            Self::LogContentionDurable => chroma_error::ErrorCodes::Aborted,
-            Self::LogContentionRetry => chroma_error::ErrorCodes::Aborted,
-            Self::LogContentionFailure => chroma_error::ErrorCodes::Aborted,
-            Self::LogFull => chroma_error::ErrorCodes::Aborted,
-            Self::LogClosed => chroma_error::ErrorCodes::FailedPrecondition,
-            Self::EmptyBatch => chroma_error::ErrorCodes::InvalidArgument,
-            Self::AdmissionRejected => chroma_error::ErrorCodes::Aborted,
-            Self::Backoff => chroma_error::ErrorCodes::Unavailable,
-            Self::Internal { .. } => chroma_error::ErrorCodes::Internal,
-            Self::MissingFragmentSequenceNumber(_) => chroma_error::ErrorCodes::Internal,
-            Self::ManifestMissing { .. } => chroma_error::ErrorCodes::NotFound,
-            Self::CorruptManifest(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::CorruptFragment(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::CorruptCursor(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::CorruptGarbage(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::NoSuchCursor(_) => chroma_error::ErrorCodes::Unknown,
-            Self::GarbageCollection(_) => chroma_error::ErrorCodes::Unknown,
-            Self::GarbageCollectionPrecondition(_) => chroma_error::ErrorCodes::FailedPrecondition,
-            Self::ScrubError(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::ParquetError(_) => chroma_error::ErrorCodes::Unknown,
-            Self::StorageError(storage) => storage.code(),
-            Self::Overflow(_) => chroma_error::ErrorCodes::InvalidArgument,
-            Self::ReplicationError => chroma_error::ErrorCodes::Unavailable,
-            Self::ReplicationConsistencyError(_) => chroma_error::ErrorCodes::DataLoss,
-            Self::ReplicationBatchTooLarge { .. } => chroma_error::ErrorCodes::InvalidArgument,
-            Self::SpannerError(_) => chroma_error::ErrorCodes::Internal,
-            Self::SpannerRowError(_) => chroma_error::ErrorCodes::Internal,
-            Self::SpannerSessionError(_) => chroma_error::ErrorCodes::Internal,
-            Self::TonicError(t) => t.code().into(),
-        }
-    }
-}
-
-impl From<google_cloud_spanner::client::Error> for Error {
-    fn from(err: google_cloud_spanner::client::Error) -> Self {
-        Self::SpannerError(Arc::new(err))
-    }
-}
-
-impl From<google_cloud_spanner::row::Error> for Error {
-    fn from(err: google_cloud_spanner::row::Error) -> Self {
-        Self::SpannerRowError(Arc::new(err))
-    }
-}
-
-impl From<google_cloud_spanner::session::SessionError> for Error {
-    fn from(err: google_cloud_spanner::session::SessionError) -> Self {
-        Self::SpannerSessionError(Arc::new(err))
-    }
-}
-
-impl google_cloud_gax::retry::TryAs<tonic::Status> for Error {
-    fn try_as(&self) -> Option<&tonic::Status> {
-        if let Self::TonicError(t) = self {
-            Some(t)
-        } else {
-            None
-        }
     }
 }
 
@@ -548,7 +472,7 @@ impl Default for SnapshotOptions {
 
 /// The outcome of an append whose storage work encountered log contention.
 ///
-/// This describes what wal3 knows about the append itself. Callers that use
+/// This describes what s3wal knows about the append itself. Callers that use
 /// application-level compare-and-swap records may still need to inspect the
 /// stable log before reporting success for [`Self::Durable`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1414,7 +1338,6 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use google_cloud_spanner::client;
 
     #[test]
     fn append_result_preserves_contention_semantics() {
@@ -1743,19 +1666,5 @@ mod tests {
 
         let next_millis = FragmentUuid::minimum_for_millis_since_unix_epoch(timestamp_millis + 1);
         assert!(greater < next_millis);
-    }
-
-    #[test]
-    fn is_aborted_recognizes_spanner_grpc_aborted() {
-        let err = Error::from(client::Error::GRPC(tonic::Status::aborted("aborted")));
-        assert!(err.is_aborted());
-    }
-
-    #[test]
-    fn is_aborted_ignores_non_aborted_spanner_grpc() {
-        let err = Error::from(client::Error::GRPC(tonic::Status::deadline_exceeded(
-            "deadline exceeded",
-        )));
-        assert!(!err.is_aborted());
     }
 }

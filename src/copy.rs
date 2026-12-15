@@ -1,4 +1,4 @@
-use chroma_types::Cmek;
+use object_store::Attributes;
 use setsum::Setsum;
 
 use crate::interfaces::{FragmentPointer, FragmentPublisher, ManifestManagerFactory};
@@ -17,7 +17,7 @@ pub async fn copy<
     offset: LogPosition,
     fragment_publisher: &FP,
     manifest_factory: MF,
-    cmek: Option<Cmek>,
+    fragment_attributes: Option<Attributes>,
 ) -> Result<(), Error> {
     let reference = reader
         .manifest()
@@ -36,7 +36,7 @@ pub async fn copy<
         for fragment in fragments.into_iter() {
             let pointer: P = P::try_create(fragment.seq_no, fragment.start)
                 .ok_or_else(|| Error::internal(file!(), line!()))?;
-            let cmek = cmek.clone();
+            let fragment_attributes = fragment_attributes.clone();
             futures.push(async move {
                 let (_, messages, _, ts) = match reader.read_parquet(&fragment).await {
                     Ok(x) => x,
@@ -44,7 +44,7 @@ pub async fn copy<
                 };
                 let messages = messages.into_iter().map(|(_, d)| d).collect::<Vec<_>>();
                 fragment_publisher
-                    .upload_parquet(&pointer, messages, cmek, ts)
+                    .upload_parquet(&pointer, messages, fragment_attributes, ts)
                     .await?;
                 Ok(fragment)
             });

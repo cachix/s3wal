@@ -1,10 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chroma_storage::{
-    admissioncontrolleds3::StorageRequestPriority, ETag, GetOptions, PutMode, PutOptions, Storage,
-    StorageError,
-};
+use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
 use setsum::Setsum;
 
 use crate::gc::Garbage;
@@ -405,9 +402,7 @@ impl ManifestManager {
             .put_bytes(
                 &crate::manifest::manifest_path(prefix),
                 payload,
-                PutOptions::default()
-                    .with_priority(StorageRequestPriority::P0)
-                    .with_mode(PutMode::IfNotExist),
+                PutOptions::from(PutMode::Create),
             )
             .await
         {
@@ -469,12 +464,7 @@ impl ManifestManager {
                     Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
                 })?
                 .into_bytes();
-            let options = PutOptions::default().with_priority(StorageRequestPriority::P0);
-            let options = if let Some(e_tag) = current {
-                options.with_mode(PutMode::IfMatch(e_tag.clone()))
-            } else {
-                options.with_mode(PutMode::IfNotExist)
-            };
+            let options = PutOptions::from(current.map_or(PutMode::Create, ETag::update));
             match self
                 .storage
                 .put_bytes(
@@ -749,9 +739,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
                     Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
                 })?
                 .into_bytes();
-            let options = PutOptions::default()
-                .with_priority(StorageRequestPriority::P0)
-                .with_mode(PutMode::IfNotExist);
+            let options = PutOptions::from(PutMode::Create);
             match self.storage.put_bytes(&path, payload, options).await {
                 Ok(_) => {
                     return Ok(snapshot.to_pointer());
@@ -798,15 +786,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         let mut retries = 0;
         let path = crate::manifest::manifest_path(&self.prefix);
         loop {
-            match self
-                .storage
-                .get_with_e_tag(
-                    &path,
-                    GetOptions::new(StorageRequestPriority::P0).with_strong_consistency(),
-                )
-                .await
-                .map_err(Arc::new)
-            {
+            match self.storage.get_with_e_tag(&path).await.map_err(Arc::new) {
                 Ok((ref manifest, e_tag)) => {
                     let Some(e_tag) = e_tag else {
                         return Err(Error::CorruptManifest(format!(
@@ -821,11 +801,11 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
                 }
                 Err(err) => match &*err {
                     StorageError::NotFound { path: _, source: _ } => return Ok(None),
-                    err => {
+                    _ => {
                         let backoff = exp_backoff.next();
                         tokio::time::sleep(backoff).await;
                         if retries >= 3 {
-                            return Err(Error::StorageError(Arc::new(err.clone())));
+                            return Err(Error::StorageError(err));
                         }
                         retries += 1;
                     }
@@ -854,7 +834,6 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
 
 #[cfg(test)]
 mod tests {
-    use chroma_storage::s3_client_for_test_with_new_bucket;
 
     use crate::interfaces::ManifestPublisher;
     use crate::*;
@@ -862,10 +841,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_k8s_integration_manager_staging() {
+    async fn test_manager_staging() {
         // NOTE(rescrv):  This stest doesn't check writes to storage.  It just tracks the logic of
         // the manager.
-        let storage = Arc::new(s3_client_for_test_with_new_bucket().await);
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         ManifestManager::initialize(
             &LogWriterOptions::default(),
             &storage,
@@ -977,10 +956,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_head_returns_true_for_matching_etag() {
-        use chroma_storage::s3::s3_client_for_test_with_new_bucket;
-
-        let storage = s3_client_for_test_with_new_bucket().await;
+    async fn test_head_returns_true_for_matching_etag() {
+        let storage = crate::storage::Storage::in_memory();
         let prefix = "test-head-matching";
         let throttle_options = crate::ThrottleOptions::default();
 
@@ -1007,14 +984,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_head_returns_error_for_nonexistent_manifest() {
-        use chroma_storage::s3::s3_client_for_test_with_new_bucket;
-
-        let storage = s3_client_for_test_with_new_bucket().await;
+    async fn test_head_returns_error_for_nonexistent_manifest() {
+        let storage = crate::storage::Storage::in_memory();
         let prefix = "test-head-nonexistent";
         let throttle_options = crate::ThrottleOptions::default();
 
-        let fake_etag = chroma_storage::ETag("fake-etag".to_string());
+        let fake_etag = crate::storage::ETag("fake-etag".to_string());
 
         let result = ManifestManager::head(&throttle_options, &storage, prefix, &fake_etag).await;
         assert!(
@@ -1024,10 +999,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_head_returns_false_for_non_matching_etag() {
-        use chroma_storage::s3::s3_client_for_test_with_new_bucket;
-
-        let storage = s3_client_for_test_with_new_bucket().await;
+    async fn test_head_returns_false_for_non_matching_etag() {
+        let storage = crate::storage::Storage::in_memory();
         let prefix = "test-head-non-matching";
         let throttle_options = crate::ThrottleOptions::default();
 
@@ -1042,7 +1015,7 @@ mod tests {
         .await
         .unwrap();
 
-        let fake_etag = chroma_storage::ETag("fake-etag-wont-match".to_string());
+        let fake_etag = crate::storage::ETag("fake-etag-wont-match".to_string());
 
         let result = ManifestManager::head(&throttle_options, &storage, prefix, &fake_etag)
             .await
@@ -1051,8 +1024,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_load_intrinsic_cursor_returns_none_when_absent() {
-        let storage = Arc::new(s3_client_for_test_with_new_bucket().await);
+    async fn test_load_intrinsic_cursor_returns_none_when_absent() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-load-intrinsic-none";
         ManifestManager::initialize(
             &LogWriterOptions::default(),
@@ -1083,8 +1056,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_k8s_integration_load_intrinsic_cursor_returns_position_after_update() {
-        let storage = Arc::new(s3_client_for_test_with_new_bucket().await);
+    async fn test_load_intrinsic_cursor_returns_position_after_update() {
+        let storage = Arc::new(crate::storage::Storage::in_memory());
         let prefix = "test-load-intrinsic-after";
         ManifestManager::initialize(
             &LogWriterOptions::default(),
