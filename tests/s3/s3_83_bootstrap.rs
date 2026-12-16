@@ -9,13 +9,10 @@ use s3wal::{
 
 #[tokio::test]
 async fn test_83_bootstrap() {
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_83_bootstrap";
     const WRITER: &str = "test_83_bootstrap writer";
@@ -62,7 +59,7 @@ async fn test_83_bootstrap() {
         .await
         .unwrap();
     assert_eq!(1, scan.len());
-    let (_, records, _, _) = reader.read_parquet(&scan[0]).await.unwrap();
+    let (_, records, _, _) = reader.read_records(&scan[0]).await.unwrap();
     for (returned, expected) in std::iter::zip(records, messages) {
         assert_eq!(returned.1, expected);
     }

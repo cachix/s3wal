@@ -9,7 +9,7 @@ use s3wal::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
 use s3wal::storage::{ETag, Storage, StorageError};
 use s3wal::{
     create_s3_factories, Error, LogReader, LogReaderOptions, LogWriterOptions, Manifest,
-    ManifestAndWitness, ManifestRefresh, ManifestWitness,
+    ManifestAndWitness, ManifestRefresh,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -79,7 +79,7 @@ impl Endpoint {
         state.etag = "\"second\"".to_string();
         ManifestAndWitness {
             manifest: state.manifest.clone(),
-            witness: ManifestWitness::ETag(ETag(state.etag.clone())),
+            witness: ETag(state.etag.clone()),
         }
     }
 
@@ -144,7 +144,7 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
         state.requests.push(request.clone());
         (
             state.responses.pop_front().unwrap_or(Response::Object),
-            serde_json::to_vec(&state.manifest).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"s3wal-v2": state.manifest})).unwrap(),
             state.etag.clone(),
         )
     };

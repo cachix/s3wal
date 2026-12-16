@@ -38,13 +38,13 @@ pub async fn copy<
                 .ok_or_else(|| Error::internal(file!(), line!()))?;
             let fragment_attributes = fragment_attributes.clone();
             futures.push(async move {
-                let (_, messages, _, ts) = match reader.read_parquet(&fragment).await {
+                let (_, messages, _, ts) = match reader.read_records(&fragment).await {
                     Ok(x) => x,
                     Err(err) => return Err(err),
                 };
                 let messages = messages.into_iter().map(|(_, d)| d).collect::<Vec<_>>();
                 fragment_publisher
-                    .upload_parquet(&pointer, messages, fragment_attributes, ts)
+                    .upload_fragment(&pointer, messages, fragment_attributes, ts)
                     .await?;
                 Ok(fragment)
             });

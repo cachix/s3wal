@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ops::Add;
 use std::sync::Arc;
 
@@ -13,52 +12,12 @@ use crate::interfaces::{
 use crate::manifest::unprefixed_snapshot_path;
 use crate::writer::OnceLogWriter;
 use crate::{
-    deserialize_setsum, prefixed_fragment_path, serialize_setsum, Error, Fragment,
-    FragmentIdentifier, FragmentSeqNo, FragmentUuid, GarbageCollectionOptions, LogPosition,
-    LogWriterOptions, Manifest, ScrubError, Snapshot, SnapshotCache, SnapshotPointer,
-    ThrottleOptions,
+    deserialize_setsum, prefixed_fragment_path, serialize_setsum, Error, Fragment, FragmentSeqNo,
+    GarbageCollectionOptions, LogPosition, LogWriterOptions, Manifest, ScrubError, Snapshot,
+    SnapshotCache, SnapshotPointer, ThrottleOptions,
 };
 
 const GARBAGE_PATH: &str = "gc/GARBAGE";
-
-////////////////////////////////////// GarbageCollectionState //////////////////////////////////////
-
-/// Token produced by GC phase 1 and consumed by phase 3.
-///
-/// Carries the set of UUID-identified fragments that were affirmatively collected in phase 1.
-/// Phase 3 deletes these unconditionally, while applying a grace period to any other unlisted
-/// fragments found on storage.
-#[derive(Clone, Debug, Default)]
-pub struct GarbageCollectionState {
-    /// UUID fragments known to have been collected in phase 1.
-    collected_uuids: HashSet<FragmentUuid>,
-}
-
-impl GarbageCollectionState {
-    /// Returns an empty state for callers that do not use UUID-based fragments.
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Returns the set of affirmatively collected UUIDs.
-    pub fn collected_uuids(&self) -> &HashSet<FragmentUuid> {
-        &self.collected_uuids
-    }
-
-    /// Build state from the manifest and the garbage that was just computed.
-    ///
-    /// The manifest still contains the fragments at this point (phase 2 has not run), so we
-    /// extract UUIDs whose position_limit falls within the garbage range.
-    pub fn from_manifest_and_garbage(manifest: &Manifest, garbage: &Garbage) -> Self {
-        let collected_uuids = manifest
-            .fragments
-            .iter()
-            .filter(|f| f.limit <= garbage.first_to_keep)
-            .filter_map(|f| f.seq_no.as_uuid())
-            .collect();
-        Self { collected_uuids }
-    }
-}
 
 ////////////////////////////////////////////// Garbage /////////////////////////////////////////////
 
@@ -69,15 +28,6 @@ pub struct Garbage {
     pub snapshot_for_root: Option<SnapshotPointer>,
     pub fragments_to_drop_start: FragmentSeqNo,
     pub fragments_to_drop_limit: FragmentSeqNo,
-    /// Exclusive upper bound of the UUID range to drop.  Any fragment in storage with a UUID
-    /// less than this limit will be deleted, including orphaned fragments from clients that
-    /// replicated but could not write to Spanner.  When all UUID fragments in the manifest are
-    /// collected, this is set to max_dropped_uuid + 1.  None if no UUID fragments are being
-    /// dropped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fragments_to_drop_uuid_limit: Option<FragmentUuid>,
-    #[serde(default)]
-    pub fragments_are_uuids: bool,
     #[serde(
         deserialize_with = "deserialize_setsum",
         serialize_with = "serialize_setsum"
@@ -94,16 +44,9 @@ impl Garbage {
             snapshot_for_root: None,
             fragments_to_drop_start: FragmentSeqNo::ZERO,
             fragments_to_drop_limit: FragmentSeqNo::ZERO,
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
             setsum_to_discard: Setsum::default(),
             first_to_keep: LogPosition::from_offset(1),
         }
-    }
-
-    pub fn check_invariants_for_repl(&self) -> Result<(), Error> {
-        // TODO(rescrv, mcmr):  Scrub more.
-        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,7 +62,7 @@ impl Garbage {
         manifest: &Manifest,
         snapshots: &dyn SnapshotCache,
         manifest_publisher: &dyn ManifestPublisher<P>,
-        mut first_to_keep: LogPosition,
+        first_to_keep: LogPosition,
     ) -> Result<Option<Self>, Error> {
         let dropped_snapshots = manifest
             .snapshots
@@ -147,14 +90,12 @@ impl Garbage {
             snapshot_for_root: None,
             fragments_to_drop_start: FragmentSeqNo::ZERO,
             fragments_to_drop_limit: FragmentSeqNo::ZERO,
-            fragments_to_drop_uuid_limit: None,
             setsum_to_discard: Setsum::default(),
-            fragments_are_uuids: manifest
-                .fragments
-                .iter()
-                .all(|f| matches!(f.seq_no, FragmentIdentifier::Uuid(_))),
             first_to_keep,
         };
+        // A whole snapshot can precede a partial one. Dropping it advances
+        // the actual boundary without changing the requested cutoff.
+        let mut dropped_through = manifest.oldest_timestamp();
         let mut first = true;
         let mut drop_acc = Setsum::default();
         for snap in dropped_snapshots {
@@ -164,20 +105,21 @@ impl Garbage {
                     snapshots,
                     manifest_publisher,
                     &mut first,
-                    &mut first_to_keep,
+                    &mut dropped_through,
                 )
                 .await?;
         }
         for frag in dropped_fragments {
-            drop_acc += ret.drop_fragment(frag, &mut first, &mut first_to_keep)?;
+            drop_acc += ret.drop_fragment(frag, &mut first, &mut dropped_through)?;
         }
         for snap in replaced_snapshots {
             let (drop_delta, root) = ret
-                .replace_snapshot(
+                .replace_snapshot_until(
                     snap,
                     snapshots,
                     manifest_publisher,
-                    &mut first_to_keep,
+                    first_to_keep,
+                    &mut dropped_through,
                     &mut first,
                 )
                 .await?;
@@ -189,19 +131,7 @@ impl Garbage {
                 "setsums don't balance".to_string(),
             ))));
         }
-        if ret.fragments_are_uuids && ret.fragments_to_drop_uuid_limit.is_some() {
-            let min_remaining_uuid = manifest
-                .fragments
-                .iter()
-                .filter(|frag| frag.limit > first_to_keep)
-                .filter_map(|frag| frag.seq_no.as_uuid())
-                .min();
-            ret.fragments_to_drop_uuid_limit = min_remaining_uuid.or_else(|| {
-                ret.fragments_to_drop_uuid_limit
-                    .and_then(|max_dropped| max_dropped.successor())
-            });
-        }
-        ret.first_to_keep = first_to_keep;
+        ret.first_to_keep = dropped_through;
         if !first {
             Ok(Some(ret))
         } else {
@@ -266,12 +196,11 @@ impl Garbage {
         }
         let start = self.fragments_to_drop_start.as_u64();
         let limit = self.fragments_to_drop_limit.as_u64();
-        paths.into_iter().chain((start..limit).map(move |seq_no| {
-            prefixed_fragment_path(
-                &prefix,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(seq_no)),
-            )
-        }))
+        paths.into_iter().chain(
+            (start..limit).map(move |seq_no| {
+                prefixed_fragment_path(&prefix, FragmentSeqNo::from_u64(seq_no))
+            }),
+        )
     }
 
     pub async fn install_new_snapshots<P: FragmentPointer>(
@@ -290,39 +219,22 @@ impl Garbage {
         first: &mut bool,
         first_to_keep: &mut LogPosition,
     ) -> Result<Setsum, Error> {
-        match frag.seq_no {
-            FragmentIdentifier::SeqNo(seq_no) => {
-                if *first {
-                    self.fragments_to_drop_start = seq_no;
-                    self.fragments_to_drop_limit = seq_no.successor().ok_or_else(|| {
-                        Error::ScrubError(Box::new(ScrubError::Internal(
-                            "fragment sequence number has no successor".to_string(),
-                        )))
-                    })?;
-                } else {
-                    if seq_no != self.fragments_to_drop_limit {
-                        return Err(Error::ScrubError(Box::new(
-                            ScrubError::NonContiguousFragments {
-                                expected: self.fragments_to_drop_limit,
-                                got: seq_no,
-                            },
-                        )));
-                    }
-                    self.fragments_to_drop_limit = seq_no.successor().ok_or_else(|| {
-                        Error::ScrubError(Box::new(ScrubError::Internal(
-                            "fragment sequence number has no successor".to_string(),
-                        )))
-                    })?;
-                }
-            }
-            FragmentIdentifier::Uuid(uuid) => {
-                self.fragments_to_drop_uuid_limit = Some(
-                    self.fragments_to_drop_uuid_limit
-                        .map(|existing| std::cmp::max(existing, uuid))
-                        .unwrap_or(uuid),
-                );
-            }
+        let seq_no = frag.seq_no;
+        if *first {
+            self.fragments_to_drop_start = seq_no;
+        } else if seq_no != self.fragments_to_drop_limit {
+            return Err(Error::ScrubError(Box::new(
+                ScrubError::NonContiguousFragments {
+                    expected: self.fragments_to_drop_limit,
+                    got: seq_no,
+                },
+            )));
         }
+        self.fragments_to_drop_limit = seq_no.successor().ok_or_else(|| {
+            Error::ScrubError(Box::new(ScrubError::Internal(
+                "fragment sequence number has no successor".to_string(),
+            )))
+        })?;
         self.setsum_to_discard += frag.setsum;
         *first = false;
         *first_to_keep = frag.limit;
@@ -386,6 +298,26 @@ impl Garbage {
         first_to_keep: &mut LogPosition,
         first: &mut bool,
     ) -> Result<(Setsum, Option<SnapshotPointer>), Error> {
+        self.replace_snapshot_until(
+            ptr,
+            snapshot_cache,
+            manifest_publisher,
+            *first_to_keep,
+            first_to_keep,
+            first,
+        )
+        .await
+    }
+
+    async fn replace_snapshot_until<P: FragmentPointer>(
+        &mut self,
+        ptr: &SnapshotPointer,
+        snapshot_cache: &dyn SnapshotCache,
+        manifest_publisher: &dyn ManifestPublisher<P>,
+        cutoff: LogPosition,
+        dropped_through: &mut LogPosition,
+        first: &mut bool,
+    ) -> Result<(Setsum, Option<SnapshotPointer>), Error> {
         let snapshot = match snapshot_cache.get(ptr).await? {
             Some(snapshot) => snapshot,
             None => match manifest_publisher.snapshot_load(ptr).await? {
@@ -404,16 +336,16 @@ impl Garbage {
         let mut snapshots_to_keep = vec![];
         let mut snapshots_to_split = vec![];
         for frag in snapshot.fragments.iter() {
-            if frag.limit <= *first_to_keep {
+            if frag.limit <= cutoff {
                 fragments_to_drop.push(frag);
             } else {
                 fragments_to_keep.push(frag.clone());
             }
         }
         for snap in snapshot.snapshots.iter() {
-            if snap.limit <= *first_to_keep {
+            if snap.limit <= cutoff {
                 snapshots_to_drop.push(snap);
-            } else if (snap.start..snap.limit).contains(first_to_keep) {
+            } else if (snap.start..snap.limit).contains(&cutoff) {
                 snapshots_to_split.push(snap.clone());
             } else {
                 snapshots_to_keep.push(snap.clone());
@@ -448,18 +380,19 @@ impl Garbage {
                     snapshot_cache,
                     manifest_publisher,
                     first,
-                    first_to_keep,
+                    dropped_through,
                 )
                 .await?;
         }
         let new_snapshot_pointer;
         // SAFETY(rescrv):  This has 0 or 1 elements by the snapshot balance check above.
         if let Some(to_split) = snapshots_to_split.pop() {
-            let (drop_delta, new_child) = Box::pin(self.replace_snapshot(
+            let (drop_delta, new_child) = Box::pin(self.replace_snapshot_until(
                 &to_split,
                 snapshot_cache,
                 manifest_publisher,
-                first_to_keep,
+                cutoff,
+                dropped_through,
                 first,
             ))
             .await?;
@@ -502,7 +435,7 @@ impl Garbage {
             new_snapshot_pointer = Some(ptr.clone());
         }
         for frag in fragments_to_drop.iter() {
-            drop_acc += self.drop_fragment(frag, first, first_to_keep)?;
+            drop_acc += self.drop_fragment(frag, first, dropped_through)?;
         }
         Ok((drop_acc, new_snapshot_pointer))
     }
@@ -532,9 +465,7 @@ impl Garbage {
             snapshot_for_root: None,
             fragments_to_drop_start: seq_no,
             fragments_to_drop_limit: seq_no,
-            fragments_to_drop_uuid_limit: None,
             setsum_to_discard: Setsum::default(),
-            fragments_are_uuids: false,
             first_to_keep: offset,
         };
         for snapshot in manifest.snapshots.iter() {
@@ -580,6 +511,12 @@ impl<
         Ok(Self { log })
     }
 
+    /// Sweep retired fragment keys without changing the pending GC plan.
+    /// See [`crate::LogWriter::cleanup_retired_fragments`] for details.
+    pub async fn cleanup_retired_fragments(&self) -> Result<usize, Error> {
+        self.log.cleanup_retired_fragments().await
+    }
+
     /// Perform phase 0 of garbage collection: reset any pending gc/GARBAGE state to empty.
     pub async fn garbage_collect_phase0_reset_garbage(
         &self,
@@ -592,7 +529,7 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<GarbageCollectionState>, Error> {
+    ) -> Result<bool, Error> {
         self.log
             .garbage_collect_phase1_compute_garbage(options, keep_at_least)
             .await
@@ -601,10 +538,9 @@ impl<
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
-        gc_state: &GarbageCollectionState,
     ) -> Result<(), Error> {
         self.log
-            .garbage_collect_phase3_delete_garbage(options, gc_state)
+            .garbage_collect_phase3_delete_garbage(options)
             .await
     }
 }
@@ -614,7 +550,6 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn case_seen_in_the_wild() {
@@ -724,7 +659,7 @@ mod tests {
         assert_eq!(garbage.snapshots_to_make[0].fragments.len(), 1);
         assert_eq!(
             garbage.snapshots_to_make[0].fragments[0].seq_no,
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1))
+            FragmentSeqNo::from_u64(1)
         );
 
         // Verify snapshot_for_root
@@ -764,154 +699,21 @@ mod tests {
     }
 
     #[test]
-    fn drop_fragment_tracks_uuid_range() {
-        let uuid1 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea101").unwrap(),
-        );
-        let uuid2 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea102").unwrap(),
-        );
-        let mut garbage = Garbage::empty();
-        garbage.fragments_are_uuids = true;
-        let mut first = true;
-        let mut first_to_keep = LogPosition::from_offset(1);
-        let fragment1 = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea101.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid1),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(2),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        let fragment2 = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea102.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid2),
-            start: LogPosition::from_offset(2),
-            limit: LogPosition::from_offset(3),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        garbage
-            .drop_fragment(&fragment1, &mut first, &mut first_to_keep)
-            .unwrap();
-        garbage
-            .drop_fragment(&fragment2, &mut first, &mut first_to_keep)
-            .unwrap();
-        assert_eq!(garbage.fragments_to_drop_uuid_limit, Some(uuid2));
-        println!(
-            "drop_fragment_tracks_uuid_range: limit={:?}",
-            garbage.fragments_to_drop_uuid_limit
-        );
-    }
-
-    #[test]
-    fn drop_fragment_tracks_uuid_range_independent_of_order() {
-        let uuid1 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea101").unwrap(),
-        );
-        let uuid2 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea102").unwrap(),
-        );
-        let mut garbage = Garbage::empty();
-        garbage.fragments_are_uuids = true;
-        let mut first = true;
-        let mut first_to_keep = LogPosition::from_offset(1);
-        let fragment_high = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea102.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid2),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(2),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        let fragment_low = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea101.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid1),
-            start: LogPosition::from_offset(2),
-            limit: LogPosition::from_offset(3),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        garbage
-            .drop_fragment(&fragment_high, &mut first, &mut first_to_keep)
-            .unwrap();
-        garbage
-            .drop_fragment(&fragment_low, &mut first, &mut first_to_keep)
-            .unwrap();
-        println!(
-            "drop_fragment_tracks_uuid_range_independent_of_order: limit={:?}",
-            garbage.fragments_to_drop_uuid_limit
-        );
-        assert_eq!(garbage.fragments_to_drop_uuid_limit, Some(uuid2));
-    }
-
-    #[test]
-    fn all_uuid_fragments_dropped_yields_successor_limit() {
-        let uuid1 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea101").unwrap(),
-        );
-        let uuid2 = FragmentUuid::from_uuid(
-            Uuid::parse_str("018f0f72-7a4f-7b2e-b836-a49e4f8ea102").unwrap(),
-        );
-        let uuid2_successor = uuid2.successor().expect("uuid2 should have a successor");
-        let mut garbage = Garbage::empty();
-        garbage.fragments_are_uuids = true;
-        let mut first = true;
-        let mut first_to_keep = LogPosition::from_offset(1);
-        let fragment1 = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea101.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid1),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(2),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        let fragment2 = Fragment {
-            path: "log/Uuid=018f0f72-7a4f-7b2e-b836-a49e4f8ea102.parquet".to_string(),
-            seq_no: FragmentIdentifier::Uuid(uuid2),
-            start: LogPosition::from_offset(2),
-            limit: LogPosition::from_offset(3),
-            num_bytes: 1,
-            setsum: Setsum::default(),
-        };
-        garbage
-            .drop_fragment(&fragment1, &mut first, &mut first_to_keep)
-            .unwrap();
-        garbage
-            .drop_fragment(&fragment2, &mut first, &mut first_to_keep)
-            .unwrap();
-        assert_eq!(garbage.fragments_to_drop_uuid_limit, Some(uuid2));
-        // Simulate what Garbage::new does when no remaining UUID fragments exist:
-        // min_remaining_uuid is None, so the fallback uses max_dropped.successor().
-        let min_remaining_uuid: Option<FragmentUuid> = None;
-        garbage.fragments_to_drop_uuid_limit = min_remaining_uuid.or_else(|| {
-            garbage
-                .fragments_to_drop_uuid_limit
-                .and_then(|max_dropped| max_dropped.successor())
-        });
-        assert_eq!(garbage.fragments_to_drop_uuid_limit, Some(uuid2_successor));
-        println!(
-            "all_uuid_fragments_dropped_yields_successor_limit: limit={:?}",
-            garbage.fragments_to_drop_uuid_limit
-        );
-    }
-
-    #[test]
     fn drop_fragment_rejects_gap_in_seq_no() {
         let mut garbage = Garbage::empty();
         let mut first = true;
         let mut first_to_keep = LogPosition::from_offset(1);
         let fragment1 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(2),
             num_bytes: 1,
             setsum: Setsum::default(),
         };
         let fragment3 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(3),
             start: LogPosition::from_offset(3),
             limit: LogPosition::from_offset(4),
             num_bytes: 1,
@@ -938,16 +740,16 @@ mod tests {
         let mut first = true;
         let mut first_to_keep = LogPosition::from_offset(1);
         let fragment2 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(2),
             num_bytes: 1,
             setsum: Setsum::default(),
         };
         let fragment1 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(2),
             limit: LogPosition::from_offset(3),
             num_bytes: 1,
@@ -974,24 +776,24 @@ mod tests {
         let mut first = true;
         let mut first_to_keep = LogPosition::from_offset(1);
         let fragment1 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(2),
             num_bytes: 1,
             setsum: Setsum::default(),
         };
         let fragment2 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(2),
             limit: LogPosition::from_offset(3),
             num_bytes: 1,
             setsum: Setsum::default(),
         };
         let fragment3 = Fragment {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(3),
             start: LogPosition::from_offset(3),
             limit: LogPosition::from_offset(4),
             num_bytes: 1,

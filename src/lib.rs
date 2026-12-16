@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 // Re-export Setsum publicly for downstream crates
 pub use setsum::Setsum;
@@ -13,10 +12,10 @@ mod backoff;
 mod copy;
 mod cursors;
 mod destroy;
+mod fragment;
 mod gc;
 pub mod interfaces;
 mod manifest;
-mod quorum_writer;
 mod reader;
 mod snapshot_cache;
 pub mod storage;
@@ -26,27 +25,25 @@ pub use backoff::ExponentialBackoff;
 pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
-pub use gc::{Garbage, GarbageCollectionState, GarbageCollector};
+pub use gc::{Garbage, GarbageCollector};
 pub use interfaces::s3::{
-    create_s3_factories, upload_parquet, ManifestManager, ManifestReader, S3FragmentManagerFactory,
-    S3FragmentPuller, S3FragmentUploader, S3ManifestManagerFactory,
+    create_s3_factories, upload_fragment, ManifestManager, ManifestReader,
+    S3FragmentManagerFactory, S3FragmentPuller, S3FragmentUploader, S3ManifestManagerFactory,
 };
 pub use interfaces::{
-    fragment_upload_replica_fault_label, AppendWork, BatchManager,
-    FaultInjectingFragmentManagerFactory, FragmentConsumer, FragmentManagerFactory, FragmentPin,
-    FragmentPointer, FragmentPublisher, FragmentUploadFault, FragmentUploadFaultInjector,
-    FragmentUploader, ManifestConsumer, ManifestManagerFactory, ManifestPublisher, ManifestWitness,
-    PositionWitness, FRAGMENT_UPLOAD_FAULT_LABEL, FRAGMENT_UPLOAD_REPLICA_FAULT_LABELS,
+    AppendWork, BatchManager, FaultInjectingFragmentManagerFactory, FragmentConsumer,
+    FragmentManagerFactory, FragmentPin, FragmentPointer, FragmentPublisher, FragmentUploadFault,
+    FragmentUploadFaultInjector, FragmentUploader, ManifestConsumer, ManifestManagerFactory,
+    ManifestPublisher, ManifestWitness, FRAGMENT_UPLOAD_FAULT_LABEL,
 };
 pub use manifest::{
     unprefixed_snapshot_path, Manifest, ManifestAndWitness, ManifestBounds,
     ManifestBoundsAndWitness, ManifestRefresh, Snapshot, SnapshotPointer,
 };
 pub use object_store;
-pub use quorum_writer::write_quorum;
 pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use snapshot_cache::SnapshotCache;
-pub use storage::{ETag, Storage, StorageError, StorageWrapper};
+pub use storage::{ETag, Storage, StorageError};
 pub use writer::{now_micros, LogWriter, MarkDirty};
 
 /// A writer backed by one S3-compatible bucket.
@@ -56,14 +53,25 @@ pub type S3LogWriter =
 /// Open a log, creating it if the manifest does not exist.
 ///
 /// Use a distinct prefix for each log. The store must support conditional
-/// create and update by ETag. For custom options use [create_s3_factories]
-/// and [LogWriter::open_or_initialize].
+/// create and update by ETag. Uses [Profile::Latency]. To choose another
+/// profile, use [open_with_profile].
 pub async fn open_or_initialize(
     store: Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     writer: &str,
 ) -> Result<S3LogWriter, Error> {
-    let options = LogWriterOptions::default();
+    open_with_profile(store, prefix, writer, Profile::Latency).await
+}
+
+/// Open or initialize a log with a writer profile. Profiles affect scheduling
+/// only. All profiles use the same storage format and durability checks.
+pub async fn open_with_profile(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    writer: &str,
+    profile: Profile,
+) -> Result<S3LogWriter, Error> {
+    let options = LogWriterOptions::from(profile);
     let (fragments, manifests) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -84,6 +92,8 @@ pub enum Error {
     #[default]
     #[error("success")]
     Success,
+    #[error("invalid log prefix {0:?}, expected a nonempty relative object path without a trailing slash")]
+    InvalidPrefix(String),
     #[error("uninitialized log")]
     UninitializedLog,
     #[error("already initialized log")]
@@ -125,8 +135,6 @@ pub enum Error {
     Internal { file: String, line: u32 },
     #[error("could not find FSN in path: {0}")]
     MissingFragmentSequenceNumber(String),
-    #[error("manifest missing for log {log_id}")]
-    ManifestMissing { log_id: Uuid },
     #[error("corrupt manifest: {0}")]
     CorruptManifest(String),
     #[error("corrupt fragment: {0}")]
@@ -143,8 +151,6 @@ pub enum Error {
     GarbageCollectionPrecondition(SnapshotPointerOrFragmentIdentifier),
     #[error("scrub error: {0}")]
     ScrubError(#[from] Box<ScrubError>),
-    #[error("parquet error: {0}")]
-    ParquetError(#[from] Arc<parquet::errors::ParquetError>),
     #[error("storage error: {0}")]
     StorageError(#[from] Arc<crate::storage::StorageError>),
     #[error("overflow error: {0}")]
@@ -378,10 +384,11 @@ impl std::ops::AddAssign<usize> for LogPosition {
 /// for different prefixes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ThrottleOptions {
-    /// The maximum number of bytes to batch.  Defaults to 64MB (2 * GRPC max payload size).
+    /// Target maximum fragment payload in bytes. Defaults to 64 MB.
     #[serde(default = "ThrottleOptions::default_batch_size_bytes")]
     pub batch_size_bytes: usize,
-    /// The maximum number of microseconds to batch.  Defaults to 100ms or 100_000us.
+    /// Minimum interval between fragment starts in microseconds. Defaults to 500.
+    /// The throughput limit also applies. The first write can start immediately.
     #[serde(default = "ThrottleOptions::default_batch_interval_us")]
     pub batch_interval_us: usize,
     /// The maximum number of operations per second to allow.  Defaults to 2_000.
@@ -398,7 +405,7 @@ impl ThrottleOptions {
     }
 
     fn default_batch_interval_us() -> usize {
-        100_000
+        500
     }
 
     fn default_throughput() -> usize {
@@ -412,15 +419,10 @@ impl ThrottleOptions {
 
 impl Default for ThrottleOptions {
     fn default() -> Self {
-        ThrottleOptions {
-            // Batch for at least 20ms.
-            batch_interval_us: Self::default_batch_interval_us(),
-            // Set a batch size of 8MB.
+        Self {
             batch_size_bytes: Self::default_batch_size_bytes(),
-            // Set a throughput that's approximately 5/7th the throughput of the throughput S3
-            // allows.  If we hit throttle errors at this throughput we have a case for support.
+            batch_interval_us: Self::default_batch_interval_us(),
             throughput: Self::default_throughput(),
-            // How much headroom we have for retries.
             headroom: Self::default_headroom(),
         }
     }
@@ -477,11 +479,12 @@ impl Default for SnapshotOptions {
 /// stable log before reporting success for [`Self::Durable`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppendContention {
-    /// The append's data is durable, but publication raced with another writer.
+    /// Publication was confirmed from the manifest or through recovery.
+    /// Later fragments may still need recovery. Do not resubmit the append.
     Durable,
     /// The append may be retried without first resolving an ambiguous write.
     Retryable,
-    /// Wal3 cannot determine whether the append became durable.
+    /// s3wal cannot determine whether the append became durable.
     Indeterminate,
 }
 
@@ -563,18 +566,80 @@ impl std::fmt::Debug for AppendOptions {
 
 ///////////////////////////////////////// LogWriterOptions /////////////////////////////////////////
 
-/// LogWriterOptions control the behavior of the log writer.
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+/// How a writer schedules appends. Choose independently for each writer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    /// Start writing immediately when the writer is available.
+    #[default]
+    Latency,
+    /// Batch concurrent appenders. After a successful write, briefly wait
+    /// for returning producers when multiple append calls were active.
+    Throughput,
+    /// Periodically let competing writers catch up after a burst of writes.
+    MultiWriter,
+}
+
+/// Options for the low-level writer and factory APIs. Use `profile.into()`
+/// to construct these from a [Profile].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogWriterOptions {
-    /// Default throttling options for fragments.
-    #[serde(default)]
-    pub throttle_fragment: ThrottleOptions,
-    /// Default throttling options for manifest.
-    #[serde(default)]
-    pub throttle_manifest: ThrottleOptions,
-    /// Default snapshot options for manifest.
-    #[serde(default)]
-    pub snapshot_manifest: SnapshotOptions,
+    /// The scheduling policy for appends.
+    pub profile: Profile,
+    #[serde(skip)]
+    pub(crate) throttle_fragment: ThrottleOptions,
+    #[serde(skip)]
+    pub(crate) throttle_manifest: ThrottleOptions,
+    #[serde(skip)]
+    pub(crate) snapshot_manifest: SnapshotOptions,
+    #[serde(skip)]
+    pub(crate) refresh_before_recovery: bool,
+    #[serde(skip)]
+    pub(crate) yield_after_fragments: Option<usize>,
+}
+
+impl From<Profile> for LogWriterOptions {
+    fn from(profile: Profile) -> Self {
+        Self {
+            profile,
+            ..Self::default()
+        }
+    }
+}
+
+impl LogWriterOptions {
+    fn burst_size(&self) -> usize {
+        self.yield_after_fragments.unwrap_or(match self.profile {
+            Profile::MultiWriter => 4,
+            Profile::Latency | Profile::Throughput => 0,
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+impl LogWriterOptions {
+    pub fn test_snapshots(mut self, options: SnapshotOptions) -> Self {
+        self.snapshot_manifest = options;
+        self
+    }
+
+    pub fn test_snapshot_options(&self) -> SnapshotOptions {
+        self.snapshot_manifest
+    }
+
+    pub fn test_refresh(&mut self, enabled: bool) {
+        self.refresh_before_recovery = enabled;
+    }
+
+    pub fn test_yield_after(&mut self, burst: usize) {
+        self.yield_after_fragments = Some(burst);
+    }
+
+    pub fn test_fragment_throttle(&mut self) -> &mut ThrottleOptions {
+        &mut self.throttle_fragment
+    }
 }
 
 ///////////////////////////////////////// LogReaderOptions /////////////////////////////////////////
@@ -615,35 +680,11 @@ impl Default for CursorStoreOptions {
 ///////////////////////////////////// GarbageCollectionOptions /////////////////////////////////////
 
 /// GarbageCollectionOptions control the behavior of garbage collection.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct GarbageCollectionOptions {
     /// Default throttling options for deletes.
     #[serde(default)]
     pub throttle: ThrottleOptions,
-    /// Grace period that protects recently-created UUID fragments from deletion.
-    ///
-    /// A fragment uploaded to storage but not yet linked into the manifest looks like an orphan
-    /// to GC phase 3.  Because UUIDv7 encodes creation time, clamping the deletion limit to
-    /// (now - grace_period) ensures any in-flight fragment survives.  The value should exceed
-    /// the maximum expected latency between `assign_timestamp` (UUID generation) and
-    /// `publish_fragment` (manifest linkage), including clock skew across machines.
-    #[serde(default = "GarbageCollectionOptions::default_uuid_grace_period_secs")]
-    pub uuid_grace_period_secs: u64,
-}
-
-impl GarbageCollectionOptions {
-    fn default_uuid_grace_period_secs() -> u64 {
-        3600
-    }
-}
-
-impl Default for GarbageCollectionOptions {
-    fn default() -> Self {
-        Self {
-            throttle: ThrottleOptions::default(),
-            uuid_grace_period_secs: Self::default_uuid_grace_period_secs(),
-        }
-    }
 }
 
 /////////////////////////////////////////// FragmentSeqNo //////////////////////////////////////////
@@ -703,163 +744,8 @@ impl std::fmt::Display for FragmentSeqNo {
     }
 }
 
-/////////////////////////////////////////// FragmentUuid ///////////////////////////////////////////
-
-/// A FragmentUuid is a form of strongly-typed identifier for uuids that identify fragments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
-pub struct FragmentUuid(Uuid);
-
-impl FragmentUuid {
-    pub fn generate() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl PartialOrd for FragmentUuid {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for FragmentUuid {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.cmp(&other.0)
-    }
-}
-
-impl FragmentUuid {
-    /// Creates a new FragmentUuid from a Uuid.
-    pub fn from_uuid(uuid: Uuid) -> Self {
-        FragmentUuid(uuid)
-    }
-
-    /// Returns the underlying UUID as a little-endian u128.
-    pub fn as_u128_le(&self) -> u128 {
-        self.0.to_u128_le()
-    }
-
-    /// Returns the successor of this FragmentUuid, or None if this is the maximum.
-    pub fn successor(&self) -> Option<Self> {
-        let val = self.0.as_u128();
-        if val == u128::MAX {
-            None
-        } else {
-            Some(FragmentUuid(Uuid::from_u128(val + 1)))
-        }
-    }
-
-    /// Returns the minimum UUIDv7 for (now - grace_period).
-    ///
-    /// Garbage collection must not delete fragments that may have been recently created but not
-    /// yet linked into the manifest.  Because UUIDv7 encodes the creation timestamp, we can
-    /// compute a safe upper bound: any fragment whose UUID is >= the returned value might still
-    /// be in-flight and must not be deleted.  The grace period should be large enough to cover
-    /// the maximum expected latency between `assign_timestamp` (UUID generation) and
-    /// `publish_fragment` (manifest linkage), including clock skew across machines.
-    pub fn cutoff_for_grace_period(grace_period: std::time::Duration) -> Self {
-        let now = std::time::SystemTime::now();
-        let cutoff = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .saturating_sub(grace_period);
-        let cutoff_millis = cutoff.as_millis().min(u64::MAX as u128) as u64;
-        Self::minimum_for_millis_since_unix_epoch(cutoff_millis)
-    }
-
-    /// Returns the minimum possible UUIDv7 value for a millisecond Unix timestamp.
-    ///
-    /// This is the earliest UUID for the given timestamp, with zeroed random bits.
-    fn minimum_for_millis_since_unix_epoch(timestamp_millis: u64) -> Self {
-        let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&timestamp_millis.to_be_bytes()[2..]);
-        bytes[6] = 0x70;
-        bytes[8] = 0x80;
-        FragmentUuid(Uuid::from_u128(u128::from_be_bytes(bytes)))
-    }
-}
-
-impl std::fmt::Display for FragmentUuid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-//////////////////////////////////////// FragmentIdentifier ////////////////////////////////////////
-
-/// A FragmentIdentifier uniquely identifies a fragment within a log.
-///
-/// There are two variants:
-/// - `SeqNo(u64)`: A sequential number assigned in order of fragment creation. This variant
-///   supports operations like `successor()` and range-based garbage collection.
-/// - `Uuid(Uuid)`: A universally unique identifier. UUIDs are ordered by their byte
-///   representation, which for UUID v7 corresponds to temporal ordering.
-///
-/// A manifest must contain fragments of only one variant type (enforced by scrubbing).
-///
-/// Ordering: `SeqNo` variants compare by their inner u64. `Uuid` variants compare by their byte
-/// representation. Cross-variant comparison orders all `SeqNo` values before all `Uuid` values,
-/// but this should not occur in practice since manifests enforce uniformity.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, serde::Deserialize, serde::Serialize,
-)]
-#[serde(untagged)]
-pub enum FragmentIdentifier {
-    /// Sequential fragment identifier. Supports successor() and range-based operations.
-    SeqNo(FragmentSeqNo),
-    /// UUID-based fragment identifier. Ordered by byte representation.
-    Uuid(FragmentUuid),
-}
-
-impl FragmentIdentifier {
-    /// The first fragment identifier.
-    pub const BEGIN: FragmentIdentifier = FragmentIdentifier::SeqNo(FragmentSeqNo::BEGIN);
-
-    /// Returns the inner u64 for SeqNo variants, or None for Uuid variants.
-    pub fn as_seq_no(&self) -> Option<FragmentSeqNo> {
-        match self {
-            FragmentIdentifier::SeqNo(x) => Some(*x),
-            FragmentIdentifier::Uuid(_) => None,
-        }
-    }
-
-    /// Returns the inner Uuid for Uuid variants, or None for SeqNo variants.
-    pub fn as_uuid(&self) -> Option<FragmentUuid> {
-        match self {
-            FragmentIdentifier::SeqNo(_) => None,
-            FragmentIdentifier::Uuid(u) => Some(*u),
-        }
-    }
-
-    /// Returns the successor of this FragmentIdentifier, or None if this is the maximum or is a
-    /// Uuid.
-    pub fn successor(&self) -> Option<Self> {
-        match self {
-            FragmentIdentifier::SeqNo(x) => x.successor().map(FragmentIdentifier::SeqNo),
-            FragmentIdentifier::Uuid(_) => None,
-        }
-    }
-}
-
-impl std::fmt::Display for FragmentIdentifier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FragmentIdentifier::SeqNo(x) => write!(f, "{x}"),
-            FragmentIdentifier::Uuid(u) => write!(f, "{u}"),
-        }
-    }
-}
-
-impl From<FragmentSeqNo> for FragmentIdentifier {
-    fn from(seq_no: FragmentSeqNo) -> Self {
-        Self::SeqNo(seq_no)
-    }
-}
-
-impl From<FragmentUuid> for FragmentIdentifier {
-    fn from(uuid: FragmentUuid) -> Self {
-        Self::Uuid(uuid)
-    }
-}
+/// Fragments are identified by their sequence number within a log.
+pub type FragmentIdentifier = FragmentSeqNo;
 
 ///////////////////////////////////////////// Fragment /////////////////////////////////////////////
 
@@ -914,47 +800,23 @@ pub fn prefixed_fragment_path(prefix: &str, fragment_id: FragmentIdentifier) -> 
     format!("{prefix}/{}", unprefixed_fragment_path(fragment_id))
 }
 
-pub fn unprefixed_fragment_path(fragment_id: FragmentIdentifier) -> String {
-    // NOTE(rescrv):  The SeqNo case uses a bucket prefix to FragmentSeqNo.  This was done to aid
-    // in spreading reads out.  Research since then has shown this to be unnecessary since 2018
-    // when Amazon started splitting at more than just '/' characters.
-    //
-    // For that reason we don't prefix the UUID.
-    match fragment_id {
-        FragmentIdentifier::SeqNo(seq_no) => {
-            let bucket = seq_no.bucket();
-            format!(
-                "{}Bucket={:016x}/FragmentSeqNo={:016x}.parquet",
-                FRAGMENT_PREFIX_WITH_TRAILING_SLASH,
-                bucket,
-                seq_no.as_u64(),
-            )
-        }
-        FragmentIdentifier::Uuid(uuid) => {
-            format!(
-                "{}Uuid={}.parquet",
-                FRAGMENT_PREFIX_WITH_TRAILING_SLASH, uuid,
-            )
-        }
-    }
+pub fn unprefixed_fragment_path(seq_no: FragmentSeqNo) -> String {
+    format!(
+        "{}Bucket={:016x}/FragmentSeqNo={:016x}.s3wal",
+        FRAGMENT_PREFIX_WITH_TRAILING_SLASH,
+        seq_no.bucket(),
+        seq_no.as_u64(),
+    )
 }
 
-pub fn parse_fragment_path(path: &str) -> Option<FragmentIdentifier> {
-    // FragmentIdentifier is always in the basename.
+pub fn parse_fragment_path(path: &str) -> Option<FragmentSeqNo> {
     let (_, basename) = path.rsplit_once('/')?;
-    let name = basename.strip_suffix(".parquet")?;
-    if let Some(number) = name.strip_prefix("FragmentSeqNo=") {
-        u64::from_str_radix(number, 16)
-            .ok()
-            .map(|n| FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(n)))
-    } else if let Some(uuid_str) = name.strip_prefix("Uuid=") {
-        uuid_str
-            .parse()
-            .ok()
-            .map(|u| FragmentIdentifier::Uuid(FragmentUuid::from_uuid(u)))
-    } else {
-        None
-    }
+    let number = basename
+        .strip_suffix(".s3wal")?
+        .strip_prefix("FragmentSeqNo=")?;
+    u64::from_str_radix(number, 16)
+        .ok()
+        .map(FragmentSeqNo::from_u64)
 }
 
 pub fn fragment_path(prefix: &str, path: &str) -> String {
@@ -1021,14 +883,12 @@ pub trait LogWriterTrait: std::fmt::Debug + Send + Sync + 'static {
 
     /// Perform phase 1 of garbage collection: compute garbage.
     ///
-    /// Returns `Ok(None)` when there is nothing to collect, or `Ok(Some(state))` carrying the
-    /// set of affirmatively collected UUID fragments.  The returned state must be passed to
-    /// phase 3.
+    /// Returns true if there is garbage to collect.
     async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<GarbageCollectionState>, Error>;
+    ) -> Result<bool, Error>;
 
     /// Perform phase 2 of garbage collection: update the manifest.
     async fn garbage_collect_phase2_update_manifest(
@@ -1038,13 +898,9 @@ pub trait LogWriterTrait: std::fmt::Debug + Send + Sync + 'static {
 
     /// Perform phase 3 of garbage collection: delete garbage files.
     ///
-    /// The `gc_state` argument must be the token returned by phase 1.  It tells phase 3 which
-    /// UUID fragments were affirmatively collected so they can be deleted without the grace
-    /// period that protects in-flight orphans.
     async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
-        gc_state: &GarbageCollectionState,
     ) -> Result<(), Error>;
 
     /// Perform all three phases of garbage collection in sequence.
@@ -1111,7 +967,7 @@ where
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<GarbageCollectionState>, Error> {
+    ) -> Result<bool, Error> {
         LogWriter::garbage_collect_phase1_compute_garbage(self, options, keep_at_least).await
     }
 
@@ -1125,9 +981,8 @@ where
     async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
-        gc_state: &GarbageCollectionState,
     ) -> Result<(), Error> {
-        LogWriter::garbage_collect_phase3_delete_garbage(self, options, gc_state).await
+        LogWriter::garbage_collect_phase3_delete_garbage(self, options).await
     }
 
     async fn garbage_collect(
@@ -1185,8 +1040,8 @@ pub trait LogReaderTrait: std::fmt::Debug + Send + Sync + 'static {
         short_read: &mut bool,
     ) -> Result<Vec<Fragment>, Error>;
 
-    /// Read a parquet fragment and return its contents.
-    async fn read_parquet(
+    /// Read a fragment and return its contents.
+    async fn read_records(
         &self,
         fragment: &Fragment,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
@@ -1194,17 +1049,17 @@ pub trait LogReaderTrait: std::fmt::Debug + Send + Sync + 'static {
     /// Read bytes from the fragment.
     async fn read_bytes(&self, fragment: &Fragment) -> Result<Arc<Vec<u8>>, Error>;
 
-    /// Parse parquet previously returned by read_bytes.
-    async fn parse_parquet(
+    /// Parse fragment bytes previously returned by read_bytes.
+    async fn parse_records(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
 
-    /// Parse parquet previously returned by read_bytes, skipping setsum computation.
-    async fn parse_parquet_fast(
+    /// Parse fragment bytes previously returned by read_bytes, skipping setsum computation.
+    async fn parse_records_fast(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
 
@@ -1287,31 +1142,31 @@ impl<
         LogReader::scan_with_cache(self, manifest, from, limits, short_read).await
     }
 
-    async fn read_parquet(
+    async fn read_records(
         &self,
         fragment: &Fragment,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::read_parquet(self, fragment).await
+        LogReader::read_records(self, fragment).await
     }
 
     async fn read_bytes(&self, fragment: &Fragment) -> Result<Arc<Vec<u8>>, Error> {
         LogReader::read_bytes(self, fragment).await
     }
 
-    async fn parse_parquet(
+    async fn parse_records(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::parse_parquet(self, parquet, starting_log_position).await
+        LogReader::parse_records(self, bytes, starting_log_position).await
     }
 
-    async fn parse_parquet_fast(
+    async fn parse_records_fast(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::parse_parquet_fast(self, parquet, starting_log_position).await
+        LogReader::parse_records_fast(self, bytes, starting_log_position).await
     }
 
     async fn scrub(&self, limits: reader::Limits) -> Result<ScrubSuccess, Vec<Error>> {
@@ -1338,6 +1193,40 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_pacing_defaults_match_deserialized_options() {
+        let defaults = LogWriterOptions::default().throttle_fragment;
+        assert_eq!(defaults.batch_interval_us, 500);
+        assert_eq!(defaults.throughput, 2_000);
+        let decoded: ThrottleOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded, defaults);
+        let overridden: ThrottleOptions =
+            serde_json::from_str(r#"{"batch_interval_us":100000}"#).unwrap();
+        assert_eq!(overridden.batch_interval_us, 100_000);
+    }
+
+    #[test]
+    fn profiles_round_trip_without_tuning_parameters() {
+        let defaults: LogWriterOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, LogWriterOptions::default());
+        assert_eq!(defaults.profile, Profile::Latency);
+        for (profile, name, burst) in [
+            (Profile::Latency, "latency", 0),
+            (Profile::Throughput, "throughput", 0),
+            (Profile::MultiWriter, "multi_writer", 4),
+        ] {
+            let options = LogWriterOptions::from(profile);
+            let config = serde_json::json!({"profile": name});
+            assert_eq!(serde_json::to_value(&options).unwrap(), config);
+            let decoded: LogWriterOptions = serde_json::from_value(config).unwrap();
+            assert_eq!(decoded, options);
+            assert_eq!(decoded.burst_size(), burst);
+        }
+        assert!(
+            serde_json::from_str::<LogWriterOptions>(r#"{"yield_after_fragments":1}"#).is_err()
+        );
+    }
 
     #[test]
     fn append_result_preserves_contention_semantics() {
@@ -1367,28 +1256,14 @@ mod tests {
     #[test]
     fn paths() {
         assert_eq!(
-            "THIS_IS_THE_COLLECTION/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet",
-            prefixed_fragment_path("THIS_IS_THE_COLLECTION", FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)))
-        );
-    }
-
-    #[test]
-    fn paths_uuid() {
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let path = prefixed_fragment_path(
-            "THIS_IS_THE_COLLECTION",
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid)),
-        );
-        println!("prefixed_fragment_path(Uuid(...)): {path}");
-        assert_eq!(
-            "THIS_IS_THE_COLLECTION/log/Uuid=550e8400-e29b-41d4-a716-446655440000.parquet",
-            path
+            "THIS_IS_THE_COLLECTION/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal",
+            prefixed_fragment_path("THIS_IS_THE_COLLECTION", FragmentSeqNo::from_u64(1))
         );
     }
 
     #[test]
     fn prefixed_fragment_path_seq_no_round_trip() {
-        let original = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(4097));
+        let original = FragmentSeqNo::from_u64(4097);
         let path = prefixed_fragment_path("test_prefix", original);
         println!("prefixed_fragment_path(SeqNo(4097)): {path}");
         let parsed = parse_fragment_path(&path);
@@ -1396,31 +1271,10 @@ mod tests {
     }
 
     #[test]
-    fn prefixed_fragment_path_uuid_round_trip() {
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let original = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid));
-        let path = prefixed_fragment_path("test_prefix", original);
-        println!("prefixed_fragment_path(Uuid(...)): {path}");
-        let parsed = parse_fragment_path(&path);
-        assert_eq!(parsed, Some(original));
-    }
-
-    #[test]
     fn fragment_identifier_serde_round_trip() {
-        let original = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42));
+        let original = FragmentSeqNo::from_u64(42);
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
-        println!("serialized FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42)): {serialized}");
-        let deserialized: FragmentIdentifier =
-            serde_json::from_str(&serialized).expect("deserialization should succeed");
-        assert_eq!(original, deserialized);
-    }
-
-    #[test]
-    fn fragment_identifier_uuid_serde_round_trip() {
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let original = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid));
-        let serialized = serde_json::to_string(&original).expect("serialization should succeed");
-        println!("serialized FragmentIdentifier::Uuid(...): {serialized}");
+        println!("serialized FragmentSeqNo::from_u64(42): {serialized}");
         let deserialized: FragmentIdentifier =
             serde_json::from_str(&serialized).expect("deserialization should succeed");
         assert_eq!(original, deserialized);
@@ -1428,35 +1282,21 @@ mod tests {
 
     #[test]
     fn parse_fragment_path_seq_no() {
-        let path = "prefix/log/Bucket=0000000000001000/FragmentSeqNo=0000000000001234.parquet";
+        let path = "prefix/log/Bucket=0000000000001000/FragmentSeqNo=0000000000001234.s3wal";
         let result = parse_fragment_path(path);
-        assert_eq!(
-            result,
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(0x1234)))
-        );
-    }
-
-    #[test]
-    fn parse_fragment_path_uuid() {
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let path = "prefix/log/Uuid=550e8400-e29b-41d4-a716-446655440000.parquet";
-        let result = parse_fragment_path(path);
-        assert_eq!(
-            result,
-            Some(FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid)))
-        );
+        assert_eq!(result, Some(FragmentSeqNo::from_u64(0x1234)));
     }
 
     #[test]
     fn parse_fragment_path_invalid() {
-        let path = "prefix/log/Unknown=something.parquet";
+        let path = "prefix/log/Unknown=something.s3wal";
         let result = parse_fragment_path(path);
         assert_eq!(result, None);
     }
 
     #[test]
     fn unprefixed_fragment_path_seq_no_round_trip() {
-        let original = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(4097));
+        let original = FragmentSeqNo::from_u64(4097);
         let path = unprefixed_fragment_path(original);
         println!("unprefixed_fragment_path(SeqNo(4097)): {path}");
         let parsed = parse_fragment_path(&path);
@@ -1464,20 +1304,10 @@ mod tests {
     }
 
     #[test]
-    fn unprefixed_fragment_path_uuid_round_trip() {
-        let uuid = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let original = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid));
-        let path = unprefixed_fragment_path(original);
-        println!("unprefixed_fragment_path(Uuid(...)): {path}");
-        let parsed = parse_fragment_path(&path);
-        assert_eq!(parsed, Some(original));
-    }
-
-    #[test]
     fn fragment_identifier_seq_no_ordering() {
-        let a = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1));
-        let b = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2));
-        let c = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(100));
+        let a = FragmentSeqNo::from_u64(1);
+        let b = FragmentSeqNo::from_u64(2);
+        let c = FragmentSeqNo::from_u64(100);
 
         assert!(a < b);
         assert!(b < c);
@@ -1486,185 +1316,8 @@ mod tests {
         assert!(c > b);
         assert!(c > a);
 
-        let same1 = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42));
-        let same2 = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42));
+        let same1 = FragmentSeqNo::from_u64(42);
+        let same2 = FragmentSeqNo::from_u64(42);
         assert_eq!(same1.cmp(&same2), std::cmp::Ordering::Equal);
-    }
-
-    #[test]
-    fn fragment_identifier_uuid_ordering() {
-        // UUIDs are ordered by their byte representation.
-        // These UUIDs differ in their last byte for easy comparison.
-        let uuid1 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let uuid2 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-        let uuid3 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440003").unwrap();
-
-        let a = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1));
-        let b = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2));
-        let c = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid3));
-
-        println!("uuid1: {uuid1}");
-        println!("uuid2: {uuid2}");
-        println!("uuid3: {uuid3}");
-
-        assert!(a < b, "uuid1 should be less than uuid2");
-        assert!(b < c, "uuid2 should be less than uuid3");
-        assert!(a < c, "uuid1 should be less than uuid3");
-        assert!(b > a, "uuid2 should be greater than uuid1");
-        assert!(c > b, "uuid3 should be greater than uuid2");
-        assert!(c > a, "uuid3 should be greater than uuid1");
-
-        let same1 = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2));
-        let same2 = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2));
-        assert_eq!(same1.cmp(&same2), std::cmp::Ordering::Equal);
-    }
-
-    #[test]
-    fn fragment_identifier_cross_variant_ordering() {
-        // Cross-variant comparison: SeqNo < Uuid
-        let seq_no = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(u64::MAX));
-        let uuid = FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid::Uuid::nil()));
-
-        assert!(
-            seq_no < uuid,
-            "SeqNo should always be less than Uuid in cross-variant comparison"
-        );
-        assert!(
-            uuid > seq_no,
-            "Uuid should always be greater than SeqNo in cross-variant comparison"
-        );
-    }
-
-    #[test]
-    fn fragment_identifier_sorting() {
-        let uuid1 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let uuid2 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-
-        let mut seq_nos = vec![
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        ];
-        seq_nos.sort();
-        assert_eq!(
-            seq_nos,
-            vec![
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-            ]
-        );
-
-        let mut uuids = vec![
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-        ];
-        uuids.sort();
-        assert_eq!(
-            uuids,
-            vec![
-                FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-                FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            ]
-        );
-    }
-
-    #[test]
-    fn fragment_identifier_max_finds_correct_value() {
-        // Test that .max() works correctly for SeqNo
-        let fragments_seq = [
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(5)),
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(8)),
-            FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        ];
-        let max_seq = fragments_seq.iter().max();
-        assert_eq!(
-            max_seq,
-            Some(&FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(8)))
-        );
-
-        // Test that .max() works correctly for Uuid
-        let uuid1 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let uuid2 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-        let uuid3 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440003").unwrap();
-        let fragments_uuid = [
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-            FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid3)),
-        ];
-        let max_uuid = fragments_uuid.iter().max();
-        assert_eq!(
-            max_uuid,
-            Some(&FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid3)))
-        );
-    }
-
-    #[test]
-    fn cutoff_for_grace_period_is_less_than_now() {
-        let cutoff = FragmentUuid::cutoff_for_grace_period(std::time::Duration::from_secs(3600));
-        let now = FragmentUuid::generate();
-        println!("cutoff_for_grace_period_is_less_than_now: cutoff={cutoff}, now={now}");
-        assert!(
-            cutoff < now,
-            "cutoff with a 1-hour grace period must be less than a freshly generated UUID"
-        );
-    }
-
-    #[test]
-    fn cutoff_for_zero_grace_period_is_close_to_now() {
-        let before = FragmentUuid::generate();
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let cutoff = FragmentUuid::cutoff_for_grace_period(std::time::Duration::ZERO);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let after = FragmentUuid::generate();
-        println!(
-            "cutoff_for_zero_grace_period_is_close_to_now: before={before}, cutoff={cutoff}, after={after}"
-        );
-        assert!(
-            cutoff >= before,
-            "zero grace period cutoff should be >= a UUID generated just before"
-        );
-        assert!(
-            cutoff <= after,
-            "zero grace period cutoff should be <= a UUID generated just after"
-        );
-    }
-
-    #[test]
-    fn cutoff_grace_period_protects_recent_fragment() {
-        let recent = FragmentUuid::generate();
-        let cutoff = FragmentUuid::cutoff_for_grace_period(std::time::Duration::from_secs(3600));
-        println!("cutoff_grace_period_protects_recent_fragment: recent={recent}, cutoff={cutoff}");
-        assert!(
-            recent >= cutoff,
-            "a fragment generated now must survive a 1-hour grace period cutoff"
-        );
-    }
-
-    #[test]
-    fn minimum_for_millis_since_unix_epoch_is_deterministic_and_minimal() {
-        let timestamp_millis = 1_700_000_000_123u64;
-
-        let first = FragmentUuid::minimum_for_millis_since_unix_epoch(timestamp_millis);
-        let second = FragmentUuid::minimum_for_millis_since_unix_epoch(timestamp_millis);
-        assert_eq!(first, second);
-
-        let expected_timestamp_bytes = timestamp_millis.to_be_bytes();
-        let mut expected_uuid_bytes = [0u8; 16];
-        expected_uuid_bytes[0..6].copy_from_slice(&expected_timestamp_bytes[2..]);
-        expected_uuid_bytes[6] = 0x70;
-        expected_uuid_bytes[8] = 0x80;
-
-        assert_eq!(first.0.as_bytes(), &expected_uuid_bytes);
-
-        let mut greater_bytes = [0u8; 16];
-        greater_bytes.copy_from_slice(first.0.as_bytes());
-        greater_bytes[7] = 1;
-        let greater = FragmentUuid(Uuid::from_u128(u128::from_be_bytes(greater_bytes)));
-        assert!(first < greater);
-
-        let next_millis = FragmentUuid::minimum_for_millis_since_unix_epoch(timestamp_millis + 1);
-        assert!(greater < next_millis);
     }
 }

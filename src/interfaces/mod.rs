@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use setsum::Setsum;
 use tracing::Span;
 
@@ -11,9 +9,9 @@ use object_store::Attributes;
 
 use crate::{
     reader::Limits, AppendOptions, CursorWitness, Error, Fragment, FragmentIdentifier,
-    FragmentSeqNo, FragmentUuid, Garbage, GarbageCollectionOptions, LogPosition, LogWriterOptions,
-    Manifest, ManifestAndWitness, ManifestBounds, ManifestBoundsAndWitness, ManifestRefresh,
-    Snapshot, SnapshotPointer, StorageWrapper, ThrottleOptions,
+    FragmentSeqNo, Garbage, GarbageCollectionOptions, LogPosition, LogWriterOptions, Manifest,
+    ManifestAndWitness, ManifestBounds, ManifestBoundsAndWitness, ManifestRefresh, Snapshot,
+    SnapshotPointer, ThrottleOptions,
 };
 
 pub mod batch_manager;
@@ -37,15 +35,11 @@ pub trait FragmentPointer: Clone + Send + Sync + 'static {
 
 impl FragmentPointer for (FragmentSeqNo, LogPosition) {
     fn try_create(ident: FragmentIdentifier, pos: LogPosition) -> Option<Self> {
-        if let FragmentIdentifier::SeqNo(seq_no) = ident {
-            Some((seq_no, pos))
-        } else {
-            None
-        }
+        Some((ident, pos))
     }
 
     fn identifier(&self) -> FragmentIdentifier {
-        FragmentIdentifier::SeqNo(self.0)
+        self.0
     }
 
     fn fragment_start(&self) -> Option<LogPosition> {
@@ -54,24 +48,6 @@ impl FragmentPointer for (FragmentSeqNo, LogPosition) {
 
     fn bootstrap(position: LogPosition) -> Self {
         (FragmentSeqNo::BEGIN, position)
-    }
-}
-
-impl FragmentPointer for FragmentUuid {
-    fn try_create(ident: FragmentIdentifier, _: LogPosition) -> Option<Self> {
-        if let FragmentIdentifier::Uuid(uuid) = ident {
-            Some(uuid)
-        } else {
-            None
-        }
-    }
-
-    fn identifier(&self) -> FragmentIdentifier {
-        FragmentIdentifier::Uuid(*self)
-    }
-
-    fn bootstrap(_: LogPosition) -> Self {
-        FragmentUuid::generate()
     }
 }
 
@@ -87,7 +63,6 @@ pub trait FragmentManagerFactory {
     async fn make_publisher(&self) -> Result<Self::Publisher, Error>;
     async fn make_consumer(&self) -> Result<Self::Consumer, Error>;
     async fn make_fragment_uploader(&self) -> Result<Self::Uploader, Error>;
-    async fn preferred_storage(&self) -> Storage;
     fn write_options(&self) -> LogWriterOptions;
 }
 
@@ -95,20 +70,6 @@ pub trait FragmentManagerFactory {
 
 /// The label used by downstream services to target s3wal fragment uploads with fault injection.
 pub const FRAGMENT_UPLOAD_FAULT_LABEL: &str = "s3wal.fragment_upload";
-/// The hard-coded fault labels used to target replicated s3wal fragment uploads by replica index.
-pub const FRAGMENT_UPLOAD_REPLICA_FAULT_LABELS: [&str; 3] = [
-    "s3wal.fragment_upload.0",
-    "s3wal.fragment_upload.1",
-    "s3wal.fragment_upload.2",
-];
-
-/// Returns the fault label for a specific replicated s3wal fragment upload replica index.
-pub fn fragment_upload_replica_fault_label(replica_idx: usize) -> Option<&'static str> {
-    FRAGMENT_UPLOAD_REPLICA_FAULT_LABELS
-        .get(replica_idx)
-        .copied()
-}
-
 /// Faults that can be injected immediately before a fragment upload begins.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FragmentUploadFault {
@@ -119,10 +80,6 @@ pub enum FragmentUploadFault {
 /// Supplies optional upload faults to s3wal without coupling the crate to a specific registry.
 pub trait FragmentUploadFaultInjector: Send + Sync + 'static {
     fn fault_for_upload(&self) -> Option<FragmentUploadFault>;
-
-    fn fault_for_replica_upload(&self, _replica_idx: usize) -> Option<FragmentUploadFault> {
-        None
-    }
 }
 
 impl FragmentUploadFaultInjector for () {
@@ -188,7 +145,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FaultInjectingFragmentUploade
 impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
     for FaultInjectingFragmentUploader<FP, U>
 {
-    async fn upload_parquet(
+    async fn upload_fragment(
         &self,
         pointer: &FP,
         messages: Vec<Vec<u8>>,
@@ -221,24 +178,16 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
             None => {}
         }
         self.inner
-            .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
+            .upload_fragment(pointer, messages, fragment_attributes, epoch_micros)
             .await
     }
 
-    async fn preferred_storage(&self) -> Storage {
-        self.inner.preferred_storage().await
+    fn storage(&self) -> &Storage {
+        self.inner.storage()
     }
 
-    async fn preferred_prefix(&self) -> String {
-        self.inner.preferred_prefix().await
-    }
-
-    async fn preferred_storage_wrapper(&self) -> &StorageWrapper {
-        self.inner.preferred_storage_wrapper().await
-    }
-
-    async fn storages(&self) -> &[StorageWrapper] {
-        self.inner.storages().await
+    fn prefix(&self) -> &str {
+        self.inner.prefix()
     }
 }
 
@@ -310,7 +259,7 @@ where
         }
     }
 
-    async fn upload_parquet(
+    async fn upload_fragment(
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
@@ -320,12 +269,12 @@ where
         match self {
             Self::Plain(publisher) => {
                 publisher
-                    .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
+                    .upload_fragment(pointer, messages, fragment_attributes, epoch_micros)
                     .await
             }
             Self::FaultInjecting(publisher) => {
                 publisher
-                    .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
+                    .upload_fragment(pointer, messages, fragment_attributes, epoch_micros)
                     .await
             }
         }
@@ -338,24 +287,17 @@ where
         }
     }
 
-    async fn preferred_storage(&self) -> Storage {
+    fn storage(&self) -> &Storage {
         match self {
-            Self::Plain(publisher) => publisher.preferred_storage().await,
-            Self::FaultInjecting(publisher) => publisher.preferred_storage().await,
+            Self::Plain(publisher) => publisher.storage(),
+            Self::FaultInjecting(publisher) => publisher.storage(),
         }
     }
 
-    async fn preferred_prefix(&self) -> String {
+    fn prefix(&self) -> &str {
         match self {
-            Self::Plain(publisher) => publisher.preferred_prefix().await,
-            Self::FaultInjecting(publisher) => publisher.preferred_prefix().await,
-        }
-    }
-
-    async fn storages(&self) -> Vec<StorageWrapper> {
-        match self {
-            Self::Plain(publisher) => publisher.storages().await,
-            Self::FaultInjecting(publisher) => publisher.storages().await,
+            Self::Plain(publisher) => publisher.prefix(),
+            Self::FaultInjecting(publisher) => publisher.prefix(),
         }
     }
 
@@ -443,10 +385,6 @@ where
         ))
     }
 
-    async fn preferred_storage(&self) -> Storage {
-        FragmentManagerFactory::preferred_storage(&self.inner).await
-    }
-
     fn write_options(&self) -> LogWriterOptions {
         self.inner.write_options()
     }
@@ -454,16 +392,7 @@ where
 
 ///////////////////////////////////////// FragmentUploader /////////////////////////////////////////
 
-/// The result of a successful parquet upload.
-///
-/// Contains:
-/// - `path`: The path where the fragment was stored.
-/// - `setsum`: The setsum of the fragment contents.
-/// - `num_bytes`: The size of the fragment in bytes.
-/// - `successful_regions`: The regions that successfully received the fragment.
-///   For single-region deployments, this is empty (all regions are implied).
-///   For multi-region deployments, this contains only the regions that actually
-///   stored the fragment successfully.
+/// A successfully stored fragment.
 #[derive(Clone, Debug)]
 pub struct UploadResult {
     /// The path where the fragment was stored.
@@ -472,15 +401,12 @@ pub struct UploadResult {
     pub setsum: Setsum,
     /// The size of the fragment in bytes.
     pub num_bytes: usize,
-    /// The regions that successfully received the fragment.
-    /// Empty for single-region deployments (all regions are implied).
-    pub successful_regions: Vec<String>,
 }
 
 #[async_trait::async_trait]
 pub trait FragmentUploader<FP: FragmentPointer>: Send + Sync + 'static {
-    /// upload a parquet fragment
-    async fn upload_parquet(
+    /// upload a fragment
+    async fn upload_fragment(
         &self,
         pointer: &FP,
         messages: Vec<Vec<u8>>,
@@ -488,17 +414,8 @@ pub trait FragmentUploader<FP: FragmentPointer>: Send + Sync + 'static {
         epoch_micros: u64,
     ) -> Result<UploadResult, Error>;
 
-    /// The preferred region for this cluster.
-    async fn preferred_storage(&self) -> Storage;
-
-    /// The prefix for the preferred storage.
-    async fn preferred_prefix(&self) -> String;
-
-    /// The preferred storage wrapper for this cluster.
-    async fn preferred_storage_wrapper(&self) -> &StorageWrapper;
-
-    /// The full list of storage wrappers for this cluster
-    async fn storages(&self) -> &[StorageWrapper];
+    fn storage(&self) -> &Storage;
+    fn prefix(&self) -> &str;
 }
 
 ///////////////////////////////////////// FragmentPublisher ////////////////////////////////////////
@@ -591,8 +508,8 @@ pub trait FragmentPublisher: Send + Sync + 'static {
     /// How long to sleep until take work might have work.
     fn until_next_time(&self) -> Duration;
 
-    /// upload a parquet fragment
-    async fn upload_parquet(
+    /// upload a fragment
+    async fn upload_fragment(
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
@@ -602,21 +519,15 @@ pub trait FragmentPublisher: Send + Sync + 'static {
 
     async fn read_json_file(&self, path: &str) -> Result<(Arc<Vec<u8>>, Option<ETag>), Error>;
 
-    /// Returns the preferred storage for this fragment publisher.
-    async fn preferred_storage(&self) -> Storage;
-
-    /// Returns the preferred storage's prefix for this fragment publisher.
-    async fn preferred_prefix(&self) -> String;
-
-    /// Returns all storages for this fragment publisher.
-    async fn storages(&self) -> Vec<StorageWrapper>;
+    fn storage(&self) -> &Storage;
+    fn prefix(&self) -> &str;
 
     /// Start shutting down.  The shutdown is split for historical and unprincipled reasons.
     fn shutdown_prepare(&self);
     /// Finish shutting down.
     fn shutdown_finish(&self);
 
-    /// Write garbage to storage on the preferred region, returning the new ETag if successful.
+    /// Write garbage to storage, returning the new ETag if successful.
     async fn write_garbage(
         &self,
         options: &ThrottleOptions,
@@ -624,7 +535,7 @@ pub trait FragmentPublisher: Send + Sync + 'static {
         garbage: &Garbage,
     ) -> Result<Option<ETag>, Error>;
 
-    /// Reset the garbage on the preferred region.
+    /// Reset the garbage.
     async fn reset_garbage(&self, options: &ThrottleOptions, e_tag: &ETag) -> Result<(), Error>;
 }
 
@@ -632,27 +543,27 @@ pub trait FragmentPublisher: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait FragmentConsumer: Send + Sync + 'static {
-    async fn read_parquet(
+    async fn read_records(
         &self,
         path: &str,
         fragment_first_log_position: LogPosition,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
         let bytes = self.read_bytes(path).await?;
-        self.parse_parquet(&bytes, fragment_first_log_position)
+        self.parse_records(&bytes, fragment_first_log_position)
             .await
     }
 
     async fn read_bytes(&self, path: &str) -> Result<Arc<Vec<u8>>, Error>;
 
-    async fn parse_parquet(
+    async fn parse_records(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
 
-    async fn parse_parquet_fast(
+    async fn parse_records_fast(
         &self,
-        parquet: &[u8],
+        bytes: &[u8],
         starting_log_position: LogPosition,
     ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
 
@@ -678,58 +589,8 @@ pub trait ManifestManagerFactory {
 
 ////////////////////////////////////////// ManifestWitness /////////////////////////////////////////
 
-/// Position-based witness data for Spanner backend.
-///
-/// Contains `enumeration_offset` and `collected_setsum` where:
-/// - `enumeration_offset` changes on `publish_fragment` (appends).
-/// - `collected_setsum` changes on `apply_garbage` (GC).
-///
-/// Both must match for the cached manifest to be considered valid.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct PositionWitness {
-    /// The enumeration offset, which changes on appends.
-    pub position: LogPosition,
-    /// The collected setsum as hexdigest, which changes on GC.
-    pub collected: String,
-}
-
-impl PositionWitness {
-    /// Creates a new PositionWitness from a LogPosition and Setsum.
-    pub fn new(position: LogPosition, collected: setsum::Setsum) -> Self {
-        Self {
-            position,
-            collected: collected.hexdigest(),
-        }
-    }
-
-    /// Returns the LogPosition component.
-    pub fn position(&self) -> LogPosition {
-        self.position
-    }
-
-    /// Returns the collected setsum, or None if the stored hexdigest is invalid.
-    pub fn collected(&self) -> Option<setsum::Setsum> {
-        setsum::Setsum::from_hexdigest(&self.collected)
-    }
-}
-
-/// A witness to the state of a manifest used for cache invalidation.
-///
-/// The witness is compared against the current state to determine if a cached manifest is still
-/// valid. Different backends use different witness types:
-/// - S3: Uses ETag from the object store.
-/// - Spanner: Uses Position with enumeration_offset and collected setsum.
-///
-/// The `collected` field in the Position variant is critical for correctness: it ensures that
-/// garbage collection (which modifies `collected` and deletes fragments) invalidates cached
-/// manifests. Without it, readers could use stale cached manifests containing references to
-/// deleted fragments.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ManifestWitness {
-    ETag(ETag),
-    /// Position-based witness for Spanner backend.
-    Position(PositionWitness),
-}
+/// The ETag used to validate a cached manifest.
+pub type ManifestWitness = ETag;
 
 ///////////////////////////////////////// ManifestPublisher ////////////////////////////////////////
 
@@ -741,13 +602,24 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
     async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error>;
     /// Assign a timestamp for the next fragment that's going to be published on this manifest.
     fn assign_timestamp(&self, record_count: usize) -> Option<FP>;
+    /// Reserve a fragment only if it can start at the requested position.
+    /// Publishers with a mutable allocation cursor must override this method
+    /// and check the condition before advancing the cursor.
+    fn assign_timestamp_if(
+        &self,
+        record_count: usize,
+        required_start: Option<LogPosition>,
+    ) -> Result<FP, Error> {
+        let pointer = self.assign_timestamp(record_count).ok_or(Error::LogFull)?;
+        if let (Some(required), Some(assigned)) = (required_start, pointer.fragment_start()) {
+            if required != assigned {
+                return Err(Error::LogContentionRetry);
+            }
+        }
+        Ok(pointer)
+    }
+
     /// Publish a fragment previously assigned a timestamp using assign_timestamp.
-    ///
-    /// The `successful_regions` parameter contains the list of regions that successfully stored
-    /// the fragment during upload. For single-region deployments, this is empty (all regions
-    /// are implied). For multi-region deployments, only these regions should be recorded as
-    /// having the fragment.
-    #[allow(clippy::too_many_arguments)]
     async fn publish_fragment(
         &self,
         pointer: &FP,
@@ -756,7 +628,6 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
         num_bytes: u64,
         setsum: Setsum,
         required_fragment_start: Option<LogPosition>,
-        successful_regions: &[String],
     ) -> Result<LogPosition, Error>;
     /// Check if the garbge will apply "cleanly", that is without violating invariants.
     async fn garbage_applies_cleanly(&self, garbage: &Garbage) -> Result<bool, Error>;
@@ -860,121 +731,6 @@ pub trait ManifestConsumer<FP: FragmentPointer>: Send + Sync + 'static {
 
 /////////////////////////////////////////////// utils //////////////////////////////////////////////
 
-/// Computes the setsum and extracts records from parquet bytes.
-///
-/// The `starting_log_position` is used to convert relative offsets to absolute positions for the
-/// returned records. The setsum is always computed using the raw offsets from the file (relative
-/// or absolute) to match how the writer computed it.
-///
-/// Returns `(setsum, records, uses_relative_offsets)` where `uses_relative_offsets` indicates
-/// whether the parquet file uses relative offsets (true) or absolute offsets (false).
-///
-/// The returned LogPositions are absolute.
-///
-/// Thus, you must provide a starting_log_position for relative logs and omit it for absolute ones.
-#[allow(clippy::type_complexity)]
-pub fn checksum_parquet(
-    parquet: &[u8],
-    compute_setsum: bool,
-    starting_log_position: Option<LogPosition>,
-) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, bool, u64), Error> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(parquet))
-        .map_err(|e| {
-            Error::CorruptFragment(format!("failed to create parquet reader builder: {}", e))
-        })?;
-    let reader = builder
-        .build()
-        .map_err(|e| Error::CorruptFragment(format!("failed to build parquet reader: {}", e)))?;
-    let mut setsum = Setsum::default();
-    let mut records = vec![];
-    let mut uses_relative_offsets = false;
-    let mut epoch_micros_singleton = None;
-    for batch in reader {
-        let batch = batch
-            .map_err(|e| Error::CorruptFragment(format!("failed to read parquet batch: {}", e)))?;
-        // Determine if we have absolute offsets or relative offsets.
-        // - For absolute offsets: offset_base is 0, use offset directly for both setsum and position
-        // - For relative offsets: offset_base is starting_log_position (or 0 if None), use raw
-        //   offset for setsum (to match writer) and add offset_base for returned positions
-        let (offset_column, offset_base) = if let Some(offset) = batch.column_by_name("offset") {
-            if starting_log_position.is_some() {
-                return Err(Error::internal(file!(), line!()));
-            }
-            (offset.clone(), 0u64)
-        } else if let Some(relative_offset) = batch.column_by_name("relative_offset") {
-            // For relative offsets, use the starting position if provided, otherwise 0.
-            // When starting_log_position is None, the returned positions will be relative
-            // (0, 1, 2...) which is appropriate for read_fragment which derives start/limit.
-            uses_relative_offsets = true;
-            let Some(base) = starting_log_position.map(|p| p.offset()) else {
-                return Err(Error::internal(file!(), line!()));
-            };
-            (relative_offset.clone(), base)
-        } else {
-            return Err(Error::CorruptFragment(
-                "missing offset or relative_offset column".to_string(),
-            ));
-        };
-        let epoch_micros = batch
-            .column_by_name("timestamp_us")
-            .ok_or_else(|| Error::CorruptFragment("missing timestamp_us column".to_string()))?;
-        let body = batch
-            .column_by_name("body")
-            .ok_or_else(|| Error::CorruptFragment("missing body column".to_string()))?;
-        let offset_array = offset_column
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::CorruptFragment("offset column is not UInt64Array".to_string())
-            })?;
-        let epoch_micros = epoch_micros
-            .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::CorruptFragment("timestamp_us column is not UInt64Array".to_string())
-            })?;
-        let body = body
-            .as_any()
-            .downcast_ref::<arrow::array::BinaryArray>()
-            .ok_or_else(|| Error::CorruptFragment("body column is not BinaryArray".to_string()))?;
-        for i in 0..batch.num_rows() {
-            // The raw offset from the file (relative or absolute depending on column type)
-            let raw_offset = offset_array.value(i);
-            // The absolute offset for returning positions to callers
-            let absolute_offset = raw_offset.checked_add(offset_base).ok_or_else(|| {
-                Error::CorruptFragment(format!("offset overflow: {} + {}", raw_offset, offset_base))
-            })?;
-            let epoch_micros = epoch_micros.value(i);
-            if let Some(em) = epoch_micros_singleton {
-                if em != epoch_micros {
-                    return Err(Error::CorruptFragment(format!(
-                        "inconsistent epoch_micros: expected {} but found {}",
-                        em, epoch_micros
-                    )));
-                }
-            }
-            epoch_micros_singleton = Some(epoch_micros);
-            let body = body.value(i);
-            // Use raw_offset for setsum to match how the writer computed it.
-            // The writer uses the offset value that gets stored in the file (relative or absolute).
-            if compute_setsum {
-                setsum.insert_vectored(&[
-                    &raw_offset.to_be_bytes(),
-                    &epoch_micros.to_be_bytes(),
-                    body,
-                ]);
-            }
-            // Use absolute_offset for returned positions so callers get correct log positions.
-            records.push((LogPosition::from_offset(absolute_offset), body.to_vec()));
-        }
-    }
-    if let Some(epoch_micros) = epoch_micros_singleton {
-        Ok((setsum, records, uses_relative_offsets, epoch_micros))
-    } else {
-        Ok((setsum, records, uses_relative_offsets, 0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -983,163 +739,8 @@ mod tests {
     use crate::storage::Storage;
     use crate::{FragmentSeqNo, LogPosition};
 
-    const TEST_EPOCH_MICROS: u64 = 1234567890123456;
-
-    /// Verifies checksum_parquet returns relative positions (0, 1, 2...) when called with None
-    /// starting_log_position on a relative-offset parquet file.
-    #[test]
-    fn checksum_parquet_with_none_starting_position_returns_relative_positions() {
-        use crate::writer::construct_parquet;
-
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
-
-        // Create a relative-offset parquet file
-        let (buffer, _setsum) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        // Read with None starting_log_position
-        let (setsum, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, Some(LogPosition::from_offset(42)))
-                .expect("checksum_parquet should succeed");
-
-        println!(
-            "checksum_parquet_with_none_starting_position_returns_relative_positions: \
-             uses_relative_offsets={}, positions={:?}, setsum={}",
-            uses_relative_offsets,
-            records.iter().map(|(p, _)| p.offset()).collect::<Vec<_>>(),
-            setsum.hexdigest()
-        );
-
-        assert!(uses_relative_offsets, "should detect relative offsets");
-        assert_eq!(records.len(), 3, "should have 3 records");
-        // Positions should be 0, 1, 2 (relative)
-        assert_eq!(records[0].0.offset(), 42, "first position should be 42");
-        assert_eq!(records[1].0.offset(), 43, "second position should be 43");
-        assert_eq!(records[2].0.offset(), 44, "third position should be 44");
-    }
-
-    /// Verifies checksum_parquet translates relative positions to absolute when given a
-    /// starting_log_position.
-    #[test]
-    fn checksum_parquet_with_starting_position_translates_relative_to_absolute() {
-        use crate::writer::construct_parquet;
-
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
-        let starting_position = LogPosition::from_offset(100);
-
-        // Create a relative-offset parquet file
-        let (buffer, setsum_from_writer) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        // Read with a starting_log_position - positions should be translated
-        let (setsum_from_reader, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, Some(starting_position))
-                .expect("checksum_parquet should succeed");
-
-        println!(
-            "checksum_parquet_with_starting_position_translates_relative_to_absolute: \
-             uses_relative_offsets={}, positions={:?}, setsum_writer={}, setsum_reader={}",
-            uses_relative_offsets,
-            records.iter().map(|(p, _)| p.offset()).collect::<Vec<_>>(),
-            setsum_from_writer.hexdigest(),
-            setsum_from_reader.hexdigest()
-        );
-
-        assert!(uses_relative_offsets, "should detect relative offsets");
-        assert_eq!(records.len(), 3, "should have 3 records");
-        // Positions should be translated to absolute (100, 101, 102)
-        assert_eq!(
-            records[0].0.offset(),
-            100,
-            "first position should be 100 (translated)"
-        );
-        assert_eq!(
-            records[1].0.offset(),
-            101,
-            "second position should be 101 (translated)"
-        );
-        assert_eq!(
-            records[2].0.offset(),
-            102,
-            "third position should be 102 (translated)"
-        );
-
-        // Setsum should still match because it uses raw offsets (0, 1, 2) not translated ones
-        assert_eq!(
-            setsum_from_writer, setsum_from_reader,
-            "setsums should match regardless of starting_log_position translation"
-        );
-    }
-
-    /// Verifies that for absolute-offset files, the starting_log_position parameter is ignored
-    /// for position calculation (since positions are already absolute).
-    #[test]
-    fn checksum_parquet_ignores_starting_position_for_absolute_offset_files() {
-        use crate::writer::construct_parquet;
-
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6]];
-        let write_position = LogPosition::from_offset(50);
-
-        // Create an absolute-offset parquet file starting at offset 50
-        let (buffer, setsum_from_writer) =
-            construct_parquet(Some(write_position), &messages, TEST_EPOCH_MICROS)
-                .expect("construct_parquet should succeed");
-
-        // Read with a different starting_log_position - should be ignored for absolute files
-        let (setsum_from_reader, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, None).expect("checksum_parquet should succeed");
-
-        println!(
-            "checksum_parquet_ignores_starting_position_for_absolute_offset_files: \
-             uses_relative_offsets={}, positions={:?}",
-            uses_relative_offsets,
-            records.iter().map(|(p, _)| p.offset()).collect::<Vec<_>>()
-        );
-
-        assert!(
-            !uses_relative_offsets,
-            "should detect absolute offsets in file"
-        );
-        assert_eq!(records.len(), 2, "should have 2 records");
-        // Positions should be the original absolute values (50, 51), not affected by
-        // the different_position parameter
-        assert_eq!(
-            records[0].0.offset(),
-            50,
-            "first position should be 50 (original absolute)"
-        );
-        assert_eq!(
-            records[1].0.offset(),
-            51,
-            "second position should be 51 (original absolute)"
-        );
-
-        // Setsums should match
-        assert_eq!(
-            setsum_from_writer, setsum_from_reader,
-            "setsums should match for absolute-offset files"
-        );
-    }
-
     #[derive(Clone)]
     struct InjectUnavailable;
-
-    #[test]
-    fn fragment_upload_replica_fault_labels_are_hard_coded() {
-        assert_eq!(
-            fragment_upload_replica_fault_label(0),
-            Some("s3wal.fragment_upload.0")
-        );
-        assert_eq!(
-            fragment_upload_replica_fault_label(1),
-            Some("s3wal.fragment_upload.1")
-        );
-        assert_eq!(
-            fragment_upload_replica_fault_label(2),
-            Some("s3wal.fragment_upload.2")
-        );
-        assert_eq!(fragment_upload_replica_fault_label(3), None);
-    }
 
     impl FragmentUploadFaultInjector for InjectUnavailable {
         fn fault_for_upload(&self) -> Option<FragmentUploadFault> {
@@ -1162,7 +763,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FragmentUploader<(FragmentSeqNo, LogPosition)> for RecordingUploader {
-        async fn upload_parquet(
+        async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
@@ -1174,24 +775,15 @@ mod tests {
                 path: "fragment".to_string(),
                 setsum: Setsum::default(),
                 num_bytes: 0,
-                successful_regions: vec![],
             })
         }
 
-        async fn preferred_storage(&self) -> Storage {
-            self.storage.clone()
+        fn storage(&self) -> &Storage {
+            &self.storage
         }
 
-        async fn preferred_prefix(&self) -> String {
-            "prefix".to_string()
-        }
-
-        async fn preferred_storage_wrapper(&self) -> &StorageWrapper {
-            panic!("not used")
-        }
-
-        async fn storages(&self) -> &[StorageWrapper] {
-            panic!("not used")
+        fn prefix(&self) -> &str {
+            "prefix"
         }
     }
 
@@ -1201,17 +793,17 @@ mod tests {
             panic!("not used")
         }
 
-        async fn parse_parquet(
+        async fn parse_records(
             &self,
-            _parquet: &[u8],
+            _bytes: &[u8],
             _starting_log_position: LogPosition,
         ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
             panic!("not used")
         }
 
-        async fn parse_parquet_fast(
+        async fn parse_records_fast(
             &self,
-            _parquet: &[u8],
+            _bytes: &[u8],
             _starting_log_position: LogPosition,
         ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
             panic!("not used")
@@ -1250,10 +842,6 @@ mod tests {
             })
         }
 
-        async fn preferred_storage(&self) -> Storage {
-            self.storage.clone()
-        }
-
         fn write_options(&self) -> LogWriterOptions {
             LogWriterOptions::default()
         }
@@ -1273,7 +861,7 @@ mod tests {
 
         let publisher = factory.make_publisher().await.expect("publisher");
         let err = publisher
-            .upload_parquet(
+            .upload_fragment(
                 &(FragmentSeqNo::BEGIN, LogPosition::from_offset(1)),
                 vec![b"hello".to_vec()],
                 None,

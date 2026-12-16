@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use s3wal::{
-    create_s3_factories, FragmentIdentifier, FragmentManagerFactory, FragmentSeqNo, LogPosition,
-    LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
+    create_s3_factories, FragmentManagerFactory, FragmentSeqNo, LogPosition, LogReaderOptions,
+    LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
 };
 
 use crate::common::{
@@ -40,9 +40,10 @@ async fn test_04_initialized_append_until_snapshot() {
         fragments: vec![],
     })];
     assert_conditions(&fragment_publisher, &preconditions).await;
-    let mut options = LogWriterOptions::default();
-    options.snapshot_manifest.fragment_rollover_threshold = 1;
-    options.snapshot_manifest.snapshot_rollover_threshold = 2;
+    let options = LogWriterOptions::default().test_snapshots(s3wal::SnapshotOptions {
+        fragment_rollover_threshold: 1,
+        snapshot_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -57,16 +58,16 @@ async fn test_04_initialized_append_until_snapshot() {
         .unwrap();
     let position = log.append(vec![42, 43, 44, 45]).await.unwrap();
     let fragment1 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(1),
         start: 1,
         limit: 2,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position, vec![42, 43, 44, 45])],
     };
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 1024,
+            acc_bytes: 56,
             writer: writer.to_string(),
             snapshots: vec![],
             fragments: vec![fragment1.clone()],
@@ -76,22 +77,22 @@ async fn test_04_initialized_append_until_snapshot() {
     assert_conditions(&fragment_publisher, &postconditions).await;
     let position = log.append(vec![81, 82, 83, 84]).await.unwrap();
     let fragment2 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(2),
         start: 2,
         limit: 3,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position, vec![81, 82, 83, 84])],
     };
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 2048,
+            acc_bytes: 112,
             writer: writer.to_string(),
             snapshots: vec![SnapshotCondition {
                 depth: 1,
                 start: LogPosition::from_offset(1),
                 limit: LogPosition::from_offset(2),
-                num_bytes: 1024,
+                num_bytes: 56,
                 writer: writer.to_string(),
                 snapshots: vec![],
                 fragments: vec![fragment1.clone()],
@@ -105,23 +106,23 @@ async fn test_04_initialized_append_until_snapshot() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let position = log.append(vec![90, 91, 92, 93]).await.unwrap();
     let fragment3 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(3),
         start: 3,
         limit: 4,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position, vec![90, 91, 92, 93])],
     };
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 3072,
+            acc_bytes: 168,
             writer: writer.to_string(),
             snapshots: vec![
                 SnapshotCondition {
                     depth: 1,
                     start: LogPosition::from_offset(1),
                     limit: LogPosition::from_offset(2),
-                    num_bytes: 1024,
+                    num_bytes: 56,
                     writer: writer.to_string(),
                     snapshots: vec![],
                     fragments: vec![fragment1.clone()],
@@ -130,7 +131,7 @@ async fn test_04_initialized_append_until_snapshot() {
                     depth: 1,
                     start: LogPosition::from_offset(2),
                     limit: LogPosition::from_offset(3),
-                    num_bytes: 1024,
+                    num_bytes: 56,
                     writer: writer.to_string(),
                     snapshots: vec![],
                     fragments: vec![fragment2.clone()],

@@ -31,27 +31,33 @@ impl FragmentConsumer for S3FragmentPuller {
         }
     }
 
-    async fn parse_parquet(
+    async fn parse_records(
         &self,
-        parquet: &[u8],
-        _starting_log_position: LogPosition,
+        bytes: &[u8],
+        starting_log_position: LogPosition,
     ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        // NOTE(rescrv):  S3FragmentPuller deals with absolutes; we therefore do not pass an
-        // offset.
-        super::parse_parquet(parquet, None).await
+        super::parse_records(bytes, Some(starting_log_position)).await
     }
 
-    async fn parse_parquet_fast(
+    async fn parse_records_fast(
         &self,
-        parquet: &[u8],
-        _starting_log_position: LogPosition,
+        bytes: &[u8],
+        starting_log_position: LogPosition,
     ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        // NOTE(rescrv):  S3FragmentPuller deals with absolutes; we therefore do not pass an
-        // offset.
-        super::parse_parquet_fast(parquet, None).await
+        super::parse_records_fast(bytes, Some(starting_log_position)).await
     }
 
-    async fn read_fragment(&self, path: &str, _: LogPosition) -> Result<Option<Fragment>, Error> {
-        super::read_fragment(&self.storage, &self.prefix, path, None).await
+    async fn read_fragment(
+        &self,
+        path: &str,
+        starting_log_position: LogPosition,
+    ) -> Result<Option<Fragment>, Error> {
+        super::read_fragment(
+            &self.storage,
+            &self.prefix,
+            path,
+            Some(starting_log_position),
+        )
+        .await
     }
 }

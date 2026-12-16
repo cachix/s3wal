@@ -15,13 +15,10 @@ async fn test_91_gc_with_only_intrinsic_cursor() {
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_91_gc_only_intrinsic";
     const WRITER: &str = "test_91_gc_only_intrinsic writer";
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -87,13 +84,10 @@ async fn test_91_gc_cutoff_prefers_lower_intrinsic_cursor() {
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_91_gc_cutoff_intrinsic_lower";
     const WRITER: &str = "test_91_gc_cutoff_intrinsic_lower writer";
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),

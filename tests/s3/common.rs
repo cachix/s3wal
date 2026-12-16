@@ -1,6 +1,4 @@
-use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use s3wal::Storage;
+use s3wal::{Limits, S3LogWriter, Storage};
 
 use s3wal::{
     FragmentIdentifier, FragmentPointer, FragmentPublisher, FragmentSeqNo, Garbage, LogPosition,
@@ -128,48 +126,18 @@ impl FragmentCondition {
     #[allow(dead_code)]
     pub async fn assert(&self, storage: &Storage, prefix: &str) {
         let key = format!("{prefix}/{}", self.path);
-        let parquet = storage
+        let bytes = storage
             .get(&key)
             .await
             .expect("post condition expects fragment to exist");
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from_owner(parquet.to_vec()))
-            .expect("post condition expects fragment to build as parquet");
-        let reader = builder
-            .build()
-            .expect("post condition expects fragment to read as parquet");
-        let mut haystack = self.data.clone();
-        for batch in reader {
-            let batch = batch.expect("post condition expects record batches to not error");
-            let offset = batch.column_by_name("offset").unwrap();
-            let body = batch.column_by_name("body").unwrap();
-            let offset = offset
-                .as_any()
-                .downcast_ref::<arrow::array::UInt64Array>()
-                .unwrap();
-            let body = body
-                .as_any()
-                .downcast_ref::<arrow::array::BinaryArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                let offset = offset.value(i);
-                let body = body.value(i);
-                let mut found = false;
-                #[allow(clippy::needless_range_loop)]
-                for j in 0..haystack.len() {
-                    if haystack[j].0.offset() == offset && haystack[j].1 == body {
-                        haystack.remove(j);
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    panic!("found data {body:?}/{offset:?} without an expectation it's there");
-                }
-            }
-        }
-        if !haystack.is_empty() {
-            panic!("missing data: {haystack:#?}");
-        }
+        let (_, records, size, _) = s3wal::interfaces::s3::parse_records(
+            &bytes,
+            Some(LogPosition::from_offset(self.start)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(size as usize, self.num_bytes);
+        assert_eq!(records, self.data);
     }
 }
 
@@ -257,9 +225,8 @@ pub async fn assert_conditions<FP: FragmentPointer>(
     fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
     postconditions: &[Condition],
 ) {
-    let storages = fragment_publisher.storages().await;
-    let storage = &storages[0].storage;
-    let prefix = &storages[0].prefix;
+    let storage = fragment_publisher.storage();
+    let prefix = fragment_publisher.prefix();
     for postcondition in postconditions {
         match postcondition {
             Condition::PathNotExist(path) => {
@@ -287,4 +254,22 @@ pub async fn assert_conditions<FP: FragmentPointer>(
             }
         }
     }
+}
+
+/// Check a log whose one-byte records each contain their own position.
+pub(super) async fn assert_numbered_replay(log: &S3LogWriter, last: u8) {
+    let reader = log.reader(Default::default()).await.unwrap();
+    let first = LogPosition::from_offset(1);
+    let mut actual = vec![];
+    for fragment in reader.scan(first, Limits::UNLIMITED).await.unwrap() {
+        actual.extend(reader.read_records(&fragment).await.unwrap().1);
+    }
+    let expected = (1..=last)
+        .map(|id| (LogPosition::from_offset(id.into()), vec![id]))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        reader.next_write_timestamp().await.unwrap(),
+        first + last as usize
+    );
 }

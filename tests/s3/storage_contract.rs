@@ -38,7 +38,7 @@ async fn reopen_advances_the_cached_manifest_and_preserves_records() {
     );
     let mut records = Vec::new();
     for fragment in reader.scan(pos, Limits::UNLIMITED).await.unwrap() {
-        records.extend(reader.read_parquet(&fragment).await.unwrap().1);
+        records.extend(reader.read_records(&fragment).await.unwrap().1);
     }
     assert_eq!(
         records,
@@ -69,4 +69,74 @@ async fn stale_cursor_cannot_overwrite_a_newer_position() {
         matches!(error, Error::StorageError(e) if matches!(&*e, StorageError::Precondition { .. }))
     );
     assert_eq!(cursors.load(&name).await.unwrap().unwrap(), saved);
+}
+
+#[test]
+fn idle_writer_closes_on_single_thread_runtime() {
+    // A Tokio timer cannot detect a blocked runtime thread.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = Arc::new(s3wal::object_store::memory::InMemory::new());
+                let writer = open_or_initialize(store, "idle", "writer").await.unwrap();
+                tokio::task::yield_now().await;
+                writer.close().await.unwrap();
+            });
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("close blocked the runtime");
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn rejects_noncanonical_log_prefixes_before_writing() {
+    use futures::TryStreamExt;
+    use s3wal::object_store::{memory::InMemory, ObjectStore};
+    let store = Arc::new(InMemory::new());
+    for prefix in [
+        "", "/", "/orders", "orders/", "a//b", "a/../b", "./orders", "a/./b", "orders\n",
+    ] {
+        assert!(
+            matches!(open_or_initialize(store.clone(),prefix,"bad").await,Err(Error::InvalidPrefix(p)) if p == prefix),
+            "{prefix:?}"
+        );
+    }
+    assert!(store
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .is_empty());
+    let writer = open_or_initialize(store, "tenant/orders", "writer")
+        .await
+        .unwrap();
+    writer.append(vec![42]).await.unwrap();
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_manifest_is_left_untouched() {
+    use s3wal::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("orders/manifest/MANIFEST");
+    let manifest = s3wal::Manifest::new_empty("another-format");
+    for bytes in [
+        serde_json::to_vec(&manifest).unwrap(),
+        serde_json::to_vec(&serde_json::json!({"s3wal-v1": manifest})).unwrap(),
+    ] {
+        store.put(&path, bytes.clone().into()).await.unwrap();
+        assert!(matches!(
+            open_or_initialize(store.clone(), "orders", "writer").await,
+            Err(Error::CorruptManifest(_))
+        ));
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            bytes
+        );
+    }
 }

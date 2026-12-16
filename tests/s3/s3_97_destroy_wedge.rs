@@ -14,13 +14,10 @@ async fn test_97_destroy_wedge() {
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_97_destroy";
     const WRITER: &str = "test_97_destroy writer";
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -59,7 +56,7 @@ async fn test_97_destroy_wedge() {
 
     let manifest_manager = ManifestManager::new(
         ThrottleOptions::default(),
-        options.snapshot_manifest,
+        options.test_snapshot_options(),
         Arc::clone(&storage),
         PREFIX.to_string(),
         WRITER.to_string(),

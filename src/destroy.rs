@@ -121,6 +121,7 @@ async fn destroy_dangling_fragments(storage: &Arc<Storage>, prefix: &str) -> Res
 }
 
 pub async fn destroy_s3_manifest(storage: &Arc<Storage>, prefix: &str) -> Result<(), Error> {
+    crate::storage::validate_prefix(prefix)?;
     delete_file(storage, prefix, &unprefixed_manifest_path()).await
 }
 
@@ -145,6 +146,7 @@ pub async fn destroy<P: FragmentPointer>(
     prefix: &str,
     manifest_publisher: &dyn ManifestPublisher<P>,
 ) -> Result<(), Error> {
+    crate::storage::validate_prefix(prefix)?;
     let Some((manifest, _)) = manifest_publisher.manifest_load().await? else {
         tracing::warn!("strategically refusing to erase {prefix} without a manifest");
         return Ok(());

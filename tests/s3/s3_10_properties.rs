@@ -6,8 +6,8 @@ use proptest::prelude::{ProptestConfig, Strategy};
 use rand::RngCore;
 
 use s3wal::{
-    Error, Fragment, FragmentIdentifier, FragmentSeqNo, Garbage, LogPosition, Manifest, Snapshot,
-    SnapshotOptions, SnapshotPointer,
+    Error, Fragment, FragmentSeqNo, Garbage, LogPosition, Manifest, Snapshot, SnapshotOptions,
+    SnapshotPointer,
 };
 
 use crate::mocks::MockManifestPublisher;
@@ -93,12 +93,10 @@ fn deltas_to_fragment_sequence(deltas: &[FragmentDelta]) -> Vec<Fragment> {
             }
         } else {
             Fragment {
-                path: s3wal::unprefixed_fragment_path(FragmentIdentifier::SeqNo(
-                    FragmentSeqNo::from_u64(1),
-                )),
+                path: s3wal::unprefixed_fragment_path(FragmentSeqNo::from_u64(1)),
                 num_bytes: delta.num_bytes,
                 setsum: delta.setsum,
-                seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+                seq_no: FragmentSeqNo::from_u64(1),
                 start: LogPosition::from_offset(1),
                 limit: LogPosition::from_offset(1) + delta.num_records,
             }
@@ -219,10 +217,14 @@ proptest::proptest! {
         let cache = Arc::new(TestingSnapshotCache::with_snapshots(snapshots.clone()));
         let mock_publisher = MockManifestPublisher::new();
         eprintln!("[{:?}, {:?})", start, limit);
-        let mut last_initial_seq_no = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(0));
+        let mut last_initial_seq_no = FragmentSeqNo::from_u64(0);
         for offset in start.offset()..=limit.offset() {
             let position = LogPosition::from_offset(offset);
             let garbage = rt.block_on(Garbage::new(&manifest, &*cache, &mock_publisher, position)).unwrap();
+            // The snapshot tree must give exactly the same retention boundary
+            // as a flat walk of the original immutable fragments.
+            let expected = fragments.iter().rev().find(|f| f.limit <= position).map(|f| f.limit);
+            assert_eq!(garbage.as_ref().map(|g| g.first_to_keep), expected);
             let Some(garbage) = garbage else {
                 continue;
             };

@@ -1,0 +1,247 @@
+use std::{env, process, time::Duration};
+
+use futures::future::try_join_all;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+};
+use s3wal::{
+    open_or_initialize, open_with_profile, prefixed_fragment_path, FragmentSeqNo, LogPosition,
+    Profile, Storage, StorageError,
+};
+
+use crate::{common::assert_numbered_replay, support};
+
+const WORKER: &str = "S3WAL_CRASH_WORKER";
+const CRASH: i32 = 86;
+const MANIFEST: &str = "orders/manifest/MANIFEST";
+const BATCH_END: u8 = 17;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Point {
+    BeforeUpload,
+    AfterUpload,
+    AfterPublish,
+    AfterAck,
+    BeforeRepair,
+    AfterRepair,
+}
+
+impl HttpConnector for Point {
+    fn connect(&self, options: &object_store::ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(CrashClient {
+            client: ReqwestConnector::default().connect(options)?,
+            point: *self,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct CrashClient {
+    client: HttpClient,
+    point: Point,
+}
+
+#[async_trait::async_trait]
+impl HttpService for CrashClient {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let path = request.uri().path();
+        let fragment = request.method() == "PUT" && path.ends_with(".s3wal");
+        let manifest = request.method() == "PUT" && path.ends_with(MANIFEST);
+        if fragment {
+            assert_eq!(request.headers()["if-none-match"], "*");
+        }
+        if manifest {
+            assert!(request.headers().contains_key("if-match"));
+        }
+        if (fragment && self.point == Point::BeforeUpload)
+            || (manifest && self.point == Point::BeforeRepair)
+        {
+            process::exit(CRASH);
+        }
+        let response = self.client.execute(request).await?;
+        // The server accepted the write, but the SDK has not seen the response.
+        if response.status().is_success()
+            && ((fragment && self.point == Point::AfterUpload)
+                || (manifest && matches!(self.point, Point::AfterPublish | Point::AfterRepair)))
+        {
+            process::exit(CRASH);
+        }
+        Ok(response)
+    }
+}
+
+async fn worker(endpoint: String, prefix: String, point: Point) -> ! {
+    // A stuck writer should fail the test, never look like the intended exit.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(30));
+        process::exit(124);
+    });
+    let store = support::s3_store(endpoint, prefix, point);
+    let log = open_with_profile(store, "orders", "child", Profile::Throughput)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(point, Point::BeforeRepair | Point::AfterRepair),
+        "recovery returned without repairing the orphan"
+    );
+
+    // On the current-thread runtime all producers queue before the flusher runs.
+    let positions = try_join_all((2..=BATCH_END).map(|id| log.append(vec![id])))
+        .await
+        .unwrap();
+    assert_eq!(point, Point::AfterAck);
+    for (id, position) in (2..=BATCH_END).zip(positions) {
+        assert_eq!(position, LogPosition::from_offset(id.into()));
+    }
+    process::exit(CRASH);
+}
+
+fn crash_at(prefix: &str, point: Point) {
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "crash_recovery::writer_process_crash",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(WORKER, serde_json::to_string(&(prefix, point)).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(CRASH), "{point:?}: {output:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a shared S3 bucket, run with benchmarks/rustfs.sh and --include-ignored"]
+async fn writer_process_crash() {
+    let endpoint = env::var("S3WAL_TEST_ENDPOINT").expect("use benchmarks/rustfs.sh");
+    if let Ok(args) = env::var(WORKER) {
+        let (prefix, point) = serde_json::from_str(&args).unwrap();
+        worker(endpoint, prefix, point).await;
+    }
+
+    for point in [
+        Point::BeforeUpload,
+        Point::AfterUpload,
+        Point::AfterPublish,
+        Point::AfterAck,
+    ] {
+        let prefix = format!("test-{}", uuid::Uuid::new_v4());
+        let store = support::s3_store(
+            endpoint.clone(),
+            prefix.clone(),
+            ReqwestConnector::default(),
+        );
+        let storage = Storage::new(store.clone());
+        let seed = open_or_initialize(store.clone(), "orders", "seed")
+            .await
+            .unwrap();
+        seed.append(vec![1]).await.unwrap();
+        seed.close().await.unwrap();
+        let before = storage.get(MANIFEST).await.unwrap();
+
+        crash_at(&prefix, point);
+        // Inspect storage before opening a writer can alter the evidence.
+        let tail = prefixed_fragment_path("orders", FragmentSeqNo::from_u64(2));
+        let published = matches!(point, Point::AfterPublish | Point::AfterAck);
+        assert_eq!(
+            storage.get(MANIFEST).await.unwrap() != before,
+            published,
+            "{point:?}"
+        );
+        let last = if point == Point::BeforeUpload {
+            assert!(matches!(
+                storage.get(&tail).await,
+                Err(StorageError::NotFound { .. })
+            ));
+            1
+        } else {
+            let bytes = storage.get(&tail).await.unwrap();
+            if point == Point::AfterUpload {
+                // Restart twice, interrupting the repair on each side of its CAS.
+                crash_at(&prefix, Point::BeforeRepair);
+                assert_eq!(storage.get(MANIFEST).await.unwrap(), before);
+                crash_at(&prefix, Point::AfterRepair);
+                assert_ne!(storage.get(MANIFEST).await.unwrap(), before);
+                assert_eq!(storage.get(&tail).await.unwrap(), bytes);
+            }
+            BATCH_END
+        };
+
+        // The last child either left no upload or completed publication.
+        // Another open should have nothing left to repair.
+        let stable = storage.get_with_e_tag(MANIFEST).await.unwrap();
+        let recovered = open_with_profile(store.clone(), "orders", "restart", Profile::MultiWriter)
+            .await
+            .unwrap();
+        assert_eq!(storage.get_with_e_tag(MANIFEST).await.unwrap(), stable);
+        assert_numbered_replay(&recovered, last).await;
+        assert_eq!(
+            recovered.append(vec![last + 1]).await.unwrap(),
+            LogPosition::from_offset(u64::from(last) + 1)
+        );
+        recovered.close().await.unwrap();
+        let audit = open_or_initialize(store, "orders", "audit").await.unwrap();
+        assert_numbered_replay(&audit, last + 1).await;
+        audit.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn invalid_orphan_blocks_recovery_without_changing_the_log() {
+    let store = support::store();
+    let storage = Storage::new(store.clone());
+    let seed = open_or_initialize(store.clone(), "orders", "seed")
+        .await
+        .unwrap();
+    seed.append(vec![1]).await.unwrap();
+    seed.close().await.unwrap();
+    let before = storage.get_with_e_tag(MANIFEST).await.unwrap();
+
+    let seq = FragmentSeqNo::from_u64(2);
+    // A valid checksum alone is insufficient. The orphan must continue the log.
+    for (prefix, start) in [("orders", 2), ("gap", 3)] {
+        s3wal::upload_fragment(
+            &storage,
+            prefix,
+            seq,
+            LogPosition::from_offset(start),
+            vec![vec![2], vec![3]],
+            None,
+            s3wal::now_micros(),
+        )
+        .await
+        .unwrap();
+    }
+    let tail = prefixed_fragment_path("orders", seq);
+    let valid = storage.get(&tail).await.unwrap();
+    let wrong_start = storage
+        .get(&prefixed_fragment_path("gap", seq))
+        .await
+        .unwrap();
+    let mut bad_crc = valid.to_vec();
+    *bad_crc.last_mut().unwrap() ^= 1;
+    let truncated = valid[..valid.len() / 2].to_vec();
+
+    for damaged in [truncated, bad_crc, wrong_start.to_vec()] {
+        storage
+            .put_bytes(&tail, damaged.clone(), Default::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            open_with_profile(store.clone(), "orders", "restart", Profile::MultiWriter).await,
+            Err(s3wal::Error::CorruptFragment(_))
+        ));
+        assert_eq!(storage.get_with_e_tag(MANIFEST).await.unwrap(), before);
+        assert_eq!(*storage.get(&tail).await.unwrap(), damaged);
+    }
+
+    storage
+        .put_bytes(&tail, valid.to_vec(), Default::default())
+        .await
+        .unwrap();
+    let repaired = open_or_initialize(store, "orders", "restart")
+        .await
+        .unwrap();
+    assert_numbered_replay(&repaired, 3).await;
+    repaired.close().await.unwrap();
+}

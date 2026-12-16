@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentIdentifier,
-    FragmentManagerFactory, FragmentSeqNo, GarbageCollectionOptions, LogPosition, LogReaderOptions,
-    LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
+    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentManagerFactory,
+    FragmentSeqNo, GarbageCollectionOptions, LogPosition, LogReaderOptions, LogWriter,
+    LogWriterOptions, Manifest, ManifestManagerFactory,
 };
 
 use crate::support;
@@ -45,9 +45,10 @@ async fn test_ab_stringy_setsum_mismatch() {
         fragments: vec![],
     })];
     assert_conditions(&fragment_publisher, &preconditions).await;
-    let mut options = LogWriterOptions::default();
-    options.snapshot_manifest.fragment_rollover_threshold = 2;
-    options.snapshot_manifest.snapshot_rollover_threshold = 2;
+    let options = LogWriterOptions::default().test_snapshots(s3wal::SnapshotOptions {
+        fragment_rollover_threshold: 2,
+        snapshot_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -62,38 +63,38 @@ async fn test_ab_stringy_setsum_mismatch() {
         .unwrap();
     let position1 = log.append(vec![10, 11, 12, 13]).await.unwrap();
     let fragment1 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(1),
         start: 1,
         limit: 2,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position1, vec![10, 11, 12, 13])],
     };
     let position2 = log.append(vec![20, 21, 22, 23]).await.unwrap();
     let fragment2 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(2),
         start: 2,
         limit: 3,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position2, vec![20, 21, 22, 23])],
     };
     let position3 = log.append(vec![30, 31, 32, 33]).await.unwrap();
     let fragment3 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000003.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(3),
         start: 3,
         limit: 4,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position3, vec![30, 31, 32, 33])],
     };
     let position4 = log.append(vec![40, 41, 42, 43]).await.unwrap();
     let fragment4 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000004.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(4)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000004.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(4),
         start: 4,
         limit: 5,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position4, vec![40, 41, 42, 43])],
     };
     s3wal::CursorStore::new(
@@ -115,13 +116,13 @@ async fn test_ab_stringy_setsum_mismatch() {
     .unwrap();
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 4096,
+            acc_bytes: 224,
             writer: writer.to_string(),
             snapshots: vec![SnapshotCondition {
                 depth: 1,
                 start: LogPosition::from_offset(1),
                 limit: LogPosition::from_offset(3),
-                num_bytes: 2048,
+                num_bytes: 112,
                 writer: writer.to_string(),
                 snapshots: vec![],
                 fragments: vec![fragment1.clone(), fragment2.clone()],
@@ -134,14 +135,15 @@ async fn test_ab_stringy_setsum_mismatch() {
         Condition::Fragment(fragment4.clone()),
     ];
     assert_conditions(&fragment_publisher, &postconditions).await;
-    let gc_state = log
-        .garbage_collect_phase1_compute_garbage(
+    assert!(
+        log.garbage_collect_phase1_compute_garbage(
             &GarbageCollectionOptions::default(),
             Some(position2),
         )
         .await
-        .unwrap()
-        .expect("should have garbage");
+        .unwrap(),
+        "should have garbage"
+    );
     log.garbage_collect_phase2_update_manifest(&GarbageCollectionOptions::default())
         .await
         .unwrap();
@@ -154,13 +156,13 @@ async fn test_ab_stringy_setsum_mismatch() {
                 depth: 1,
                 start: LogPosition::from_offset(2),
                 limit: LogPosition::from_offset(3),
-                num_bytes: 1024,
+                num_bytes: 56,
                 writer: writer.to_string(),
                 snapshots: vec![SnapshotCondition {
                     depth: 1,
                     start: LogPosition::from_offset(2),
                     limit: LogPosition::from_offset(3),
-                    num_bytes: 1024,
+                    num_bytes: 56,
                     writer: writer.to_string(),
                     snapshots: vec![],
                     fragments: vec![fragment2.clone()],
@@ -171,7 +173,7 @@ async fn test_ab_stringy_setsum_mismatch() {
                 depth: 1,
                 start: LogPosition::from_offset(1),
                 limit: LogPosition::from_offset(3),
-                num_bytes: 2048,
+                num_bytes: 112,
                 writer: writer.to_string(),
                 snapshots: vec![],
                 fragments: vec![fragment1.clone(), fragment2.clone()],
@@ -180,20 +182,20 @@ async fn test_ab_stringy_setsum_mismatch() {
                 depth: 1,
                 start: LogPosition::from_offset(2),
                 limit: LogPosition::from_offset(3),
-                num_bytes: 1024,
+                num_bytes: 56,
                 writer: "garbage collection".to_string(),
                 snapshots: vec![],
                 fragments: vec![fragment2.clone()],
             }],
         }),
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 4096,
+            acc_bytes: 224,
             writer: writer.to_string(),
             snapshots: vec![SnapshotCondition {
                 depth: 1,
                 start: LogPosition::from_offset(2),
                 limit: LogPosition::from_offset(3),
-                num_bytes: 1024,
+                num_bytes: 56,
                 writer: "garbage collection".to_string(),
                 snapshots: vec![],
                 fragments: vec![fragment2.clone()],
@@ -206,7 +208,7 @@ async fn test_ab_stringy_setsum_mismatch() {
         Condition::Fragment(fragment4.clone()),
     ];
     assert_conditions(&fragment_publisher, &postconditions).await;
-    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default(), &gc_state)
+    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default())
         .await
         .unwrap();
 }

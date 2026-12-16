@@ -26,13 +26,10 @@ async fn test_copy_with_deep_snapshots() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 3,
-            fragment_rollover_threshold: 3,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 3,
+        fragment_rollover_threshold: 3,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -130,13 +127,10 @@ async fn test_copy_at_specific_offset() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 5,
-            fragment_rollover_threshold: 5,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 5,
+        fragment_rollover_threshold: 5,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -441,13 +435,10 @@ async fn test_copy_with_large_fragments() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 10,
-            fragment_rollover_threshold: 10,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 10,
+        fragment_rollover_threshold: 10,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),

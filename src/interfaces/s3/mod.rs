@@ -6,9 +6,9 @@ use tracing::Level;
 
 use crate::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
 use crate::{
-    fragment_path, parse_fragment_path, Error, Fragment, FragmentIdentifier, FragmentSeqNo,
-    LogPosition, LogReaderOptions, LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh,
-    ManifestWitness, MarkDirty, Snapshot, SnapshotCache, SnapshotPointer, ThrottleOptions,
+    fragment_path, parse_fragment_path, Error, Fragment, FragmentSeqNo, LogPosition,
+    LogReaderOptions, LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh, MarkDirty,
+    Snapshot, SnapshotCache, SnapshotPointer, ThrottleOptions,
 };
 
 pub mod fragment_puller;
@@ -16,7 +16,7 @@ pub mod fragment_uploader;
 pub mod manifest_manager;
 pub mod manifest_reader;
 
-pub use super::batch_manager::{upload_parquet, BatchManager};
+pub use super::batch_manager::{upload_fragment, BatchManager};
 pub use fragment_puller::S3FragmentPuller;
 pub use fragment_uploader::S3FragmentUploader;
 pub use manifest_manager::ManifestManager;
@@ -65,7 +65,6 @@ pub struct S3FragmentManagerFactory {
 impl S3FragmentManagerFactory {
     fn build_fragment_uploader(&self) -> S3FragmentUploader {
         S3FragmentUploader::new(
-            self.write.clone(),
             self.storage.clone(),
             self.prefix.clone(),
             Arc::clone(&self.mark_dirty),
@@ -88,21 +87,20 @@ impl FragmentManagerFactory for S3FragmentManagerFactory {
     type Consumer = S3FragmentPuller;
     type Uploader = S3FragmentUploader;
 
-    async fn preferred_storage(&self) -> Storage {
-        self.storage.clone()
-    }
-
     async fn make_publisher(&self) -> Result<Self::Publisher, Error> {
+        crate::storage::validate_prefix(&self.prefix)?;
         let fragment_uploader = self.build_fragment_uploader();
         BatchManager::new(self.write.clone(), fragment_uploader)
             .ok_or_else(|| Error::internal(file!(), line!()))
     }
 
     async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
+        crate::storage::validate_prefix(&self.prefix)?;
         Ok(self.build_fragment_puller())
     }
 
     async fn make_fragment_uploader(&self) -> Result<Self::Uploader, Error> {
+        crate::storage::validate_prefix(&self.prefix)?;
         Ok(self.build_fragment_uploader())
     }
 
@@ -139,7 +137,7 @@ impl ManifestManagerFactory for S3ManifestManagerFactory {
     }
 
     async fn open_publisher(&self) -> Result<Self::Publisher, Error> {
-        ManifestManager::new(
+        let mut manager = ManifestManager::new(
             self.write.throttle_manifest,
             self.write.snapshot_manifest,
             Arc::clone(&self.storage),
@@ -148,10 +146,13 @@ impl ManifestManagerFactory for S3ManifestManagerFactory {
             Arc::clone(&self.mark_dirty),
             Arc::clone(&self.snapshot_cache),
         )
-        .await
+        .await?;
+        manager.refresh_before_recovery = self.write.refresh_before_recovery;
+        Ok(manager)
     }
 
     async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
+        crate::storage::validate_prefix(&self.prefix)?;
         Ok(ManifestReader::new(
             self.read.clone(),
             Arc::clone(&self.storage),
@@ -219,12 +220,34 @@ async fn uncached_snapshot_load(
     }
 }
 
+// Keep the version on the root object so an incompatible writer cannot
+// silently publish a mixture of fragment formats under the same prefix.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum StoredManifest<T> {
+    #[serde(rename = "s3wal-v2")]
+    V2(T),
+}
+
+pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(&StoredManifest::V2(manifest))
+        .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e}")))
+}
+
+/// Decode a versioned manifest object as stored in the bucket.
+pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
+    let StoredManifest::V2(manifest) = serde_json::from_slice(bytes).map_err(|e| {
+        Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
+    })?;
+    Ok(manifest)
+}
+
 /// Load the latest manifest from object storage.
 pub async fn manifest_load(
     options: &ThrottleOptions,
     storage: &Storage,
     prefix: &str,
 ) -> Result<Option<(Manifest, ETag)>, Error> {
+    crate::storage::validate_prefix(prefix)?;
     let exp_backoff =
         crate::backoff::ExponentialBackoff::new(options.throughput as f64, options.headroom as f64);
     let mut retries = 0;
@@ -238,9 +261,7 @@ pub async fn manifest_load(
                         path
                     )));
                 };
-                let manifest: Manifest = serde_json::from_slice(manifest).map_err(|e| {
-                    Error::CorruptManifest(format!("could not decode JSON manifest: {e:?}"))
-                })?;
+                let manifest = decode_manifest(manifest)?;
                 return Ok(Some((manifest, e_tag)));
             }
             Err(err) => match &*err {
@@ -265,6 +286,7 @@ pub async fn manifest_refresh(
     prefix: &str,
     e_tag: &ETag,
 ) -> Result<ManifestRefresh, Error> {
+    crate::storage::validate_prefix(prefix)?;
     let exp_backoff =
         crate::backoff::ExponentialBackoff::new(options.throughput as f64, options.headroom as f64);
     let mut retries = 0;
@@ -283,12 +305,10 @@ pub async fn manifest_refresh(
                         path
                     )));
                 };
-                let manifest: Manifest = serde_json::from_slice(&manifest).map_err(|e| {
-                    Error::CorruptManifest(format!("could not decode JSON manifest: {e:?}"))
-                })?;
+                let manifest = decode_manifest(&manifest)?;
                 return Ok(ManifestRefresh::Changed(Box::new(ManifestAndWitness {
                     manifest,
-                    witness: ManifestWitness::ETag(new_e_tag),
+                    witness: new_e_tag,
                 })));
             }
             Err(err) => match &*err {
@@ -306,23 +326,7 @@ pub async fn manifest_refresh(
     }
 }
 
-/// Reads a parquet fragment from storage and computes its setsum and records.
-pub async fn read_parquet(
-    storage: &Storage,
-    prefix: &str,
-    path: &str,
-    starting_log_position: Option<LogPosition>,
-) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-    let bytes = read_bytes(storage, prefix, path).await?.ok_or_else(|| {
-        Arc::new(StorageError::NotFound {
-            path: path.into(),
-            source: Box::new(std::io::Error::other("file not found")),
-        })
-    })?;
-    parse_parquet(&bytes, starting_log_position).await
-}
-
-/// Reads a parquet fragment from storage and computes its setsum and records.
+/// Fetch an encoded fragment.
 pub async fn read_bytes(
     storage: &Storage,
     prefix: &str,
@@ -341,36 +345,27 @@ pub async fn read_bytes(
     }
 }
 
-/// Reads a parquet fragment from storage and computes its setsum and records.
-pub async fn parse_parquet(
-    parquet: &[u8],
+/// Validate and decode a stored fragment.
+pub async fn parse_records(
+    bytes: &[u8],
     starting_log_position: Option<LogPosition>,
 ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-    let num_bytes = parquet.len() as u64;
-    let (setsum, records, uses_relative_offsets, now_micros) =
-        super::checksum_parquet(parquet, true, starting_log_position)?;
-    match (starting_log_position, uses_relative_offsets) {
-        (Some(_), true) => Ok((setsum, records, num_bytes, now_micros)),
-        (Some(_), false) => Err(Error::internal(file!(), line!())),
-        (None, false) => Ok((setsum, records, num_bytes, now_micros)),
-        (None, true) => Err(Error::internal(file!(), line!())),
-    }
+    let decoded = crate::fragment::decode(bytes, starting_log_position, true)?;
+    Ok((
+        decoded.setsum,
+        decoded.records,
+        bytes.len() as u64,
+        decoded.timestamp,
+    ))
 }
 
-/// Reads a parquet fragment from storage and parses its records.
-pub async fn parse_parquet_fast(
-    parquet: &[u8],
+/// Validate and decode a stored fragment without computing its logical setsum.
+pub async fn parse_records_fast(
+    bytes: &[u8],
     starting_log_position: Option<LogPosition>,
 ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-    let num_bytes = parquet.len() as u64;
-    let (_, records, uses_relative_offsets, now_micros) =
-        super::checksum_parquet(parquet, false, starting_log_position)?;
-    match (starting_log_position, uses_relative_offsets) {
-        (Some(_), true) => Ok((records, num_bytes, now_micros)),
-        (Some(_), false) => Err(Error::internal(file!(), line!())),
-        (None, false) => Ok((records, num_bytes, now_micros)),
-        (None, true) => Err(Error::internal(file!(), line!())),
-    }
+    let decoded = crate::fragment::decode(bytes, starting_log_position, false)?;
+    Ok((decoded.records, bytes.len() as u64, decoded.timestamp))
 }
 
 pub async fn read_fragment(
@@ -381,28 +376,12 @@ pub async fn read_fragment(
 ) -> Result<Option<Fragment>, Error> {
     let seq_no = parse_fragment_path(path)
         .ok_or_else(|| Error::MissingFragmentSequenceNumber(path.to_string()))?;
-    let FragmentIdentifier::SeqNo(_) = seq_no else {
-        return Err(Error::internal(file!(), line!()));
-    };
     let Some(bytes) = read_bytes(storage, prefix, path).await? else {
         return Ok(None);
     };
-    let (setsum, data, num_bytes) = match parse_parquet(&bytes, starting_log_position).await {
-        Ok((setsum, data, num_bytes, _ts)) => (setsum, data, num_bytes),
-        Err(Error::StorageError(storage)) => {
-            if matches!(&*storage, StorageError::NotFound { .. }) {
-                return Ok(None);
-            }
-            return Err(Error::StorageError(storage));
-        }
-        Err(e) => return Err(e),
-    };
-    if data.is_empty() {
-        return Err(Error::CorruptFragment(path.to_string()));
-    }
-    let start = LogPosition::from_offset(data.iter().map(|(p, _)| p.offset()).min().unwrap_or(0));
-    let limit =
-        LogPosition::from_offset(data.iter().map(|(p, _)| p.offset() + 1).max().unwrap_or(0));
+    let (setsum, data, num_bytes, _) = parse_records(&bytes, starting_log_position).await?;
+    let start = data[0].0;
+    let limit = start + data.len();
     Ok(Some(Fragment {
         path: path.to_string(),
         seq_no,

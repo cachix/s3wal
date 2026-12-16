@@ -28,13 +28,10 @@ async fn test_82_copy_then_update_dst() {
         .init_manifest(&Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -99,13 +96,10 @@ async fn test_82_copy_then_update_dst() {
         scrubbed_target.calculated_setsum,
     );
     // Append to the new log
-    let options2 = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options2 = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory2, manifest_factory2) = create_s3_factories(
         options2.clone(),
         LogReaderOptions::default(),

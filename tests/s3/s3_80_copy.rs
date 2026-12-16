@@ -27,13 +27,10 @@ async fn test_80_copy() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),

@@ -5,7 +5,6 @@ use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
 use object_store::Attributes;
 use setsum::Setsum;
 
-use crate::backoff::ExponentialBackoff;
 use crate::interfaces::{
     AppendWork, FragmentPointer, FragmentPublisher, ManifestPublisher, UploadResult,
 };
@@ -15,13 +14,39 @@ use super::FragmentUploader;
 
 /////////////////////////////////////////// ManagerState ///////////////////////////////////////////
 
+/// After publishing, allow the producers we just served to rejoin the queue.
+/// The deadline is set once, so a partially filled batch cannot keep extending it.
+#[derive(Debug)]
+struct BatchWindow {
+    target: usize,
+    deadline: Instant,
+}
+
+impl BatchWindow {
+    fn after_write(start: Instant, now: Instant, target: usize) -> Option<Self> {
+        if target <= 1 {
+            return None;
+        }
+        // Spend at most 1/16 of the last write time waiting for returning
+        // producers. A slow store must not turn this into a long idle wait.
+        let delay = ((now - start) / 16).min(Duration::from_millis(1));
+        Some(Self {
+            target,
+            deadline: now + delay,
+        })
+    }
+}
+
 /// ManagerState captures the state necessary to batch manifests.
 #[derive(Debug)]
 #[allow(clippy::type_complexity)]
 struct ManagerState {
     backoff: bool,
     next_write: Instant,
-    writers_active: usize,
+    write_started: Instant,
+    published_in_burst: usize,
+    in_flight_appends: usize,
+    window: Option<BatchWindow>,
     pin_generation: u64,
     fragment_pins: usize,
     pinned_bytes: usize,
@@ -38,35 +63,46 @@ impl ManagerState {
             Duration::from_micros(1_000_000 / options.throughput as u64),
             Duration::from_micros(options.batch_interval_us as u64),
         );
-        self.next_write = Instant::now() + offset;
+        self.write_started = Instant::now();
+        self.next_write = self.write_started + offset;
     }
 
-    /// Select a fragment seq no and log position for writing, if possible.
-    fn select_for_write<FP: FragmentPointer>(
-        &mut self,
-        options: &ThrottleOptions,
-        manifest_manager: &(dyn ManifestPublisher<FP> + Sync),
-        record_count: usize,
-    ) -> Result<Option<FP>, Error> {
-        if self.next_write > Instant::now() {
-            return Ok(None);
-        }
-        if self.writers_active > 0 {
-            return Ok(None);
-        }
-        let pointer = match manifest_manager.assign_timestamp(record_count) {
-            Some(pointer) => pointer,
-            None => {
-                return Err(Error::LogFull);
+    fn ready_at(&self) -> Instant {
+        if let Some(window) = &self.window {
+            if !self.enqueued.is_empty() && self.enqueued.len() < window.target {
+                return self.next_write.max(window.deadline);
             }
-        };
-        self.writers_active += 1;
-        self.set_next_write(options);
-        Ok(Some(pointer))
+        }
+        self.next_write
     }
 
-    fn finish_write(&mut self) {
-        self.writers_active -= 1;
+    fn finish_write(&mut self, options: &LogWriterOptions) {
+        let completed = std::mem::take(&mut self.in_flight_appends);
+        if options.profile == crate::Profile::Throughput && !self.backoff {
+            // Count append calls, not records. A single append_many has one producer.
+            self.window = BatchWindow::after_write(
+                self.write_started,
+                Instant::now(),
+                completed + self.enqueued.len(),
+            );
+        }
+        let burst = options.burst_size();
+        if burst == 0 {
+            return;
+        }
+        self.published_in_burst += 1;
+        if self.published_in_burst == burst {
+            self.published_in_burst = 0;
+            self.yield_to_peers(Instant::now());
+        }
+    }
+
+    fn yield_to_peers(&mut self, now: Instant) {
+        // The last upload and publication approximate the time another
+        // writer needs to load the manifest and probe the next slot. Bound
+        // the effect of a slow request and preserve stricter pacing.
+        let delay = (now - self.write_started).min(Duration::from_millis(250));
+        self.next_write = self.next_write.max(now + delay);
     }
 
     fn occupied_bytes(&self) -> usize {
@@ -88,7 +124,9 @@ impl ManagerState {
 #[derive(Debug)]
 struct BatchCoordination {
     state: Mutex<ManagerState>,
-    write_finished: tokio::sync::Notify,
+    // Only the flusher may consume the retained notify_one permit.
+    writable: tokio::sync::Notify,
+    capacity_changed: tokio::sync::Notify,
 }
 
 /////////////////////////////////////////// FragmentPin ///////////////////////////////////////////
@@ -175,8 +213,8 @@ impl Drop for FragmentPin {
         }
         release_pin_from_state(&mut state, self.reserved_bytes);
         drop(state);
-        coordination.write_finished.notify_waiters();
-        coordination.write_finished.notify_one();
+        coordination.capacity_changed.notify_waiters();
+        coordination.writable.notify_one();
     }
 }
 
@@ -272,7 +310,10 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
                 state: Mutex::new(ManagerState {
                     backoff: false,
                     next_write,
-                    writers_active: 0,
+                    write_started: next_write,
+                    published_in_burst: 0,
+                    in_flight_appends: 0,
+                    window: None,
                     pin_generation: 0,
                     fragment_pins: 0,
                     pinned_bytes: 0,
@@ -280,7 +321,8 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
                     admission_metadata: Vec::new(),
                     tearing_down: false,
                 }),
-                write_finished: tokio::sync::Notify::new(),
+                writable: tokio::sync::Notify::new(),
+                capacity_changed: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -295,7 +337,10 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
         let state = self.coordination.state.lock().unwrap();
         output += &format!("backoff: {:?}\n", state.backoff);
         output += &format!("next_write: {:?}\n", state.next_write);
-        output += &format!("writers_active: {:?}\n", state.writers_active);
+        output += &format!(
+            "writers_active: {:?}\n",
+            usize::from(state.in_flight_appends > 0)
+        );
         output += &format!("fragment_pins: {:?}\n", state.fragment_pins);
         output += &format!("pinned_bytes: {:?}\n", state.pinned_bytes);
         output += &format!("enqueued: {}\n", state.enqueued.len());
@@ -317,7 +362,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
 
     async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
         loop {
-            let notified = self.coordination.write_finished.notified();
+            let notified = self.coordination.capacity_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
@@ -330,7 +375,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                 // open generation rather than failing fast; capacity frees up as fragments
                 // publish and pins resolve.  The backoff flag need not be checked: backoff
                 // implies occupied_bytes >= batch_size_bytes, which fails can_reserve anyway.
-                if state.writers_active == 0
+                if state.in_flight_appends == 0
                     && state.can_reserve(
                         reserved_bytes,
                         self.options.throttle_fragment.batch_size_bytes,
@@ -362,15 +407,19 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         // SAFETY(rescrv): Mutex poisoning.
         let mut state = self.coordination.state.lock().unwrap();
         if let Some(pin) = pin {
-            if let Err(err) = pin.consume(&self.coordination, &mut state) {
+            let consumed = pin.consume(&self.coordination, &mut state);
+            // The reservation may be larger than the submitted work, or the
+            // work may fail admission while other pins are still held.
+            self.coordination.capacity_changed.notify_waiters();
+            if let Err(err) = consumed {
                 let _ = work.tx.send(Err(err));
-                self.coordination.write_finished.notify_one();
+                self.coordination.writable.notify_one();
                 return;
             }
         }
         if state.tearing_down {
             let _ = work.tx.send(Err(Error::LogContentionRetry));
-            self.coordination.write_finished.notify_one();
+            self.coordination.writable.notify_one();
         } else if state.backoff
             || (!is_pinned
                 && state.fragment_pins > 0
@@ -380,7 +429,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                 ))
         {
             let _ = work.tx.send(Err(Error::Backoff));
-            self.coordination.write_finished.notify_one();
+            self.coordination.writable.notify_one();
         } else {
             if let Some(admission_predicate) = work
                 .options
@@ -389,12 +438,17 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             {
                 if !admission_predicate(&state.admission_metadata) {
                     let _ = work.tx.send(Err(Error::AdmissionRejected));
-                    self.coordination.write_finished.notify_one();
+                    self.coordination.writable.notify_one();
                     return;
                 }
             }
             state.admission_metadata.push(work.admission_metadata());
             state.enqueued.push(work);
+            // Throughput callers yield before trying to claim the batch.
+            // Retain a wakeup even if the submitting future is cancelled.
+            if self.options.profile == crate::Profile::Throughput {
+                self.coordination.writable.notify_one();
+            }
         }
     }
 
@@ -410,7 +464,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         if state.tearing_down {
             state.enqueued.clear();
             state.admission_metadata.clear();
-            self.coordination.write_finished.notify_one();
+            self.coordination.writable.notify_one();
             return Ok(None);
         }
 
@@ -420,40 +474,32 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             return Ok(None);
         }
         debug_assert_eq!(state.enqueued.len(), state.admission_metadata.len());
-        if state.fragment_pins > 0 {
+        if state.fragment_pins > 0 || state.in_flight_appends > 0 {
+            return Ok(None);
+        }
+        // Even a queue large enough to split must wake the flusher again
+        // after the throttle interval if no active write will wake it.
+        if state.ready_at() > Instant::now() {
+            self.coordination.writable.notify_one();
             return Ok(None);
         }
 
+        // Consume this window even if the selected condition is rejected.
+        state.window = None;
         let mut split_off = 0usize;
         let mut acc_count = 0usize;
         let mut acc_bytes = 0usize;
-        let mut did_split = false;
-        // This loop has two sets of exit conditions that are identical, but switched on
-        // `short_read`.
         for work in state.enqueued.iter() {
             let cur_count = work.record_count();
             let cur_bytes = work.byte_count();
             if split_off > 0
                 && acc_bytes + cur_bytes >= self.options.throttle_fragment.batch_size_bytes
             {
-                did_split = true;
                 break;
             }
             acc_count += cur_count;
             acc_bytes += cur_bytes;
             split_off += 1;
-        }
-        // If we haven't waited the batch interval since last write, and we didn't break early, wait for more data.
-        if !did_split && state.next_write > Instant::now() {
-            // This notify makes sure the background picks up the work and makes progress at end of
-            // the batching interval.
-            self.coordination.write_finished.notify_one();
-            return Ok(None);
-        }
-        if split_off == 0 {
-            // No work to do.
-            self.coordination.write_finished.notify_one();
-            return Ok(None);
         }
         let (compatible_split_off, required_fragment_start) =
             count_compatible_required_fragment_starts(&state.enqueued[..split_off]);
@@ -464,67 +510,55 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                 .map(AppendWork::record_count)
                 .sum();
         }
-        let Some(pointer) =
-            state.select_for_write(&self.options.throttle_fragment, manifest_manager, acc_count)?
-        else {
-            // Cannot yet select for write.  Notify will come from the timeout background is on.
-            return Ok(None);
-        };
-        state.pin_generation = state.pin_generation.wrapping_add(1);
-        if let (Some(required_fragment_start), Some(assigned_fragment_start)) =
-            (required_fragment_start, pointer.fragment_start())
+        let pointer = match manifest_manager.assign_timestamp_if(acc_count, required_fragment_start)
         {
-            if required_fragment_start != assigned_fragment_start {
-                tracing::info!(
-                    ?required_fragment_start,
-                    ?assigned_fragment_start,
-                    selected_work_count = split_off,
-                    "selected s3wal batch missed required_fragment_start"
-                );
-                let work = take_selected_work(&mut state, split_off);
-                state.finish_write();
+            Ok(pointer) => pointer,
+            Err(error) => {
+                // The flusher can select work on behalf of other callers.
+                // Complete their channels even when assignment fails.
+                let rejected = take_selected_work(&mut state, split_off);
                 refresh_backoff_after_split(&mut state, &self.options);
-                // Rejecting the selection frees capacity and finishes the write inline; wake
-                // every fragment-pin waiter, since no finish_write notify will follow.
-                self.coordination.write_finished.notify_waiters();
-                self.coordination.write_finished.notify_one();
-                reject_selected_work(work, Error::LogContentionRetry);
+                self.coordination.capacity_changed.notify_waiters();
+                self.coordination.writable.notify_one();
+                reject_selected_work(rejected, error);
                 return Ok(None);
             }
-        }
+        };
+        state.in_flight_appends = split_off;
+        state.set_next_write(&self.options.throttle_fragment);
+        state.pin_generation = state.pin_generation.wrapping_add(1);
         let work = take_selected_work(&mut state, split_off);
         if refresh_backoff_after_split(&mut state, &self.options) {
-            self.coordination.write_finished.notify_one();
+            self.coordination.writable.notify_one();
         }
         Ok(Some((pointer, required_fragment_start, work)))
     }
 
     /// Finish the previous call to take_work.
     async fn finish_write(&self) {
-        self.coordination.state.lock().unwrap().finish_write();
-        self.coordination.write_finished.notify_waiters();
-        self.coordination.write_finished.notify_one();
+        self.coordination
+            .state
+            .lock()
+            .unwrap()
+            .finish_write(&self.options);
+        self.coordination.capacity_changed.notify_waiters();
+        self.coordination.writable.notify_one();
     }
 
     /// Wait until take_work might have work.
     async fn wait_for_writable(&self) {
-        self.coordination.write_finished.notified().await;
+        self.coordination.writable.notified().await;
     }
 
     /// How long to sleep until take work might have work.
     fn until_next_time(&self) -> Duration {
         // SAFETY(rescrv): Mutex poisoning.
         let state = self.coordination.state.lock().unwrap();
-        let now = Instant::now();
-        if now < state.next_write {
-            state.next_write - now
-        } else {
-            Duration::ZERO
-        }
+        state.ready_at().saturating_duration_since(Instant::now())
     }
 
-    /// upload a parquet fragment
-    async fn upload_parquet(
+    /// upload a fragment
+    async fn upload_fragment(
         &self,
         pointer: &Self::FragmentPointer,
         messages: Vec<Vec<u8>>,
@@ -532,30 +566,25 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
         self.fragment_uploader
-            .upload_parquet(pointer, messages, fragment_attributes, epoch_micros)
+            .upload_fragment(pointer, messages, fragment_attributes, epoch_micros)
             .await
     }
 
     async fn read_json_file(&self, path: &str) -> Result<(Arc<Vec<u8>>, Option<ETag>), Error> {
-        let preferred = self.fragment_uploader.preferred_storage_wrapper().await;
-        let path = crate::fragment_path(&preferred.prefix, path);
-        Ok(preferred
-            .storage
+        let path = crate::fragment_path(self.prefix(), path);
+        Ok(self
+            .storage()
             .get_with_e_tag(&path)
             .await
             .map_err(Arc::new)?)
     }
 
-    async fn preferred_storage(&self) -> Storage {
-        self.fragment_uploader.preferred_storage().await
+    fn storage(&self) -> &Storage {
+        self.fragment_uploader.storage()
     }
 
-    async fn preferred_prefix(&self) -> String {
-        self.fragment_uploader.preferred_prefix().await
-    }
-
-    async fn storages(&self) -> Vec<crate::StorageWrapper> {
-        self.fragment_uploader.storages().await.to_vec()
+    fn prefix(&self) -> &str {
+        self.fragment_uploader.prefix()
     }
 
     /// Start shutting down.  The shutdown is split for historical and unprincipled reasons.
@@ -573,8 +602,8 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
 
     /// Finish shutting down.
     fn shutdown_finish(&self) {
-        self.coordination.write_finished.notify_waiters();
-        self.coordination.write_finished.notify_one();
+        self.coordination.capacity_changed.notify_waiters();
+        self.coordination.writable.notify_one();
     }
 
     async fn write_garbage(
@@ -588,20 +617,15 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             options.headroom as f64,
         );
         let mut retry_count = 0;
-        let preferred = self.fragment_uploader.preferred_storage_wrapper().await;
         loop {
-            let path = Garbage::path(&preferred.prefix);
+            let path = Garbage::path(self.prefix());
             let payload = serde_json::to_string(garbage)
                 .map_err(|e| {
                     Error::CorruptManifest(format!("could not encode JSON garbage: {e:?}"))
                 })?
                 .into_bytes();
             let put_options = PutOptions::from(existing.map_or(PutMode::Create, ETag::update));
-            match preferred
-                .storage
-                .put_bytes(&path, payload, put_options)
-                .await
-            {
+            match self.storage().put_bytes(&path, payload, put_options).await {
                 Ok(e_tag) => return Ok(e_tag),
                 Err(StorageError::AlreadyExists { path: _, source: _ }) => {
                     return Err(Error::LogContentionFailure);
@@ -653,14 +677,12 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip(options, storage, messages))]
-pub async fn upload_parquet(
-    options: &LogWriterOptions,
+#[tracing::instrument(skip(storage, messages))]
+pub async fn upload_fragment(
     storage: &Storage,
     prefix: &str,
     fragment_identifier: FragmentIdentifier,
-    log_position: Option<LogPosition>,
+    log_position: LogPosition,
     messages: Vec<Vec<u8>>,
     fragment_attributes: Option<Attributes>,
     epoch_micros: u64,
@@ -668,54 +690,13 @@ pub async fn upload_parquet(
     // Upload the log.
     let unprefixed_path = crate::unprefixed_fragment_path(fragment_identifier);
     let path = format!("{prefix}/{unprefixed_path}");
-    let exp_backoff: ExponentialBackoff = options.throttle_fragment.into();
-    let start = Instant::now();
-    let (buffer, setsum) = crate::writer::construct_parquet(log_position, &messages, epoch_micros)?;
-    let mut put_options = PutOptions::from(PutMode::Create);
-    if let Some(fragment_attributes) = fragment_attributes {
-        put_options.attributes = fragment_attributes;
-    }
-    loop {
-        tracing::info!(path = %path, bytes_uploaded = %buffer.len(), num_records = %messages.len(), "upload_parquet");
-        // NOTE(rescrv):  This match block has been thoroughly reasoned through within the
-        // `bootstrap` call above.  Don't change the error handling here without re-reasoning
-        // there.
-        match storage
-            .put_bytes(&path, buffer.clone(), put_options.clone())
-            .await
-        {
-            Ok(_) => {
-                return Ok((unprefixed_path, setsum, buffer.len()));
-            }
-            // NOTE(sicheng): Permission denied requests should continue to fail if retried
-            Err(err @ StorageError::PermissionDenied { .. }) => {
-                return Err(Error::StorageError(Arc::new(err)));
-            }
-            Err(StorageError::AlreadyExists { path: _, source: _ })
-            | Err(StorageError::Precondition { path: _, source: _ }) => {
-                // NOTE(rescrv):  It's gotta be a retry here because there was no write; the data
-                // is safe to retry; percolates as an error to the user otherwise when the requests
-                // are retryable.
-                return Err(Error::LogContentionRetry);
-            }
-            Err(err) => {
-                tracing::error!(
-                    error.message = err.to_string(),
-                    "failed to upload parquet, backing off"
-                );
-                // NOTE(sicheng): The frontend will fail the request on its end if we retry for too long here
-                // TODO(sicheng): Organize the magic numbers in the code at one place
-                if start.elapsed() > Duration::from_secs(20) {
-                    return Err(Error::StorageError(Arc::new(err)));
-                }
-                let mut backoff = exp_backoff.next();
-                if backoff > Duration::from_secs(10) {
-                    backoff = Duration::from_secs(10);
-                }
-                tokio::time::sleep(backoff).await;
-            }
-        }
-    }
+    crate::storage::validate_prefix(prefix)?;
+    let (buffer, setsum) = crate::fragment::encode(log_position, &messages, epoch_micros)?;
+    let size = buffer.len();
+    storage
+        .create_fragment(&path, buffer, fragment_attributes)
+        .await?;
+    Ok((unprefixed_path, setsum, size))
 }
 
 /////////////////////////////////////////////// tests //////////////////////////////////////////////
@@ -724,49 +705,38 @@ pub async fn upload_parquet(
 mod tests {
     use std::sync::Arc;
 
-    use crate::storage::PutOptions;
-
     use super::*;
     use crate::interfaces::s3::manifest_manager::ManifestManager;
     use crate::interfaces::s3::S3FragmentUploader;
     use crate::{
-        AppendOptions, FragmentSeqNo, FragmentUuid, LogWriterOptions, Manifest, ManifestAndWitness,
-        ManifestWitness, Snapshot, SnapshotOptions, SnapshotPointer, StorageWrapper,
-        ThrottleOptions,
+        AppendOptions, FragmentSeqNo, LogWriterOptions, Manifest, ManifestAndWitness,
+        ManifestWitness, Snapshot, SnapshotOptions, SnapshotPointer, ThrottleOptions,
     };
 
     struct NoopUploader;
 
     #[async_trait::async_trait]
-    impl FragmentUploader<FragmentUuid> for NoopUploader {
-        async fn upload_parquet(
+    impl FragmentUploader<(FragmentSeqNo, LogPosition)> for NoopUploader {
+        async fn upload_fragment(
             &self,
-            _pointer: &FragmentUuid,
+            _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
             _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
-            unreachable!("upload_parquet is not used in admission tests")
+            unreachable!("upload_fragment is not used in admission tests")
         }
 
-        async fn preferred_storage(&self) -> Storage {
-            unreachable!("preferred_storage is not used in admission tests")
+        fn storage(&self) -> &Storage {
+            unreachable!("storage is not used in admission tests")
         }
 
-        async fn preferred_prefix(&self) -> String {
-            unreachable!("preferred_prefix is not used in admission tests")
-        }
-
-        async fn preferred_storage_wrapper(&self) -> &StorageWrapper {
-            unreachable!("preferred_storage_wrapper is not used in admission tests")
-        }
-
-        async fn storages(&self) -> &[StorageWrapper] {
-            unreachable!("storages is not used in admission tests")
+        fn prefix(&self) -> &str {
+            unreachable!("prefix is not used in admission tests")
         }
     }
 
-    fn admission_batch_manager() -> BatchManager<FragmentUuid, NoopUploader> {
+    fn admission_batch_manager() -> BatchManager<(FragmentSeqNo, LogPosition), NoopUploader> {
         BatchManager::new(LogWriterOptions::default(), NoopUploader).unwrap()
     }
 
@@ -785,30 +755,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FragmentUploader<(FragmentSeqNo, LogPosition)> for NoopS3Uploader {
-        async fn upload_parquet(
+        async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
             _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<UploadResult, Error> {
-            unreachable!("upload_parquet is not used in required-start selection tests")
+            unreachable!("upload_fragment is not used in required-start selection tests")
         }
 
-        async fn preferred_storage(&self) -> Storage {
-            unreachable!("preferred_storage is not used in required-start selection tests")
+        fn storage(&self) -> &Storage {
+            unreachable!("storage is not used in required-start selection tests")
         }
 
-        async fn preferred_prefix(&self) -> String {
-            unreachable!("preferred_prefix is not used in required-start selection tests")
-        }
-
-        async fn preferred_storage_wrapper(&self) -> &StorageWrapper {
-            unreachable!("preferred_storage_wrapper is not used in required-start selection tests")
-        }
-
-        async fn storages(&self) -> &[StorageWrapper] {
-            unreachable!("storages is not used in required-start selection tests")
+        fn prefix(&self) -> &str {
+            unreachable!("prefix is not used in required-start selection tests")
         }
     }
 
@@ -829,7 +791,7 @@ mod tests {
     }
 
     async fn enqueue(
-        batch_manager: &BatchManager<FragmentUuid, NoopUploader>,
+        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopUploader>,
         message: Vec<u8>,
         options: Option<AppendOptions>,
     ) -> tokio::sync::oneshot::Receiver<Result<LogPosition, Error>> {
@@ -1001,7 +963,6 @@ mod tests {
             _num_bytes: u64,
             _setsum: Setsum,
             _required_fragment_start: Option<LogPosition>,
-            _successful_regions: &[String],
         ) -> Result<LogPosition, Error> {
             unreachable!("publish_fragment is not used in required-start selection tests")
         }
@@ -1339,6 +1300,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smaller_pinned_submission_wakes_capacity_waiters() {
+        let mut batch = immediate_s3_batch_manager();
+        batch.options.throttle_fragment.batch_size_bytes = 10;
+        let first = batch.acquire_fragment_pin(6).await.unwrap();
+        let held = batch.acquire_fragment_pin(1).await.unwrap();
+        let mut waiting = Box::pin(batch.acquire_fragment_pin(4));
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        let _submitted = enqueue_s3_pinned(&batch, "a", 1, first).await;
+        assert!(matches!(
+            futures::poll!(&mut waiting),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn throttled_split_batch_keeps_a_flusher_wakeup() {
+        let mut batch = immediate_s3_batch_manager();
+        batch.options.throttle_fragment.batch_size_bytes = 2;
+        batch.coordination.state.lock().unwrap().next_write =
+            Instant::now() + Duration::from_secs(60);
+        let _first = enqueue_s3(&batch, vec![1], None).await;
+        let _second = enqueue_s3(&batch, vec![2], None).await;
+        let manifest = FixedS3ManifestPublisher {
+            assigned_fragment_start: LogPosition::from_offset(1),
+        };
+        assert!(batch.take_work(&manifest).await.unwrap().is_none());
+        assert!(futures::poll!(Box::pin(batch.wait_for_writable())).is_ready());
+    }
+
+    #[test]
+    fn throughput_window_tracks_write_cost_and_has_a_fixed_cap() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(8);
+        assert!(BatchWindow::after_write(start, now, 1).is_none());
+        let window = BatchWindow::after_write(start, now, 2).unwrap();
+        assert_eq!(window.deadline, now + Duration::from_micros(500));
+        let slow = start + Duration::from_secs(2);
+        let window = BatchWindow::after_write(start, slow, 64).unwrap();
+        assert_eq!(window.deadline, slow + Duration::from_millis(1));
+    }
+
+    #[tokio::test]
+    async fn throughput_counts_appenders_and_releases_a_full_window_early() {
+        let mut batch = immediate_s3_batch_manager();
+        batch.options.profile = crate::Profile::Throughput;
+        let first = enqueue_s3(&batch, vec![1], None).await;
+        let second = enqueue_s3(&batch, vec![2], None).await;
+        let (_, _, work) = take_s3_work(&batch, 1).await;
+        let third = enqueue_s3(&batch, vec![3], None).await;
+        commit_s3_work(&batch, LogPosition::from_offset(1), work).await;
+        expect_committed(first, 1).await;
+        expect_committed(second, 2).await;
+
+        // Freeze the deadline well into the future to avoid racing a real timer.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        {
+            let mut state = batch.coordination.state.lock().unwrap();
+            let window = state.window.as_mut().unwrap();
+            assert_eq!(window.target, 3);
+            window.deadline = deadline;
+        }
+        let fourth = enqueue_s3(&batch, vec![4], None).await;
+        let manifest = FixedS3ManifestPublisher {
+            assigned_fragment_start: LogPosition::from_offset(3),
+        };
+        assert!(batch.take_work(&manifest).await.unwrap().is_none());
+        assert_eq!(
+            batch.coordination.state.lock().unwrap().ready_at(),
+            deadline
+        );
+
+        let fifth = enqueue_s3(&batch, vec![5], None).await;
+        {
+            let mut state = batch.coordination.state.lock().unwrap();
+            // Reaching the target must not bypass a stricter fragment rate limit.
+            let throttle = deadline + Duration::from_secs(1);
+            state.next_write = throttle;
+            assert_eq!(state.ready_at(), throttle);
+            state.next_write = Instant::now();
+        }
+        let (_, _, work) = take_s3_work(&batch, 3).await;
+        assert_eq!(work.len(), 3);
+        commit_s3_work(&batch, LogPosition::from_offset(3), work).await;
+        expect_committed(third, 3).await;
+        expect_committed(fourth, 4).await;
+        expect_committed(fifth, 5).await;
+    }
+
+    #[tokio::test]
+    async fn partial_window_wakes_the_flusher_and_resets_after_one_append_many() {
+        let mut batch = immediate_s3_batch_manager();
+        batch.options.profile = crate::Profile::Throughput;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let work = AppendWork::new(vec![vec![1], vec![2]], None, tx, tracing::Span::current());
+        batch.push_work(work, None).await;
+        batch.coordination.state.lock().unwrap().window = Some(BatchWindow {
+            target: 2,
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        let manifest = FixedS3ManifestPublisher {
+            assigned_fragment_start: LogPosition::from_offset(1),
+        };
+        assert!(futures::poll!(Box::pin(batch.wait_for_writable())).is_ready());
+        assert!(batch.take_work(&manifest).await.unwrap().is_none());
+        assert!(batch.until_next_time() > Duration::ZERO);
+        assert!(futures::poll!(Box::pin(batch.wait_for_writable())).is_ready());
+
+        {
+            let mut state = batch.coordination.state.lock().unwrap();
+            state.window.as_mut().unwrap().deadline = Instant::now();
+        }
+        assert_eq!(batch.until_next_time(), Duration::ZERO);
+        let (_, _, work) = take_s3_work(&batch, 1).await;
+        commit_s3_work(&batch, LogPosition::from_offset(1), work).await;
+        expect_committed(rx, 1).await;
+        assert!(batch.coordination.state.lock().unwrap().window.is_none());
+    }
+
+    #[test]
+    fn yield_delay_tracks_write_time_and_preserves_stricter_pacing() {
+        let batch = s3_batch_manager();
+        let mut state = batch.coordination.state.lock().unwrap();
+        let start = state.write_started;
+        let elapsed = Duration::from_millis(12);
+        state.yield_to_peers(start + elapsed);
+        assert_eq!(state.next_write, start + elapsed * 2);
+
+        let slow = start + Duration::from_secs(3);
+        state.yield_to_peers(slow);
+        assert_eq!(state.next_write, slow + Duration::from_millis(250));
+
+        let throttle = slow + Duration::from_secs(1);
+        state.next_write = throttle;
+        state.yield_to_peers(slow);
+        assert_eq!(state.next_write, throttle);
+    }
+
+    #[tokio::test]
+    async fn yield_counts_published_fragments_and_resets_after_each_burst() {
+        let mut batch = immediate_s3_batch_manager();
+        batch.options.yield_after_fragments = Some(2);
+        for n in 1..=4 {
+            // Two producers share a single fragment. Neither enqueueing
+            // nor taking work should consume the next burst.
+            let first = enqueue_s3(&batch, vec![1], None).await;
+            let second = enqueue_s3(&batch, vec![2], None).await;
+            let start = 2 * n - 1;
+            let (_, _, work) = take_s3_work(&batch, start).await;
+            assert_eq!(work.len(), 2);
+            let before = {
+                let mut state = batch.coordination.state.lock().unwrap();
+                // Simulate a nonzero upload time without relying on timers.
+                state.write_started -= Duration::from_millis(10);
+                state.next_write
+            };
+            commit_s3_work(&batch, LogPosition::from_offset(start), work).await;
+            expect_committed(first, start).await;
+            expect_committed(second, start + 1).await;
+            let mut state = batch.coordination.state.lock().unwrap();
+            if n % 2 == 0 {
+                assert!(state.next_write >= before + Duration::from_millis(10));
+                state.next_write = Instant::now();
+            } else {
+                assert_eq!(state.next_write, before);
+            }
+        }
+    }
+
+    #[test]
+    fn default_completion_keeps_the_existing_deadline() {
+        let batch = s3_batch_manager();
+        let mut state = batch.coordination.state.lock().unwrap();
+        let before = state.next_write;
+        state.in_flight_appends = 1;
+        state.finish_write(&batch.options);
+        assert_eq!(state.in_flight_appends, 0);
+        assert_eq!(state.next_write, before);
+    }
+
+    #[tokio::test]
     async fn fragment_pin_reservations_honor_fragment_size_limit() {
         let options = LogWriterOptions {
             throttle_fragment: ThrottleOptions {
@@ -1533,11 +1676,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upload_parquet_returns_retry_on_already_exists() {
+    async fn test_upload_fragment_returns_retry_on_already_exists() {
         let storage = crate::storage::Storage::in_memory();
-        let prefix = "test-upload-parquet-retry";
-        let options = LogWriterOptions::default();
-        let fragment_identifier = FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42));
+        let prefix = "test-upload-bytes-retry";
+        let fragment_identifier = FragmentSeqNo::from_u64(42);
         let unprefixed_path = crate::unprefixed_fragment_path(fragment_identifier);
         let path = format!("{prefix}/{unprefixed_path}");
         // Pre-populate the path so that IfNotExist triggers AlreadyExists.
@@ -1550,19 +1692,18 @@ mod tests {
             .await
             .expect("pre-population should succeed");
         let messages = vec![vec![1, 2, 3]];
-        let result = upload_parquet(
-            &options,
+        let result = upload_fragment(
             &storage,
             prefix,
             fragment_identifier,
-            Some(LogPosition::from_offset(1)),
+            LogPosition::from_offset(1),
             messages,
             None,
             1_000_000,
         )
         .await;
-        let err = result.expect_err("upload_parquet should fail with LogContentionRetry");
-        println!("upload_parquet_returns_retry_on_already_exists: err={err:?}");
+        let err = result.expect_err("upload_fragment should fail with LogContentionRetry");
+        println!("upload_fragment_returns_retry_on_already_exists: err={err:?}");
         assert!(
             matches!(err, Error::LogContentionRetry),
             "expected LogContentionRetry, got {err:?}"
@@ -1582,12 +1723,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let fragment_uploader = S3FragmentUploader::new(
-            options.clone(),
-            Storage::clone(&*storage),
-            prefix.clone(),
-            Arc::new(()),
-        );
+        let fragment_uploader =
+            S3FragmentUploader::new(Storage::clone(&*storage), prefix.clone(), Arc::new(()));
         let batch_manager = BatchManager::new(options, fragment_uploader).unwrap();
         ManifestManager::initialize(
             &LogWriterOptions::default(),
@@ -1656,80 +1793,5 @@ mod tests {
         // Check batch 2
         assert_eq!(vec![vec![2, 3]], work[1].messages);
         assert!(work[1].options.is_none());
-    }
-
-    struct DualStorageUploader {
-        preferred: usize,
-        storages: Arc<Vec<StorageWrapper>>,
-    }
-
-    #[async_trait::async_trait]
-    impl FragmentUploader<FragmentUuid> for DualStorageUploader {
-        async fn upload_parquet(
-            &self,
-            _pointer: &FragmentUuid,
-            _messages: Vec<Vec<u8>>,
-            _fragment_attributes: Option<Attributes>,
-            _epoch_micros: u64,
-        ) -> Result<UploadResult, Error> {
-            unreachable!("upload_parquet is not used in this test")
-        }
-
-        async fn preferred_storage(&self) -> Storage {
-            self.storages[self.preferred].storage.clone()
-        }
-
-        async fn preferred_prefix(&self) -> String {
-            self.storages[self.preferred].prefix.clone()
-        }
-
-        async fn preferred_storage_wrapper(&self) -> &StorageWrapper {
-            &self.storages[self.preferred]
-        }
-
-        async fn storages(&self) -> &[StorageWrapper] {
-            &self.storages
-        }
-    }
-
-    #[tokio::test]
-    async fn test_read_json_file_uses_only_preferred_storage() {
-        let preferred_storage = Storage::in_memory();
-        let replica_storage = Storage::in_memory();
-        let prefix = "test-read-json-file-preferred".to_string();
-        let path = format!("{prefix}/gc/GARBAGE");
-
-        replica_storage
-            .put_bytes(
-                &path,
-                br#"{"first_to_keep":1}"#.to_vec(),
-                PutOptions::default(),
-            )
-            .await
-            .expect("write to replica storage");
-
-        let fragment_uploader = DualStorageUploader {
-            preferred: 0,
-            storages: Arc::new(vec![
-                StorageWrapper::new(
-                    "preferred".to_string(),
-                    preferred_storage.clone(),
-                    prefix.clone(),
-                ),
-                StorageWrapper::new("replica".to_string(), replica_storage, prefix),
-            ]),
-        };
-        let batch_manager = BatchManager::new(LogWriterOptions::default(), fragment_uploader)
-            .expect("batch manager");
-
-        let err = batch_manager
-            .read_json_file("gc/GARBAGE")
-            .await
-            .expect_err("preferred storage miss should not fall back to replicas");
-
-        assert!(
-            matches!(&err, Error::StorageError(storage_err) if matches!(&**storage_err, StorageError::NotFound { .. })),
-            "expected preferred-storage NotFound, got {err:?}"
-        );
     }
 }

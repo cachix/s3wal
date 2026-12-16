@@ -44,7 +44,6 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for MockManifestPublisher {
         _num_bytes: u64,
         _setsum: Setsum,
         _required_fragment_start: Option<LogPosition>,
-        _successful_regions: &[String],
     ) -> Result<LogPosition, s3wal::Error> {
         Err(s3wal::Error::UninitializedLog)
     }

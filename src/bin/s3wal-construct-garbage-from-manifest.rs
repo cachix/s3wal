@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use s3wal::{FragmentSeqNo, Garbage, LogPosition, Manifest};
+use s3wal::{FragmentSeqNo, Garbage, LogPosition};
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -8,8 +8,8 @@ fn main() {
         eprintln!("USAGE: s3wal-construct-garbage-from-manifest MANIFEST FRAG_SEQ_NO OFFSET");
         std::process::exit(13);
     }
-    let manifest_json = std::fs::read_to_string(&args[0]).unwrap();
-    let manifest: Manifest = serde_json::from_str(&manifest_json).unwrap();
+    let manifest_json = std::fs::read(&args[0]).unwrap();
+    let manifest = s3wal::interfaces::s3::decode_manifest(&manifest_json).unwrap();
     let seq_no = u64::from_str(&args[1]).unwrap();
     let offset = u64::from_str(&args[2]).unwrap();
     eprintln!("{manifest:#?}");

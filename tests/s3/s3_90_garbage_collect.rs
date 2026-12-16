@@ -13,13 +13,10 @@ async fn test_90_garbage_collect() {
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_90_garbage_collect";
     const WRITER: &str = "test_90_garbage_collect writer";
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),

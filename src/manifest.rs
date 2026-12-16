@@ -42,31 +42,6 @@ pub fn snapshot_setsum(path: &str) -> Result<Setsum, Error> {
 
 ///////////////////////////////////////////// scrubbing /////////////////////////////////////////////
 
-/// Verify that all fragments have the same FragmentIdentifier variant (all SeqNo or all Uuid).
-fn scrub_fragment_identifier_uniformity(
-    manifest_name: &str,
-    fragments: &[Fragment],
-) -> Result<(), Box<ScrubError>> {
-    let Some(first_is_seq_no) = fragments.first().map(|s| s.seq_no.as_seq_no().is_some()) else {
-        return Ok(());
-    };
-    for frag in fragments.iter().skip(1) {
-        let is_seq_no = frag.seq_no.as_seq_no().is_some();
-        if is_seq_no != first_is_seq_no {
-            return Err(ScrubError::CorruptManifest {
-                manifest: manifest_name.to_string(),
-                what: format!(
-                    "contains mixed FragmentIdentifier variants: first is {} but found {}",
-                    if first_is_seq_no { "SeqNo" } else { "Uuid" },
-                    if is_seq_no { "SeqNo" } else { "Uuid" },
-                ),
-            }
-            .into());
-        }
-    }
-    Ok(())
-}
-
 ////////////////////////////////////////// SnapshotPointer /////////////////////////////////////////
 
 /// A SnapshotPointer is a pointer to a snapshot.
@@ -181,7 +156,6 @@ impl Snapshot {
                 path_setsum.hexdigest(),
             )}.into());
         }
-        scrub_fragment_identifier_uniformity(&self.path, &self.fragments)?;
         Ok(ScrubSuccess {
             calculated_setsum,
             bytes_read,
@@ -354,7 +328,7 @@ impl Manifest {
                         .iter()
                         .map(|f| f.seq_no)
                         .max()
-                        .unwrap_or(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(0)))
+                        .unwrap_or(FragmentSeqNo::from_u64(0))
                         != fragment.seq_no
                 {
                     setsum += fragment.setsum;
@@ -423,8 +397,7 @@ impl Manifest {
     /// Once upon a time there was more parallelism in s3wal and this was a more interesting.  Now
     /// it mostly returns true unless internal invariants are violated.
     pub fn can_apply_fragment(&self, fragment: &Fragment) -> bool {
-        (Some(fragment.seq_no) == self.next_fragment_seq_no()
-            || matches!(fragment.seq_no, FragmentIdentifier::Uuid(_)))
+        Some(fragment.seq_no) == self.next_fragment_seq_no()
             && fragment.start.offset() < fragment.limit.offset()
     }
 
@@ -595,7 +568,6 @@ impl Manifest {
                 .into());
             }
         }
-        scrub_fragment_identifier_uniformity(&format!("{:?}", self), &self.fragments)?;
         // TODO(rescrv):  Check the sequence numbers for sequentiality.
         Ok(ScrubSuccess {
             calculated_setsum,
@@ -613,6 +585,22 @@ impl Manifest {
         }
     }
 
+    /// Both bounds advance monotonically as complete fragments are collected.
+    /// A snapshot replaced by a split can extend past the cutoff, but it must
+    /// start in the discarded prefix. Its replacement starts at the new bound.
+    pub(crate) fn garbage_applied(&self, garbage: &Garbage) -> bool {
+        garbage.fragments_to_drop_start >= FragmentSeqNo::BEGIN
+            && garbage.fragments_to_drop_start < garbage.fragments_to_drop_limit
+            && self
+                .initial_seq_no
+                .is_some_and(|seq| seq >= garbage.fragments_to_drop_limit)
+            && self.oldest_timestamp() >= garbage.first_to_keep
+            && garbage.snapshots_to_drop.iter().all(|snap| {
+                snap.start < garbage.first_to_keep
+                    && snap.path_to_snapshot == unprefixed_snapshot_path(snap.setsum)
+            })
+    }
+
     /// Apply the destructive operation specified by the Garbage struct.
     #[allow(clippy::result_large_err)]
     pub fn apply_garbage(&self, garbage: Garbage) -> Result<Option<Self>, Error> {
@@ -623,15 +611,7 @@ impl Manifest {
                 ),
             ));
         }
-        if !garbage.fragments_are_uuids
-            && FragmentIdentifier::from(garbage.fragments_to_drop_limit)
-                <= self.initial_seq_no.unwrap_or(FragmentIdentifier::BEGIN)
-            && !garbage
-                .snapshots_to_drop
-                .iter()
-                .any(|snap| self.snapshots.contains(snap))
-            && garbage.snapshots_to_make.is_empty()
-        {
+        if self.garbage_applied(&garbage) {
             return Ok(None);
         }
         let mut setsum_to_discard = Setsum::default();
@@ -641,7 +621,7 @@ impl Manifest {
                 garbage.fragments_to_drop_start, garbage.fragments_to_drop_limit
             )));
         }
-        if garbage.fragments_to_drop_limit == FragmentSeqNo::ZERO && !garbage.fragments_are_uuids {
+        if garbage.fragments_to_drop_limit == FragmentSeqNo::ZERO {
             return Ok(None);
         }
         let mut new = self.clone();
@@ -657,24 +637,14 @@ impl Manifest {
         let start = garbage.fragments_to_drop_start.as_u64();
         let limit = garbage.fragments_to_drop_limit.as_u64();
         for seq_no in start..limit {
-            if let Some(index) = new.fragments.iter().position(|f| {
-                f.seq_no == FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(seq_no))
-            }) {
+            if let Some(index) = new
+                .fragments
+                .iter()
+                .position(|f| f.seq_no == FragmentSeqNo::from_u64(seq_no))
+            {
                 setsum_to_discard += new.fragments[index].setsum;
                 new.fragments.remove(index);
             }
-        }
-        if garbage.fragments_are_uuids {
-            let mut acc = Setsum::default();
-            new.fragments.retain(|frag| {
-                if frag.limit <= garbage.first_to_keep {
-                    acc += frag.setsum;
-                    false
-                } else {
-                    true
-                }
-            });
-            setsum_to_discard += acc;
         }
         let mut root_setsum = Setsum::default();
         if let Some(snap) = garbage.snapshot_for_root.as_ref() {
@@ -694,11 +664,7 @@ impl Manifest {
         }
         new.collected += garbage.setsum_to_discard;
         new.initial_offset = Some(garbage.first_to_keep);
-        // Only update initial_seq_no for SeqNo-based logs. UUID-based logs don't use sequential
-        // numbering, so setting initial_seq_no to SeqNo(0) would mix identifier types.
-        if !garbage.fragments_are_uuids {
-            new.initial_seq_no = Some(FragmentIdentifier::from(garbage.fragments_to_drop_limit));
-        }
+        new.initial_seq_no = Some(garbage.fragments_to_drop_limit);
         new.scrub()?;
 
         // Sanity check that new manifest contains valid range of logs
@@ -758,7 +724,6 @@ mod tests {
     use crate::storage::ETag;
 
     use super::*;
-    use crate::FragmentUuid;
 
     #[test]
     fn paths() {
@@ -774,7 +739,7 @@ mod tests {
     fn fragment_contains_position() {
         let fragment = Fragment {
             path: "path".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -791,7 +756,7 @@ mod tests {
     fn manifest_contains_position() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 4100,
@@ -799,7 +764,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -827,7 +792,7 @@ mod tests {
     fn manifest_scrub_setsum() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 4100,
@@ -838,7 +803,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -881,7 +846,7 @@ mod tests {
     fn apply_fragment() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 41,
@@ -892,7 +857,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 42,
@@ -929,7 +894,7 @@ mod tests {
                 fragments: vec![
                     Fragment {
                         path: "path1".to_string(),
-                        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+                        seq_no: FragmentSeqNo::from_u64(1),
                         start: LogPosition::from_offset(1),
                         limit: LogPosition::from_offset(22),
                         num_bytes: 41,
@@ -940,7 +905,7 @@ mod tests {
                     },
                     Fragment {
                         path: "path2".to_string(),
-                        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                        seq_no: FragmentSeqNo::from_u64(2),
                         start: LogPosition::from_offset(22),
                         limit: LogPosition::from_offset(42),
                         num_bytes: 42,
@@ -961,7 +926,7 @@ mod tests {
     fn apply_fragment_with_snapshots() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 41,
@@ -972,7 +937,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 42,
@@ -983,7 +948,7 @@ mod tests {
         };
         let fragment3 = Fragment {
             path: "path3".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
+            seq_no: FragmentSeqNo::from_u64(3),
             start: LogPosition::from_offset(42),
             limit: LogPosition::from_offset(84),
             num_bytes: 100,
@@ -1046,7 +1011,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(
             manifest.next_write_timestamp(),
@@ -1055,16 +1020,16 @@ mod tests {
         assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
         assert_eq!(
             manifest.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)))
+            Some(FragmentSeqNo::from_u64(10))
         );
         assert_eq!(
             manifest.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)))
+            Some(FragmentSeqNo::from_u64(10))
         );
 
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)),
+            seq_no: FragmentSeqNo::from_u64(10),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(200),
             num_bytes: 100,
@@ -1078,7 +1043,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(
             manifest_with_fragment.next_write_timestamp(),
@@ -1090,7 +1055,7 @@ mod tests {
         );
         assert_eq!(
             manifest_with_fragment.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(11))),
+            Some(FragmentSeqNo::from_u64(11)),
         );
     }
 
@@ -1104,7 +1069,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
         assert_eq!(
@@ -1113,12 +1078,12 @@ mod tests {
         );
         assert_eq!(
             manifest.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)))
+            Some(FragmentSeqNo::from_u64(10))
         );
 
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)),
+            seq_no: FragmentSeqNo::from_u64(10),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(200),
             num_bytes: 100,
@@ -1132,7 +1097,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(
             manifest_with_fragment.oldest_timestamp(),
@@ -1140,7 +1105,7 @@ mod tests {
         );
         assert_eq!(
             manifest_with_fragment.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(11)))
+            Some(FragmentSeqNo::from_u64(11))
         );
     }
 
@@ -1156,7 +1121,7 @@ mod tests {
         };
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(200),
             num_bytes: 100,
@@ -1171,7 +1136,7 @@ mod tests {
             snapshots: vec![snapshot],
             fragments: vec![fragment],
             initial_offset: Some(LogPosition::from_offset(25)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(1)),
         };
 
         assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(50));
@@ -1191,7 +1156,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(1000)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(100))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(100)),
         };
 
         let serialized = serde_json::to_string(&manifest).unwrap();
@@ -1203,7 +1168,7 @@ mod tests {
         );
         assert_eq!(
             deserialized.initial_seq_no,
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(100)))
+            Some(FragmentSeqNo::from_u64(100))
         );
 
         let manifest_none = Manifest {
@@ -1233,12 +1198,12 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(500)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(50))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(50)),
         };
 
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(50)),
+            seq_no: FragmentSeqNo::from_u64(50),
             start: LogPosition::from_offset(500),
             limit: LogPosition::from_offset(600),
             num_bytes: 100,
@@ -1259,13 +1224,13 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment],
             initial_offset: Some(LogPosition::from_offset(500)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(50))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(50)),
         };
 
         assert_eq!(manifest, expected_manifest);
         assert_eq!(
             manifest.next_fragment_seq_no(),
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(51)))
+            Some(FragmentSeqNo::from_u64(51))
         );
     }
 
@@ -1273,7 +1238,7 @@ mod tests {
     fn manifest_fragment_for_position_with_initial_offset() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(150),
             num_bytes: 50,
@@ -1281,7 +1246,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(150),
             limit: LogPosition::from_offset(200),
             num_bytes: 50,
@@ -1296,7 +1261,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment1.clone(), fragment2.clone()],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(1)),
         };
 
         assert_eq!(
@@ -1321,7 +1286,7 @@ mod tests {
     fn manifest_contains_position_with_initial_offset() {
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(200),
             num_bytes: 100,
@@ -1336,7 +1301,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(1)),
         };
 
         assert!(!manifest.contains_position(LogPosition::from_offset(50)));
@@ -1348,7 +1313,7 @@ mod tests {
     fn manifest_timestamps_with_initial_offset() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(150),
             num_bytes: 50,
@@ -1356,7 +1321,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(150),
             limit: LogPosition::from_offset(200),
             num_bytes: 50,
@@ -1371,7 +1336,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![fragment1, fragment2],
             initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(42))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(42)),
         };
 
         assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
@@ -1388,7 +1353,7 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(500)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(50))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(50)),
         };
 
         assert_eq!(
@@ -1402,229 +1367,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_garbage_equal_nonzero_fragment_identifiers() {
-        let manifest = Manifest {
-            writer: "test_writer".to_string(),
-            setsum: Setsum::default(),
-            collected: Setsum::default(),
-            acc_bytes: 0,
-            snapshots: vec![],
-            fragments: vec![],
-            initial_offset: Some(LogPosition::from_offset(100)),
-            initial_seq_no: None,
-        };
-
-        let garbage = Garbage {
-            snapshots_to_drop: vec![],
-            snapshots_to_make: vec![],
-            fragments_to_drop_start: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
-            setsum_to_discard: Setsum::default(),
-            first_to_keep: LogPosition::from_offset(100),
-            snapshot_for_root: None,
-        };
-
-        let result = manifest.apply_garbage(garbage).unwrap().unwrap();
-
-        // When fragments_to_drop_start == fragments_to_drop_limit and both are non-zero,
-        // initial_seq_no should be set to the limit value
-        assert_eq!(
-            result.initial_seq_no,
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(5)))
-        );
-        assert_eq!(result.initial_offset, Some(LogPosition::from_offset(100)));
-    }
-
-    #[test]
-    fn apply_garbage_validates_fragment_drop_range() {
-        use crate::gc::Garbage;
-
-        let manifest = Manifest::new_empty("test");
-
-        // Test case: fragments_to_drop_start > fragments_to_drop_limit should fail
-        let invalid_garbage = Garbage {
-            snapshots_to_drop: vec![],
-            snapshots_to_make: vec![],
-            snapshot_for_root: None,
-            fragments_to_drop_start: FragmentSeqNo::from_u64(10),
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
-            setsum_to_discard: Setsum::default(),
-            first_to_keep: LogPosition::from_offset(1),
-        };
-
-        let result = manifest.apply_garbage(invalid_garbage);
-        assert!(result.is_err());
-
-        if let Err(crate::Error::GarbageCollection(msg)) = result {
-            println!("GarbageCollection error message: {msg}");
-            assert!(msg.contains("Garbage has start > limit"));
-            assert!(msg.contains("FragmentSeqNo(10) > FragmentSeqNo(5)"));
-        } else {
-            panic!("Expected GarbageCollection error, got {:?}", result);
-        }
-
-        // Test case: fragments_to_drop_start == fragments_to_drop_limit should succeed
-        let valid_garbage_equal = Garbage {
-            snapshots_to_drop: vec![],
-            snapshots_to_make: vec![],
-            snapshot_for_root: None,
-            fragments_to_drop_start: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
-            setsum_to_discard: Setsum::default(),
-            first_to_keep: LogPosition::from_offset(1),
-        };
-
-        let result = manifest.apply_garbage(valid_garbage_equal);
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_some());
-
-        // Test case: fragments_to_drop_start < fragments_to_drop_limit should succeed
-        let valid_garbage_less = Garbage {
-            snapshots_to_drop: vec![],
-            snapshots_to_make: vec![],
-            snapshot_for_root: None,
-            fragments_to_drop_start: FragmentSeqNo::from_u64(1),
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(5),
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
-            setsum_to_discard: Setsum::default(),
-            first_to_keep: LogPosition::from_offset(1),
-        };
-
-        let result = manifest.apply_garbage(valid_garbage_less);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn apply_garbage_early_return_when_no_work_to_do() {
-        // Test the new early return condition: when fragments_to_drop_limit <= initial_seq_no
-        // and there are no snapshots to drop/make, return Ok(None)
-        let manifest = Manifest {
-            writer: "test_writer".to_string(),
-            setsum: Setsum::from_hexdigest(
-                "9eabcf03849e73854ebd6c80795d0fe4fbbbe4320151a011db9daf7419624dca",
-            )
-            .unwrap(),
-            collected: Setsum::from_hexdigest(
-                "8ab5679e202200027046c6b42d7ca4605004c8de3e3988ce3240212c9fa269cd",
-            )
-            .unwrap(),
-            acc_bytes: 6606733560,
-            snapshots: vec![],
-            fragments: vec![Fragment {
-                path: "log/Bucket=00000000002f2000/FragmentSeqNo=00000000002f2372.parquet"
-                    .to_string(),
-                seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3089266)),
-                start: LogPosition { offset: 5566918 },
-                limit: LogPosition { offset: 5566919 },
-                num_bytes: 2116,
-                setsum: Setsum::from_hexdigest(
-                    "0ff66765647c73839d76a6cb4ce16a8340b71c543c171843a95d8e48c1bee3fc",
-                )
-                .unwrap(),
-            }],
-            initial_offset: Some(LogPosition { offset: 5566918 }),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3089266))),
-        };
-
-        // Case 1: fragments_to_drop_limit <= initial_seq_no, no snapshots to drop/make
-        let garbage = Garbage {
-            snapshots_to_drop: vec![],
-            snapshots_to_make: vec![],
-            snapshot_for_root: None,
-            fragments_to_drop_start: FragmentSeqNo::from_u64(3089257),
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(3089266), // Equal to initial_seq_no
-            fragments_to_drop_uuid_limit: None,
-            fragments_are_uuids: false,
-            setsum_to_discard: Setsum::from_hexdigest(
-                "7287d2d717e35117811f1afb7c5e8dd6517417dcbc5ad195dabbafaca6df9ef3",
-            )
-            .unwrap(),
-            first_to_keep: LogPosition { offset: 5566918 },
-        };
-
-        let result = manifest.apply_garbage(garbage.clone());
-        assert!(result.is_ok());
-        assert!(
-            result.unwrap().is_none(),
-            "Expected None when no work to do"
-        );
-
-        // Case 2: fragments_to_drop_limit < initial_seq_no, no snapshots to drop/make
-        let garbage_below_initial = Garbage {
-            fragments_to_drop_limit: FragmentSeqNo::from_u64(3089265), // Less than initial_seq_no
-            ..garbage.clone()
-        };
-
-        let result = manifest.apply_garbage(garbage_below_initial);
-        assert!(result.is_ok());
-        assert!(
-            result.unwrap().is_none(),
-            "Expected None when fragments_to_drop_limit < initial_seq_no"
-        );
-    }
-
-    #[test]
-    fn manifest_scrub_rejects_mixed_fragment_identifiers() {
-        use uuid::Uuid;
-
-        let fragment_seq_no = Fragment {
-            path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(22),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "4eec78e0b5cd15df7b36fd42cdc3aecb1986ffa3655c338201db88f80d855465",
-            )
-            .unwrap(),
-        };
-        let fragment_uuid = Fragment {
-            path: "path2".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(Uuid::nil())),
-            start: LogPosition::from_offset(22),
-            limit: LogPosition::from_offset(42),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "dd901afef0e5d336aaa52a2df7f785c909091fd0aa011980de443a61a889d3e1",
-            )
-            .unwrap(),
-        };
-        let manifest = Manifest {
-            writer: "test_writer".to_string(),
-            setsum: fragment_seq_no.setsum + fragment_uuid.setsum,
-            collected: Setsum::default(),
-            acc_bytes: 8200,
-            snapshots: vec![],
-            fragments: vec![fragment_seq_no, fragment_uuid],
-            initial_offset: None,
-            initial_seq_no: None,
-        };
-        let result = manifest.scrub();
-        assert!(
-            result.is_err(),
-            "scrub should reject mixed FragmentIdentifier variants"
-        );
-        let err = result.unwrap_err();
-        let err_str = format!("{err}");
-        println!("manifest_scrub_rejects_mixed_fragment_identifiers error: {err_str}");
-        assert!(
-            err_str.contains("mixed FragmentIdentifier variants"),
-            "error message should mention mixed variants: {err_str}"
-        );
-    }
-
-    #[test]
     fn manifest_scrub_accepts_uniform_seq_no_identifiers() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 4100,
@@ -1635,7 +1381,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -1660,102 +1406,6 @@ mod tests {
         assert!(
             manifest.scrub().is_ok(),
             "scrub should accept uniform SeqNo identifiers"
-        );
-    }
-
-    #[test]
-    fn manifest_scrub_accepts_uniform_uuid_identifiers() {
-        use uuid::Uuid;
-
-        let uuid1 = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let uuid2 = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-        let fragment1 = Fragment {
-            path: "path1".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(22),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "4eec78e0b5cd15df7b36fd42cdc3aecb1986ffa3655c338201db88f80d855465",
-            )
-            .unwrap(),
-        };
-        let fragment2 = Fragment {
-            path: "path2".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            start: LogPosition::from_offset(22),
-            limit: LogPosition::from_offset(42),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "dd901afef0e5d336aaa52a2df7f785c909091fd0aa011980de443a61a889d3e1",
-            )
-            .unwrap(),
-        };
-        let manifest = Manifest {
-            writer: "test_writer".to_string(),
-            setsum: Setsum::from_hexdigest(
-                "307d93deb6b3e91525dc277027bc34958d8f1e74965e4c027820c3596e0f2847",
-            )
-            .unwrap(),
-            collected: Setsum::default(),
-            acc_bytes: 8200,
-            snapshots: vec![],
-            fragments: vec![fragment1, fragment2],
-            initial_offset: None,
-            initial_seq_no: None,
-        };
-        assert!(
-            manifest.scrub().is_ok(),
-            "scrub should accept uniform Uuid identifiers"
-        );
-    }
-
-    #[test]
-    fn snapshot_scrub_rejects_mixed_fragment_identifiers() {
-        use uuid::Uuid;
-
-        let fragment_seq_no = Fragment {
-            path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(22),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "4eec78e0b5cd15df7b36fd42cdc3aecb1986ffa3655c338201db88f80d855465",
-            )
-            .unwrap(),
-        };
-        let fragment_uuid = Fragment {
-            path: "path2".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(Uuid::nil())),
-            start: LogPosition::from_offset(22),
-            limit: LogPosition::from_offset(42),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "dd901afef0e5d336aaa52a2df7f785c909091fd0aa011980de443a61a889d3e1",
-            )
-            .unwrap(),
-        };
-        let combined_setsum = fragment_seq_no.setsum + fragment_uuid.setsum;
-        let snapshot = Snapshot {
-            path: unprefixed_snapshot_path(combined_setsum),
-            depth: 1,
-            setsum: combined_setsum,
-            writer: "test_writer".to_string(),
-            snapshots: vec![],
-            fragments: vec![fragment_seq_no, fragment_uuid],
-        };
-        let result = snapshot.scrub();
-        assert!(
-            result.is_err(),
-            "scrub should reject mixed FragmentIdentifier variants"
-        );
-        let err = result.unwrap_err();
-        let err_str = format!("{err}");
-        println!("snapshot_scrub_rejects_mixed_fragment_identifiers error: {err_str}");
-        assert!(
-            err_str.contains("mixed FragmentIdentifier variants"),
-            "error message should mention mixed variants: {err_str}"
         );
     }
 
@@ -1763,7 +1413,7 @@ mod tests {
     fn snapshot_scrub_accepts_uniform_seq_no_identifiers() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 4100,
@@ -1774,7 +1424,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -1799,52 +1449,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_scrub_accepts_uniform_uuid_identifiers() {
-        use uuid::Uuid;
-
-        let uuid1 = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap();
-        let uuid2 = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
-        let fragment1 = Fragment {
-            path: "path1".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-            start: LogPosition::from_offset(1),
-            limit: LogPosition::from_offset(22),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "4eec78e0b5cd15df7b36fd42cdc3aecb1986ffa3655c338201db88f80d855465",
-            )
-            .unwrap(),
-        };
-        let fragment2 = Fragment {
-            path: "path2".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            start: LogPosition::from_offset(22),
-            limit: LogPosition::from_offset(42),
-            num_bytes: 4100,
-            setsum: Setsum::from_hexdigest(
-                "dd901afef0e5d336aaa52a2df7f785c909091fd0aa011980de443a61a889d3e1",
-            )
-            .unwrap(),
-        };
-        let combined_setsum = fragment1.setsum + fragment2.setsum;
-        let snapshot = Snapshot {
-            path: unprefixed_snapshot_path(combined_setsum),
-            depth: 1,
-            setsum: combined_setsum,
-            writer: "test_writer".to_string(),
-            snapshots: vec![],
-            fragments: vec![fragment1, fragment2],
-        };
-        assert!(
-            snapshot.scrub().is_ok(),
-            "scrub should accept uniform Uuid identifiers"
-        );
-    }
-
-    #[test]
     fn manifest_and_witness_serde_round_trip_empty_manifest() {
         let manifest = Manifest::new_empty("test-writer");
-        let witness = ManifestWitness::ETag(ETag("test-etag-12345".to_string()));
+        let witness = ETag("test-etag-12345".to_string());
         let original = ManifestAndWitness { manifest, witness };
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
         println!("serialized ManifestAndWitness (empty): {serialized}");
@@ -1857,7 +1464,7 @@ mod tests {
     fn manifest_and_witness_serde_round_trip_with_fragments() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: LogPosition::from_offset(1),
             limit: LogPosition::from_offset(22),
             num_bytes: 4100,
@@ -1868,7 +1475,7 @@ mod tests {
         };
         let fragment2 = Fragment {
             path: "path2".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+            seq_no: FragmentSeqNo::from_u64(2),
             start: LogPosition::from_offset(22),
             limit: LogPosition::from_offset(42),
             num_bytes: 4100,
@@ -1890,7 +1497,7 @@ mod tests {
             initial_offset: None,
             initial_seq_no: None,
         };
-        let witness = ManifestWitness::ETag(ETag("etag-with-fragments".to_string()));
+        let witness = ETag("etag-with-fragments".to_string());
         let original = ManifestAndWitness { manifest, witness };
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
         println!("serialized ManifestAndWitness (with fragments): {serialized}");
@@ -1915,7 +1522,7 @@ mod tests {
         };
         let fragment = Fragment {
             path: "path1".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(10)),
+            seq_no: FragmentSeqNo::from_u64(10),
             start: LogPosition::from_offset(100),
             limit: LogPosition::from_offset(200),
             num_bytes: 3000,
@@ -1934,7 +1541,7 @@ mod tests {
             initial_offset: None,
             initial_seq_no: None,
         };
-        let witness = ManifestWitness::ETag(ETag("snapshot-etag-xyz".to_string()));
+        let witness = ETag("snapshot-etag-xyz".to_string());
         let original = ManifestAndWitness { manifest, witness };
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
         println!("serialized ManifestAndWitness (with snapshots): {serialized}");
@@ -1953,9 +1560,9 @@ mod tests {
             snapshots: vec![],
             fragments: vec![],
             initial_offset: Some(LogPosition::from_offset(1000)),
-            initial_seq_no: Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(100))),
+            initial_seq_no: Some(FragmentSeqNo::from_u64(100)),
         };
-        let witness = ManifestWitness::ETag(ETag("initial-offset-etag".to_string()));
+        let witness = ETag("initial-offset-etag".to_string());
         let original = ManifestAndWitness { manifest, witness };
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
         println!("serialized ManifestAndWitness (with initial_offset): {serialized}");
@@ -1968,53 +1575,8 @@ mod tests {
         );
         assert_eq!(
             deserialized.manifest.initial_seq_no,
-            Some(FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(100)))
+            Some(FragmentSeqNo::from_u64(100))
         );
-    }
-
-    #[test]
-    fn manifest_and_witness_serde_round_trip_with_uuid_fragments() {
-        let uuid1 = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let uuid2 = uuid::Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8").unwrap();
-        let fragment1 = Fragment {
-            path: "path1".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid1)),
-            start: LogPosition::from_offset(0),
-            limit: LogPosition::from_offset(50),
-            num_bytes: 1000,
-            setsum: Setsum::from_hexdigest(
-                "4eec78e0b5cd15df7b36fd42cdc3aecb1986ffa3655c338201db88f80d855465",
-            )
-            .unwrap(),
-        };
-        let fragment2 = Fragment {
-            path: "path2".to_string(),
-            seq_no: FragmentIdentifier::Uuid(FragmentUuid::from_uuid(uuid2)),
-            start: LogPosition::from_offset(50),
-            limit: LogPosition::from_offset(100),
-            num_bytes: 2000,
-            setsum: Setsum::from_hexdigest(
-                "dd901afef0e5d336aaa52a2df7f785c909091fd0aa011980de443a61a889d3e1",
-            )
-            .unwrap(),
-        };
-        let manifest = Manifest {
-            writer: "uuid-writer".to_string(),
-            setsum: fragment1.setsum + fragment2.setsum,
-            collected: Setsum::default(),
-            acc_bytes: 3000,
-            snapshots: vec![],
-            fragments: vec![fragment1, fragment2],
-            initial_offset: None,
-            initial_seq_no: None,
-        };
-        let witness = ManifestWitness::ETag(ETag("uuid-etag".to_string()));
-        let original = ManifestAndWitness { manifest, witness };
-        let serialized = serde_json::to_string(&original).expect("serialization should succeed");
-        println!("serialized ManifestAndWitness (with uuid fragments): {serialized}");
-        let deserialized: ManifestAndWitness =
-            serde_json::from_str(&serialized).expect("deserialization should succeed");
-        assert_eq!(original, deserialized);
     }
 
     #[test]
@@ -2033,7 +1595,7 @@ mod tests {
             initial_offset: None,
             initial_seq_no: None,
         };
-        let witness = ManifestWitness::ETag(ETag("collected-etag".to_string()));
+        let witness = ETag("collected-etag".to_string());
         let original = ManifestAndWitness { manifest, witness };
         let serialized = serde_json::to_string(&original).expect("serialization should succeed");
         println!("serialized ManifestAndWitness (with collected): {serialized}");

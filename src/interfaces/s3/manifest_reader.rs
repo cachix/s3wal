@@ -67,25 +67,15 @@ impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
     }
 
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error> {
-        let ManifestWitness::ETag(e_tag) = witness else {
-            return Err(Error::internal(file!(), line!()));
-        };
-        ManifestManager::head(&self.options.throttle, &self.storage, &self.prefix, e_tag).await
+        ManifestManager::head(&self.options.throttle, &self.storage, &self.prefix, witness).await
     }
 
     async fn manifest_load(&self) -> Result<Option<(Manifest, ManifestWitness)>, Error> {
-        match ManifestManager::load(&self.options.throttle, &self.storage, &self.prefix).await {
-            Ok(Some((manifest, e_tag))) => Ok(Some((manifest, ManifestWitness::ETag(e_tag)))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
+        ManifestManager::load(&self.options.throttle, &self.storage, &self.prefix).await
     }
 
     async fn manifest_refresh(&self, witness: &ManifestWitness) -> Result<ManifestRefresh, Error> {
-        let ManifestWitness::ETag(e_tag) = witness else {
-            return Err(Error::internal(file!(), line!()));
-        };
-        ManifestManager::refresh(&self.options.throttle, &self.storage, &self.prefix, e_tag).await
+        ManifestManager::refresh(&self.options.throttle, &self.storage, &self.prefix, witness).await
     }
 
     async fn update_intrinsic_cursor(

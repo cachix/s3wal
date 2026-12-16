@@ -1,3 +1,7 @@
+> **Historical design notes from wal3.** See the [s3wal README](README.md)
+> for the current format and API. The Parquet, replication and deployment
+> details below describe the original project.
+
 wal3
 ====
 

@@ -3,8 +3,8 @@ use crate::support;
 use std::sync::Arc;
 
 use s3wal::{
-    create_s3_factories, FragmentIdentifier, FragmentManagerFactory, FragmentSeqNo,
-    LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
+    create_s3_factories, FragmentManagerFactory, FragmentSeqNo, LogReaderOptions, LogWriter,
+    LogWriterOptions, Manifest, ManifestManagerFactory,
 };
 
 use crate::common::{assert_conditions, Condition, FragmentCondition, ManifestCondition};
@@ -51,16 +51,16 @@ async fn test_03_initialized_append_succeeds() {
         .unwrap();
     let position = log.append(vec![42, 43, 44, 45]).await.unwrap();
     let fragment1 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(1),
         start: 1,
         limit: 2,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position, vec![42, 43, 44, 45])],
     };
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 1024,
+            acc_bytes: 56,
             writer: writer.to_string(),
             snapshots: vec![],
             fragments: vec![fragment1.clone()],

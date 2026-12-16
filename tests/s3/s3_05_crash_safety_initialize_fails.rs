@@ -3,9 +3,8 @@ use crate::support;
 use std::sync::Arc;
 
 use s3wal::{
-    create_s3_factories, now_micros, upload_parquet, FragmentIdentifier, FragmentManagerFactory,
-    FragmentSeqNo, LogPosition, LogReaderOptions, LogWriter, LogWriterOptions, Manifest,
-    ManifestManagerFactory,
+    create_s3_factories, now_micros, upload_fragment, FragmentManagerFactory, FragmentSeqNo,
+    LogPosition, LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
 };
 
 use crate::common::{assert_conditions, Condition, FragmentCondition, ManifestCondition};
@@ -32,12 +31,11 @@ async fn test_05_crash_safety_initialize_fails() {
         .await
         .unwrap();
     let position = LogPosition::from_offset(1);
-    let (path, _setsum, size) = upload_parquet(
-        &LogWriterOptions::default(),
+    let (path, _setsum, size) = upload_fragment(
         &storage,
         prefix,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        Some(position),
+        FragmentSeqNo::from_u64(1),
+        position,
         vec![vec![42, 43, 44, 45]],
         None,
         now_micros(),
@@ -46,11 +44,11 @@ async fn test_05_crash_safety_initialize_fails() {
     .unwrap();
     assert_eq!(
         path,
-        "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet"
+        "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal"
     );
     let fragment1 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(1),
         start: 1,
         limit: 2,
         num_bytes: size,
@@ -64,8 +62,8 @@ async fn test_05_crash_safety_initialize_fails() {
             fragments: vec![],
         }),
         Condition::Fragment(FragmentCondition {
-            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet".to_string(),
-            seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+            path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal".to_string(),
+            seq_no: FragmentSeqNo::from_u64(1),
             start: 1,
             limit: 2,
             num_bytes: size,
@@ -89,16 +87,16 @@ async fn test_05_crash_safety_initialize_fails() {
     // The log contention will be transparently sorted out.
     let position = log.append(vec![81, 82, 83, 84]).await.unwrap();
     let fragment2 = FragmentCondition {
-        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.parquet".to_string(),
-        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+        path: "log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal".to_string(),
+        seq_no: FragmentSeqNo::from_u64(2),
         start: 2,
         limit: 3,
-        num_bytes: 1024,
+        num_bytes: 56,
         data: vec![(position, vec![81, 82, 83, 84])],
     };
     let postconditions = [
         Condition::Manifest(ManifestCondition {
-            acc_bytes: 2048,
+            acc_bytes: 112,
             writer: writer.to_string(),
             snapshots: vec![],
             fragments: vec![fragment1.clone(), fragment2.clone()],

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
 use setsum::Setsum;
+use tracing::Instrument;
 
 use crate::gc::Garbage;
 use crate::interfaces::s3::read_fragment;
@@ -10,9 +11,9 @@ use crate::interfaces::{ManifestPublisher, ManifestWitness};
 use crate::manifest::{Manifest, ManifestAndWitness, ManifestRefresh, Snapshot, SnapshotPointer};
 use crate::writer::MarkDirty;
 use crate::{
-    unprefixed_fragment_path, CursorStore, CursorStoreOptions, Error, Fragment, FragmentIdentifier,
-    FragmentSeqNo, GarbageCollectionOptions, LogPosition, LogWriterOptions, SnapshotCache,
-    SnapshotOptions, SnapshotPointerOrFragmentIdentifier, ThrottleOptions, INTRINSIC_CURSOR,
+    unprefixed_fragment_path, CursorStore, CursorStoreOptions, Error, Fragment, FragmentSeqNo,
+    GarbageCollectionOptions, LogPosition, LogWriterOptions, SnapshotCache, SnapshotOptions,
+    ThrottleOptions, INTRINSIC_CURSOR,
 };
 
 ////////////////////////////////////////////// Staging /////////////////////////////////////////////
@@ -41,6 +42,24 @@ struct Staging {
 }
 
 impl Staging {
+    fn new(stable: ManifestAndWitness) -> Result<Self, Error> {
+        let next_log_position = stable.manifest.next_write_timestamp();
+        let next = stable
+            .manifest
+            .next_fragment_seq_no()
+            .ok_or(Error::LogFull)?;
+        Ok(Self {
+            stable,
+            fragments: vec![],
+            next_log_position,
+            next_seq_no_to_assign: next,
+            next_seq_no_to_apply: next,
+            garbage: None,
+            last_batch: Instant::now(),
+            tearing_down: false,
+        })
+    }
+
     /// Pull work from the staging area.  This will return the stable manifest and its etag, the
     /// new manifest and the sequence number at which to write it.  Optionally returns a snapshot
     /// that the current log could use to trim itself.  Lastly, return a vector of notification
@@ -71,8 +90,7 @@ impl Staging {
         let mut next_seq_no_to_apply = self.next_seq_no_to_apply;
         fragments.sort_by_key(|(fragment, _)| fragment.seq_no);
         for (fragment, tx) in fragments.into_iter() {
-            if fragment.seq_no == next_seq_no_to_apply.into()
-                && new_manifest.can_apply_fragment(&fragment)
+            if fragment.seq_no == next_seq_no_to_apply && new_manifest.can_apply_fragment(&fragment)
             {
                 let Some(next) = next_seq_no_to_apply.successor() else {
                     tracing::error!(
@@ -103,12 +121,8 @@ impl Staging {
                     new_manifest = manifest
                 }
                 Ok(None) => {
-                    tracing::error!("given empty garbage that did not apply");
-                    let _ = notifier.send(Some(Error::GarbageCollectionPrecondition(
-                        SnapshotPointerOrFragmentIdentifier::Stringy(
-                            "given empty garbage that did not apply".to_string(),
-                        ),
-                    )));
+                    // A replay of an already committed collection is a no-op.
+                    let _ = notifier.send(None);
                 }
                 Err(err) => {
                     notifiers.push(notifier);
@@ -137,10 +151,7 @@ impl Staging {
             snapshot
         };
         self.next_seq_no_to_apply = next_seq_no_to_apply;
-        let ManifestWitness::ETag(e_tag) = &self.stable.witness else {
-            tracing::error!("ManifestWitness is not an ETag in S3 manifest manager");
-            return None;
-        };
+        let e_tag = &self.stable.witness;
         Some((
             self.stable.manifest.clone(),
             e_tag.clone(),
@@ -167,7 +178,6 @@ impl Staging {
             let new_manifest = match self.stable.manifest.apply_garbage(garbage) {
                 Ok(Some(manifest)) => manifest,
                 Ok(None) => {
-                    tracing::error!("given empty garbage that did not apply");
                     let _ = notifier.send(None);
                     return None;
                 }
@@ -177,10 +187,7 @@ impl Staging {
                     return None;
                 }
             };
-            let ManifestWitness::ETag(e_tag) = &self.stable.witness else {
-                tracing::error!("ManifestWitness is not an ETag in S3 manifest manager");
-                return None;
-            };
+            let e_tag = &self.stable.witness;
             Some((
                 self.stable.manifest.clone(),
                 e_tag.clone(),
@@ -207,6 +214,7 @@ impl Drop for Staging {
 
 /// ManifestManager is responsible for managing the manifest and batching writes to it.
 pub struct ManifestManager {
+    pub(super) refresh_before_recovery: bool,
     /// Options for rate limiting and batching the manifest.
     throttle: ThrottleOptions,
     /// Options related to snapshots.
@@ -229,6 +237,7 @@ pub struct ManifestManager {
 
 impl ManifestManager {
     /// Create a new manifest manager.
+    #[tracing::instrument(name = "manifest_open", level = "debug", skip_all)]
     pub async fn new(
         throttle: ThrottleOptions,
         snapshot: SnapshotOptions,
@@ -241,30 +250,13 @@ impl ManifestManager {
         let Some((manifest, e_tag)) = Self::load(&throttle, &storage, &prefix).await? else {
             return Err(Error::UninitializedLog);
         };
-        let next_log_position = manifest.next_write_timestamp();
-        let Some(next_seq_no_to_assign) = manifest.next_fragment_seq_no() else {
-            return Err(Error::LogFull);
-        };
-        let FragmentIdentifier::SeqNo(next_seq_no_to_assign) = next_seq_no_to_assign else {
-            return Err(Error::internal(file!(), line!()));
-        };
-        let next_seq_no_to_apply = next_seq_no_to_assign;
-        let stable = ManifestAndWitness {
+        let staging = Mutex::new(Staging::new(ManifestAndWitness {
             manifest,
-            witness: ManifestWitness::ETag(e_tag),
-        };
-        let staging = Mutex::new(Staging {
-            stable,
-            fragments: vec![],
-            next_log_position,
-            next_seq_no_to_assign,
-            next_seq_no_to_apply,
-            garbage: None,
-            last_batch: Instant::now(),
-            tearing_down: false,
-        });
+            witness: e_tag,
+        })?);
         let do_work_mutex = tokio::sync::Mutex::new(());
         Ok(Self {
+            refresh_before_recovery: false,
             throttle,
             snapshot,
             storage,
@@ -275,6 +267,51 @@ impl ManifestManager {
             mark_dirty,
             snapshot_cache,
         })
+    }
+
+    /// Recheck a possible orphan before publishing it. A concurrent writer
+    /// may have advanced the manifest while we were reading the fragment.
+    async fn find_orphan(&mut self) -> Result<Option<Fragment>, Error> {
+        // Bound the work even when a busy writer keeps advancing the log.
+        for _ in 0..3 {
+            let staging = self.staging.get_mut().unwrap();
+            let Some(fragment) = read_fragment(
+                &self.storage,
+                &self.prefix,
+                &unprefixed_fragment_path(staging.next_seq_no_to_apply),
+                Some(staging.next_log_position),
+            )
+            .instrument(tracing::debug_span!("recovery_probe"))
+            .await?
+            else {
+                return Ok(None);
+            };
+            if !self.refresh_before_recovery {
+                return Ok(Some(fragment));
+            }
+
+            match Self::refresh(
+                &self.throttle,
+                &self.storage,
+                &self.prefix,
+                &staging.stable.witness,
+            )
+            .instrument(tracing::debug_span!("recovery_refresh"))
+            .await?
+            {
+                ManifestRefresh::Changed(latest) if latest.witness != staging.stable.witness => {
+                    // The new manifest may also reflect GC. Recompute both
+                    // cursors and probe again before accepting any appends.
+                    *staging = Staging::new(*latest)?;
+                }
+                ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+                // Some stores return the full object even for a matching ETag.
+                ManifestRefresh::Unchanged | ManifestRefresh::Changed(_) => {
+                    return Ok(Some(fragment))
+                }
+            }
+        }
+        Err(Error::LogContentionRetry)
     }
 
     /// Return the latest stable manifest
@@ -322,7 +359,7 @@ impl ManifestManager {
                             staging.next_seq_no_to_apply = next_seq_no_to_apply;
                             staging.stable = ManifestAndWitness {
                                 manifest: new_manifest,
-                                witness: ManifestWitness::ETag(e_tag),
+                                witness: e_tag,
                             };
                         }
                         for notifier in notifiers.into_iter() {
@@ -395,9 +432,8 @@ impl ManifestManager {
         prefix: &str,
         initial: Manifest,
     ) -> Result<(), Error> {
-        let payload = serde_json::to_string(&initial)
-            .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}")))?
-            .into_bytes();
+        crate::storage::validate_prefix(prefix)?;
+        let payload = super::encode_manifest(&initial)?;
         match storage
             .put_bytes(
                 &crate::manifest::manifest_path(prefix),
@@ -459,11 +495,7 @@ impl ManifestManager {
         );
         let mut retry_count = 0;
         loop {
-            let payload = serde_json::to_string(&new)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
-                })?
-                .into_bytes();
+            let payload = super::encode_manifest(new)?;
             let options = PutOptions::from(current.map_or(PutMode::Create, ETag::update));
             match self
                 .storage
@@ -531,55 +563,35 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         }
     }
 
-    /// Recover from a fault in writing.  It is possible that fragments have been written that are
-    /// not referenced by the manifest.  Scout ahead until an empty slot is observed.  Then write
-    /// the manifest that includes the new fragments.
     async fn recover(&mut self) -> Result<(), Error> {
-        let next_seq_no_to_apply = {
-            // SAFETY(rescrv):  Mutex poisoning.
-            let staging = self.staging.lock().unwrap();
-            staging.next_seq_no_to_apply
+        let Some(fragment) = self.find_orphan().await? else {
+            return Ok(());
         };
-        let next_fragment = read_fragment(
-            &self.storage,
-            &self.prefix,
-            &unprefixed_fragment_path(next_seq_no_to_apply.into()),
-            None,
-        )
-        .await?;
-        if let Some(fragment) = next_fragment {
-            let fragment_identifier = fragment.seq_no;
-            let FragmentIdentifier::SeqNo(fragment_seq_no) = fragment_identifier else {
-                return Err(Error::internal(file!(), line!()));
-            };
-            self.mark_dirty
-                .mark_dirty(fragment.start, (fragment.limit - fragment.start) as usize)
-                .await?;
-            let log_position = fragment.start;
-            match self
-                .publish_fragment(
-                    &(fragment_seq_no, log_position),
-                    &fragment.path,
-                    fragment
-                        .limit
-                        .offset()
-                        .saturating_sub(fragment.start.offset()),
-                    fragment.num_bytes,
-                    fragment.setsum,
-                    None,
-                    &[],
-                )
-                .await
-            {
-                Ok(_) => Err(Error::LogContentionRetry),
-                // NOTE(rescrv):  This is a hack.  We are recovering, we want to reset staging to
-                // be totally consistent.  It's easier to throw it away and restart than to get the
-                // adjustment right.
-                Err(Error::LogContentionDurable) => Err(Error::LogContentionRetry),
-                Err(err) => Err(err),
-            }
-        } else {
-            Ok(())
+        // The refresh is only a hint. The conditional PUT still protects
+        // against a writer that wins after our read.
+        let fragment_seq_no = fragment.seq_no;
+        self.mark_dirty
+            .mark_dirty(fragment.start, (fragment.limit - fragment.start) as usize)
+            .await?;
+        let log_position = fragment.start;
+        match self
+            .publish_fragment(
+                &(fragment_seq_no, log_position),
+                &fragment.path,
+                fragment
+                    .limit
+                    .offset()
+                    .saturating_sub(fragment.start.offset()),
+                fragment.num_bytes,
+                fragment.setsum,
+                None,
+            )
+            .instrument(tracing::debug_span!("recovery_publish"))
+            .await
+        {
+            // Reopen after either outcome to reset staging and check the next slot.
+            Ok(_) | Err(Error::LogContentionDurable) => Err(Error::LogContentionRetry),
+            Err(err) => Err(err),
         }
     }
 
@@ -591,32 +603,33 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
 
     /// Assign a timestamp to a record.
     fn assign_timestamp(&self, record_count: usize) -> Option<(FragmentSeqNo, LogPosition)> {
-        // SAFETY(rescrv):  Mutex poisoning.
+        self.assign_timestamp_if(record_count, None).ok()
+    }
+
+    fn assign_timestamp_if(
+        &self,
+        record_count: usize,
+        required_start: Option<LogPosition>,
+    ) -> Result<(FragmentSeqNo, LogPosition), Error> {
         let mut staging = self.staging.lock().unwrap();
-        // Steal the offset.
         let position = staging.next_log_position;
-        // Advance the offset for the next assign_timestamp call.
-        staging.next_log_position.offset = staging
-            .next_log_position
-            .offset
-            .saturating_add(record_count as u64);
-        let seq_no = staging.next_seq_no_to_assign;
-        let Some(next_seq_no) = seq_no.successor() else {
-            tracing::error!("fragment sequence number exhausted at {:?}", seq_no);
-            return None;
-        };
-        staging.next_seq_no_to_assign = next_seq_no;
-        if position.offset < u64::MAX {
-            Some((seq_no, position))
-        } else {
-            None
+        if required_start.is_some_and(|required| required != position) {
+            return Err(Error::LogContentionRetry);
         }
+        // A cancelled caller may never observe a rejection or reopen the writer.
+        // Leave both cursors unchanged unless the entire reservation succeeds.
+        let seq_no = staging.next_seq_no_to_assign;
+        let next_seq_no = seq_no.successor().ok_or(Error::LogFull)?;
+        let limit = position
+            .offset()
+            .checked_add(record_count as u64)
+            .ok_or(Error::LogFull)?;
+        staging.next_log_position = LogPosition::from_offset(limit);
+        staging.next_seq_no_to_assign = next_seq_no;
+        Ok((seq_no, position))
     }
 
     /// Given a fragment, add it to the manifest, batch its application and wait for it to apply.
-    ///
-    /// The `_successful_regions` parameter is ignored for single-region S3 deployments since
-    /// there is only one region and it must have succeeded for the upload to complete.
     #[tracing::instrument(skip(self))]
     async fn publish_fragment(
         &self,
@@ -626,7 +639,6 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         num_bytes: u64,
         setsum: Setsum,
         required_fragment_start: Option<LogPosition>,
-        _successful_regions: &[String],
     ) -> Result<LogPosition, Error> {
         if let Some(required_fragment_start) = required_fragment_start {
             if required_fragment_start != *log_position {
@@ -641,7 +653,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let fragment = Fragment {
             path: path.to_string(),
-            seq_no: (*seq_no).into(),
+            seq_no: *seq_no,
             start: *log_position,
             limit: *log_position + num_records,
             num_bytes,
@@ -663,11 +675,11 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     }
 
     async fn garbage_applies_cleanly(&self, garbage: &Garbage) -> Result<bool, Error> {
-        let latest = {
-            let staging = self.staging.lock().unwrap();
-            staging.stable.manifest.clone()
-        };
-        Ok(matches!(latest.apply_garbage(garbage.clone()), Ok(Some(_))))
+        // A previous collector may have committed the manifest and stopped
+        // before deleting the files. Do not clear its pending cleanup.
+        let (latest, _) = self.manifest_load().await?.ok_or(Error::UninitializedLog)?;
+        Ok(latest.garbage_applied(garbage)
+            || matches!(latest.apply_garbage(garbage.clone()), Ok(Some(_))))
     }
 
     // Given garbage that has already been written to S3, apply the garbage collection to this
@@ -767,51 +779,16 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     }
 
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error> {
-        let ManifestWitness::ETag(e_tag) = witness else {
-            return Err(Error::internal(file!(), line!()));
-        };
         let path = crate::manifest::manifest_path(&self.prefix);
         Ok(self
             .storage
-            .confirm_same(&path, e_tag)
+            .confirm_same(&path, witness)
             .await
             .map_err(Arc::new)?)
     }
 
     async fn manifest_load(&self) -> Result<Option<(Manifest, ManifestWitness)>, Error> {
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            self.throttle.throughput as f64,
-            self.throttle.headroom as f64,
-        );
-        let mut retries = 0;
-        let path = crate::manifest::manifest_path(&self.prefix);
-        loop {
-            match self.storage.get_with_e_tag(&path).await.map_err(Arc::new) {
-                Ok((ref manifest, e_tag)) => {
-                    let Some(e_tag) = e_tag else {
-                        return Err(Error::CorruptManifest(format!(
-                            "no ETag for manifest at {}",
-                            path
-                        )));
-                    };
-                    let manifest: Manifest = serde_json::from_slice(manifest).map_err(|e| {
-                        Error::CorruptManifest(format!("could not decode JSON manifest: {e:?}"))
-                    })?;
-                    return Ok(Some((manifest, ManifestWitness::ETag(e_tag))));
-                }
-                Err(err) => match &*err {
-                    StorageError::NotFound { path: _, source: _ } => return Ok(None),
-                    _ => {
-                        let backoff = exp_backoff.next();
-                        tokio::time::sleep(backoff).await;
-                        if retries >= 3 {
-                            return Err(Error::StorageError(err));
-                        }
-                        retries += 1;
-                    }
-                },
-            }
-        }
+        Self::load(&self.throttle, &self.storage, &self.prefix).await
     }
 
     async fn destroy(&self) -> Result<(), Error> {
@@ -868,7 +845,7 @@ mod tests {
         manager.push_work(
             Fragment {
                 path: "path2".to_string(),
-                seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                seq_no: FragmentSeqNo::from_u64(2),
                 num_bytes: 20,
                 start: LogPosition::from_offset(22),
                 limit: LogPosition::from_offset(42),
@@ -887,7 +864,7 @@ mod tests {
         manager.push_work(
             Fragment {
                 path: "path1".to_string(),
-                seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+                seq_no: FragmentSeqNo::from_u64(1),
                 num_bytes: 30,
                 start: LogPosition::from_offset(1),
                 limit: LogPosition::from_offset(22),
@@ -932,7 +909,7 @@ mod tests {
                 fragments: vec![
                     Fragment {
                         path: "path1".to_string(),
-                        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+                        seq_no: FragmentSeqNo::from_u64(1),
                         num_bytes: 30,
                         start: LogPosition::from_offset(1),
                         limit: LogPosition::from_offset(22),
@@ -940,7 +917,7 @@ mod tests {
                     },
                     Fragment {
                         path: "path2".to_string(),
-                        seq_no: FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                        seq_no: FragmentSeqNo::from_u64(2),
                         num_bytes: 20,
                         start: LogPosition::from_offset(22),
                         limit: LogPosition::from_offset(42),

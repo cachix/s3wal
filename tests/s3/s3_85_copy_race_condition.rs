@@ -87,13 +87,11 @@ async fn run_single_attempt(attempt: usize, delay_ms: u64) -> bool {
 
     let writer_task = tokio::spawn(async move {
         let writer = "concurrent_writer";
-        let options = LogWriterOptions {
-            throttle_fragment: ThrottleOptions {
-                batch_size_bytes: 1,
-                batch_interval_us: 1,
-                ..ThrottleOptions::default()
-            },
-            ..LogWriterOptions::default()
+        let mut options = LogWriterOptions::default();
+        *options.test_fragment_throttle() = ThrottleOptions {
+            batch_size_bytes: 1,
+            batch_interval_us: 1,
+            ..ThrottleOptions::default()
         };
         let (fragment_factory, manifest_factory) = create_s3_factories(
             options.clone(),

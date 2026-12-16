@@ -1,17 +1,11 @@
 use std::future::Future;
-use std::iter::Iterator;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use arrow::array::{ArrayRef, BinaryArray, RecordBatch, UInt64Array};
+use futures::TryStreamExt;
 use object_store::Attributes;
 use opentelemetry::trace::TraceContextExt;
-use parquet::arrow::ArrowWriter;
-use parquet::basic::Compression;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::schema::types::ColumnPath;
-use setsum::Setsum;
 use tracing::{Instrument, Level};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -21,12 +15,14 @@ use crate::interfaces::{
     ManifestPublisher,
 };
 use crate::{
-    classify_append_result, parse_fragment_path, AppendOptions, AppendOutcome, AppendWork,
-    BatchManager, CursorStore, CursorStoreOptions, Error, ExponentialBackoff, Fragment,
-    FragmentPin, FragmentSeqNo, FragmentUuid, Garbage, GarbageCollectionOptions,
-    GarbageCollectionState, LogPosition, LogReader, LogReaderOptions, LogWriterOptions, Manifest,
+    classify_append_result, AppendOptions, AppendOutcome, AppendWork, BatchManager, CursorStore,
+    CursorStoreOptions, Error, ExponentialBackoff, Fragment, FragmentPin, FragmentSeqNo, Garbage,
+    GarbageCollectionOptions, LogPosition, LogReader, LogReaderOptions, LogWriterOptions, Manifest,
     ManifestAndWitness, ManifestManager,
 };
+
+// Match the S3 client's DeleteObjects chunk size for both GC and retired-key sweeps.
+const DELETE_BATCH_SIZE: usize = 1_000;
 
 /// The epoch writer is a counting writer.  Every epoch exists.  An epoch goes
 /// unused->used->discarded.  The epoch of a writer is used to determine if and when log contention
@@ -40,6 +36,8 @@ pub struct EpochWriter<
 > {
     epoch: u64,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
+    // A publisher that confirmed an upload but still needs tail recovery.
+    pending: Option<Arc<MP>>,
 }
 
 impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
@@ -49,6 +47,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         Self {
             epoch: 0,
             writer: None,
+            pending: None,
         }
     }
 }
@@ -190,7 +189,12 @@ impl<
     ) -> Result<(), Error> {
         let num_records = messages.len();
         let start = first_record_offset;
-        let limit = first_record_offset + num_records;
+        let limit = LogPosition::from_offset(
+            start
+                .offset()
+                .checked_add(num_records as u64)
+                .ok_or(Error::LogFull)?,
+        );
         // NOTE(rescrv):  There was once a speculative load to narrow the window in which we would
         // see a race between writers.  That's been eliminated via other tuning, I think (re gc),
         // so that check has been removed.
@@ -206,7 +210,7 @@ impl<
             let pointer = P::bootstrap(first_record_offset);
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
-                .upload_parquet(&pointer, messages, fragment_attributes, epoch_micros)
+                .upload_fragment(&pointer, messages, fragment_attributes, epoch_micros)
                 .await?;
             let num_bytes = upload_result.num_bytes as u64;
             let frag = Fragment {
@@ -347,19 +351,25 @@ impl<
     }
 
     pub async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error> {
-        let inner = {
-            // SAFETY(rescrv):  Mutex poisoning.
+        let (writer, pending) = {
             let inner = self.inner.lock().unwrap();
-            Arc::clone(inner.writer.as_ref().ok_or_else(|| Error::LogClosed)?)
+            (inner.writer.clone(), inner.pending.clone())
         };
-        inner.manifest_and_witness().await
+        if let Some(writer) = writer {
+            writer.manifest_and_witness().await
+        } else {
+            pending
+                .ok_or(Error::LogClosed)?
+                .manifest_and_witness()
+                .await
+        }
     }
 
     pub async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<GarbageCollectionState>, Error> {
+    ) -> Result<bool, Error> {
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -381,7 +391,10 @@ impl<
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
                 let log = Arc::clone(log);
-                async move { log.garbage_collect_phase2_update_manifest(&options).await }
+                async move {
+                    log.garbage_collect_phase2_update_manifest(&options, None)
+                        .await
+                }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
             .await
@@ -390,18 +403,12 @@ impl<
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
-        gc_state: &GarbageCollectionState,
     ) -> Result<(), Error> {
-        let gc_state = gc_state.clone();
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
-                let gc_state = gc_state.clone();
                 let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase3_delete_garbage(&options, &gc_state)
-                        .await
-                }
+                async move { log.garbage_collect_phase3_delete_garbage(&options).await }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
             .await
@@ -422,6 +429,17 @@ impl<
             .await
     }
 
+    /// Sweep stale uploads below the persisted retention boundary. This can
+    /// run alongside writes and collection.
+    /// Never destroy or reuse the prefix during a sweep.
+    ///
+    /// Returns the number of keys submitted for deletion. Other collectors
+    /// may have already deleted some of them. Safe to repeat after an error.
+    pub async fn cleanup_retired_fragments(&self) -> Result<usize, Error> {
+        let (writer, _) = self.ensure_open().await?;
+        writer.cleanup_retired_fragments().await
+    }
+
     async fn handle_errors_and_contention<O, F: Future<Output = Result<O, Error>>>(
         &self,
         mut f: impl FnMut(&Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
@@ -435,15 +453,45 @@ impl<
                 }
                 Err(Error::LogContentionDurable) => {
                     self.shutdown_epoch(epoch);
-                    // Silence this error in favor of the one we got from f.
-                    if self.ensure_open().await.is_ok() {
+                    // A stale writer can recreate a key that GC has already
+                    // deleted. Recovery skips that slot, so a successful PUT
+                    // alone cannot establish that the append was published.
+                    tracing::debug!(name: "append_reconcile", "checking publication after upload");
+                    let Some((recovered, _)) = self
+                        .open_unless_published(writer.failed_publication.get())
+                        .await
+                        .map_err(|_| Error::LogContentionFailure)?
+                    else {
+                        tracing::debug!(name: "append_already_published", "found uploaded fragment in manifest");
                         return Err(Error::LogContentionDurable);
-                    } else {
+                    };
+                    let previous = writer
+                        .manifest_and_witness()
+                        .await
+                        .map_err(|_| Error::LogContentionFailure)?;
+                    let current = recovered
+                        .manifest_and_witness()
+                        .await
+                        .map_err(|_| Error::LogContentionFailure)?;
+                    let attempted = previous
+                        .manifest
+                        .next_fragment_seq_no()
+                        .ok_or(Error::LogContentionFailure)?;
+                    if current
+                        .manifest
+                        .initial_seq_no
+                        .is_some_and(|first| attempted < first)
+                    {
+                        if let Err(error) = recovered.cleanup_retired_fragment(attempted).await {
+                            tracing::warn!(%error, %attempted, "could not remove retired fragment");
+                        }
                         return Err(Error::LogContentionFailure);
                     }
+                    return Err(Error::LogContentionDurable);
                 }
                 Err(Error::LogContentionFailure) => {
                     self.shutdown_epoch(epoch);
+                    tracing::debug!(name: "append_unresolved", "append could not confirm upload");
                     return Err(Error::LogContentionFailure);
                 }
                 Err(Error::LogContentionRetry) => {
@@ -477,14 +525,27 @@ impl<
     async fn ensure_open(
         &self,
     ) -> Result<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64), Error> {
+        self.open_unless_published(None)
+            .await?
+            .ok_or_else(|| Error::internal(file!(), line!()))
+    }
+
+    // A competing writer can publish our upload, then keep writing faster
+    // than we can recover the tail. A matching published fragment settles
+    // this append even if the next slot is busy. In that case return None
+    // without installing an unrecovered writer. The next open still probes.
+    async fn open_unless_published(
+        &self,
+        uploaded: Option<&Fragment>,
+    ) -> Result<Option<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64)>, Error> {
         let _guard = self.reopen_protection.lock().await;
         for _ in 0..3 {
-            let epoch = {
+            let (epoch, pending) = {
                 // SAFETY(rescrv):  Mutex poisoning.
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(writer) = inner.writer.as_ref() {
                     if !writer.done.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Ok((Arc::clone(writer), inner.epoch));
+                        return Ok(Some((Arc::clone(writer), inner.epoch)));
                     } else {
                         writer.shutdown();
                         inner.writer.take();
@@ -492,10 +553,33 @@ impl<
                         continue;
                     }
                 }
-                inner.epoch
+                (inner.epoch, inner.pending.take())
             };
             let batch_manager = self.new_fragment_publisher.make_publisher().await?;
-            let manifest_manager = self.new_manifest_publisher.open_publisher().await?;
+            // Reuse the load from the confirmation unless a concurrent
+            // manifest reader still holds it. Recovery needs exclusive access.
+            let manifest_manager = match pending.and_then(Arc::into_inner) {
+                Some(publisher) => publisher,
+                None => self.new_manifest_publisher.open_publisher().await?,
+            };
+            if let Some(fragment) = uploaded {
+                let current = manifest_manager.manifest_and_witness().await?.manifest;
+                if let Some(published) = current
+                    .fragments
+                    .iter()
+                    .find(|f| f.seq_no == fragment.seq_no)
+                {
+                    if published != fragment
+                        || current
+                            .initial_seq_no
+                            .is_some_and(|first| fragment.seq_no < first)
+                    {
+                        return Err(Error::LogContentionFailure);
+                    }
+                    self.inner.lock().unwrap().pending = Some(Arc::new(manifest_manager));
+                    return Ok(None);
+                }
+            }
             let writer = match OnceLogWriter::open(
                 self.options.clone(),
                 batch_manager,
@@ -516,7 +600,7 @@ impl<
                     writer.shutdown();
                 }
                 inner.writer = Some(Arc::clone(&writer));
-                return Ok((writer, inner.epoch));
+                return Ok(Some((writer, inner.epoch)));
             }
         }
         Err(Error::LogContentionRetry)
@@ -566,8 +650,12 @@ pub(crate) struct OnceLogWriter<
     /// LogWriter is intentionally cheap to construct and destroy.
     /// Reopen the log to change the options.
     options: LogWriterOptions,
+    /// One batch is active per epoch. Failed publication closes the epoch.
+    failed_publication: OnceLock<Fragment>,
     /// True iff the log is done.
     done: AtomicBool,
+    /// Signalled when the last flusher or in-flight append releases this epoch.
+    closed: Arc<tokio::sync::Notify>,
     /// ManifestManager coordinates updates to the manifest.
     manifest_manager: MP,
     /// BatchManager coordinates batching writes to the log.
@@ -589,7 +677,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         manifest_manager.recover().await?;
         let this = Arc::new(Self {
             options,
+            failed_publication: OnceLock::new(),
             done,
+            closed: Arc::default(),
             manifest_manager,
             batch_manager,
             fragment_attributes,
@@ -636,7 +726,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let done = AtomicBool::new(false);
         Ok(Arc::new(Self {
             options,
+            failed_publication: OnceLock::new(),
             done,
+            closed: Arc::default(),
             manifest_manager,
             batch_manager,
             fragment_attributes: None,
@@ -654,19 +746,12 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         self.batch_manager.shutdown_finish();
     }
 
-    async fn close(mut self: Arc<Self>) -> Result<(), Error> {
+    async fn close(self: Arc<Self>) -> Result<(), Error> {
+        let closed = Arc::clone(&self.closed);
         self.shutdown();
-        loop {
-            match Arc::try_unwrap(self) {
-                Ok(_) => {
-                    break;
-                }
-                Err(arc) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    self = arc;
-                }
-            }
-        }
+        drop(self);
+        // notify_one retains a permit even if we released the last reference.
+        closed.notified().await;
         Ok(())
     }
 
@@ -685,6 +770,11 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             let (tx, rx) = tokio::sync::oneshot::channel();
             let work = AppendWork::new(messages, options, tx, append_span);
             self.batch_manager.push_work(work, pin).await;
+            // Let other ready producers enqueue before claiming the batch.
+            // Keep the normal claim path for custom publishers and idle writers.
+            if self.options.profile == crate::Profile::Throughput {
+                tokio::task::yield_now().await;
+            }
             match self.batch_manager.take_work(&self.manifest_manager).await {
                 Ok(Some(work)) => {
                     let (pointer, required_fragment_start, work) = work;
@@ -775,7 +865,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let epoch_micros = now_micros();
         let upload_result = self
             .batch_manager
-            .upload_parquet(
+            .upload_fragment(
                 &pointer,
                 messages,
                 self.fragment_attributes.clone(),
@@ -794,11 +884,24 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 upload_result.num_bytes as u64,
                 upload_result.setsum,
                 required_fragment_start,
-                &upload_result.successful_regions,
             )
             .await
-            .inspect_err(|_| {
+            .map_err(|error| {
+                // The fragment is already stored. Even if snapshot creation
+                // failed, recovery can publish it. Never replay these records.
+                tracing::warn!(%error, "publication failed after fragment creation");
+                if let Some(start) = pointer.fragment_start() {
+                    let _ = self.failed_publication.set(Fragment {
+                        path: upload_result.path,
+                        seq_no: pointer.identifier(),
+                        start,
+                        limit: start + messages_len,
+                        num_bytes: upload_result.num_bytes as u64,
+                        setsum: upload_result.setsum,
+                    });
+                }
                 self.shutdown();
+                Error::LogContentionDurable
             })?;
         // Record the records/batches written.
         self.batch_manager.finish_write().await;
@@ -840,18 +943,136 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     /// - gc/GARBAGE exists as a non-empty file.
     /// - snapshots created by gc/GARBAGE get created.
     ///
-    /// Returns the GarbageCollectionState token that must be passed to phase 3.
-    /// The state carries the set of affirmatively collected UUID fragments so that phase 3 can
-    /// delete them unconditionally, while applying a grace period to unlisted orphans.
-    ///
-    /// Returns Ok(None) if there is no garbage to act upon.
-    /// Returns Ok(Some(state)) if there is garbage to act upon.
+    /// Returns true if there is garbage to collect.
     #[tracing::instrument(skip(self, options))]
     pub(crate) async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<GarbageCollectionState>, Error> {
+    ) -> Result<bool, Error> {
+        Ok(self
+            .prepare_garbage(options, keep_at_least)
+            .await?
+            .is_some())
+    }
+
+    async fn checked_manifest(&self) -> Result<Manifest, Error> {
+        let (manifest, _) = self
+            .manifest_manager
+            .manifest_load()
+            .await?
+            .ok_or(Error::UninitializedLog)?;
+        manifest.scrub()?;
+        Ok(manifest)
+    }
+
+    // Only the published lower bound proves a slot can never be recovered.
+    // The setsum covers records but not initial_seq_no. Cross-check it with
+    // the first retained fragment, following the left edge of the tree.
+    async fn first_retained_seq_no(&self) -> Result<FragmentSeqNo, Error> {
+        let manifest = self.checked_manifest().await?;
+        let limit = manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
+        if limit <= FragmentSeqNo::BEGIN {
+            return Ok(FragmentSeqNo::BEGIN);
+        }
+        let offset = manifest.initial_offset.ok_or_else(|| {
+            Error::CorruptManifest("missing initial offset for retired fragments".into())
+        })?;
+        let mut pointer = manifest.snapshots.first().cloned();
+        let mut first = manifest.fragments.first().cloned();
+        while let Some(ptr) = pointer {
+            let snapshot = self
+                .manifest_manager
+                .snapshot_load(&ptr)
+                .await?
+                .ok_or_else(|| Error::CorruptManifest("missing first retained snapshot".into()))?;
+            snapshot.scrub()?;
+            // Splitting a snapshot can reuse a shallower object with the
+            // same setsum. Depth must still decrease at every descent.
+            if snapshot.depth > ptr.depth
+                || snapshot.to_pointer()
+                    != (crate::SnapshotPointer {
+                        depth: snapshot.depth,
+                        ..ptr
+                    })
+                || (snapshot.snapshots.is_empty() && snapshot.fragments.is_empty())
+            {
+                return Err(Error::CorruptManifest(
+                    "invalid first retained snapshot".into(),
+                ));
+            }
+            pointer = snapshot.snapshots.first().cloned();
+            first = snapshot.fragments.first().cloned();
+        }
+        // If GC collected everything, the bound is the next recoverable slot.
+        if first.is_some_and(|frag| frag.seq_no != limit || frag.start != offset) {
+            return Err(Error::CorruptManifest(
+                "retention boundary disagrees with first fragment".into(),
+            ));
+        }
+        Ok(limit)
+    }
+
+    async fn cleanup_retired_fragment(&self, seq: FragmentSeqNo) -> Result<(), Error> {
+        if seq >= FragmentSeqNo::BEGIN && seq < self.first_retained_seq_no().await? {
+            let path = crate::prefixed_fragment_path(self.batch_manager.prefix(), seq);
+            self.batch_manager
+                .storage()
+                .delete_many(&[path])
+                .await
+                .map_err(Arc::new)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cleanup_retired_fragments(&self) -> Result<usize, Error> {
+        let limit = self.first_retained_seq_no().await?;
+        if limit == FragmentSeqNo::BEGIN {
+            return Ok(0);
+        }
+        let storage = self.batch_manager.storage();
+        let prefix = self.batch_manager.prefix();
+        let mut keys = storage
+            .list_retired_candidates(prefix, limit)
+            .await
+            .map_err(Arc::new)?;
+        let mut batch = Vec::with_capacity(DELETE_BATCH_SIZE);
+        let mut count = 0;
+        while let Some(key) = keys.try_next().await.map_err(Arc::new)? {
+            let Some(seq) = crate::parse_fragment_path(&key) else {
+                continue;
+            };
+            // Parsing checks the basename only. Exclude nested logs, wrong
+            // buckets and any other noncanonical spelling.
+            if !(FragmentSeqNo::BEGIN..limit).contains(&seq)
+                || key != crate::prefixed_fragment_path(prefix, seq)
+            {
+                continue;
+            }
+            batch.push(key);
+            count += 1;
+            if batch.len() == DELETE_BATCH_SIZE {
+                storage.delete_many(&batch).await.map_err(Arc::new)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            storage.delete_many(&batch).await.map_err(Arc::new)?;
+        }
+        Ok(count)
+    }
+
+    async fn garbage_already_applied(&self, garbage: &Garbage) -> Result<bool, Error> {
+        let manifest = self.checked_manifest().await?;
+        Ok(manifest.garbage_applied(garbage))
+    }
+
+    /// Return the actual retention boundary of the plan we agreed to publish.
+    async fn prepare_garbage(
+        &self,
+        options: &GarbageCollectionOptions,
+        keep_at_least: Option<LogPosition>,
+    ) -> Result<Option<LogPosition>, Error> {
         let cutoff = self.garbage_collection_cutoff().await?;
         let cutoff = if let Some(keep_at_least) = keep_at_least {
             keep_at_least.min(cutoff)
@@ -864,49 +1085,33 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             if attempts > 3 {
                 return Err(Error::LogContentionFailure);
             }
-            let garbage_and_e_tag = match Garbage::load(
-                &self.options.throttle_manifest,
-                &self.batch_manager,
-            )
-            .await
-            {
-                Ok(Some((garbage, e_tag))) => {
-                    if garbage.is_empty()
-                        || self
-                            .manifest_manager
-                            .garbage_applies_cleanly(&garbage)
-                            .await?
-                    {
-                        Some((garbage, e_tag))
-                    } else if let Some(e_tag) = e_tag {
-                        tracing::info!("resetting garbage because a concurrent snapshot write invalidated prior garbage");
+            let e_tag =
+                match Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await? {
+                    None => None,
+                    Some((garbage, tag)) if garbage.is_empty() => tag,
+                    Some((garbage, tag)) => {
+                        // A previous plan may predate a stricter cursor or keep_at_least.
+                        // Finish its deletes only if its manifest update already committed.
+                        let reusable = if garbage.first_to_keep > cutoff {
+                            self.garbage_already_applied(&garbage).await?
+                        } else {
+                            self.manifest_manager
+                                .garbage_applies_cleanly(&garbage)
+                                .await?
+                        };
+                        if reusable {
+                            return Ok(Some(garbage.first_to_keep));
+                        }
+                        let tag = tag.ok_or_else(|| {
+                            Error::GarbageCollection("non-empty garbage without ETag".into())
+                        })?;
+                        tracing::info!("recomputing garbage after a snapshot or retention change");
                         self.batch_manager
-                            .reset_garbage(&self.options.throttle_manifest, &e_tag)
+                            .reset_garbage(&self.options.throttle_manifest, &tag)
                             .await?;
                         continue;
-                    } else {
-                        return Err(Error::GarbageCollection(
-                            "non-empty garbage without ETag".to_string(),
-                        ));
                     }
-                }
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::error!(error =% err, "could not install garbage");
-                    return Err(err);
-                }
-            };
-            let e_tag = if let Some((garbage, e_tag)) = garbage_and_e_tag {
-                if !garbage.is_empty() {
-                    let maw = self.manifest_manager.manifest_and_witness().await?;
-                    let state =
-                        GarbageCollectionState::from_manifest_and_garbage(&maw.manifest, &garbage);
-                    return Ok(Some(state));
-                }
-                e_tag
-            } else {
-                None
-            };
+                };
             let garbage = self
                 .manifest_manager
                 .compute_garbage(options, cutoff)
@@ -914,8 +1119,6 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             let Some(garbage) = garbage else {
                 return Ok(None);
             };
-            let maw = self.manifest_manager.manifest_and_witness().await?;
-            let state = GarbageCollectionState::from_manifest_and_garbage(&maw.manifest, &garbage);
             match garbage
                 .install(
                     &self.manifest_manager,
@@ -925,7 +1128,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 )
                 .await
             {
-                Ok(_) => return Ok(Some(state)),
+                Ok(_) => return Ok(Some(garbage.first_to_keep)),
                 Err(Error::LogContentionFailure)
                 | Err(Error::LogContentionRetry)
                 | Err(Error::LogContentionDurable) => {}
@@ -937,7 +1140,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
     }
 
-    /// Perform phase 2 of grabage collection.
+    /// Perform phase 2 of garbage collection.
     ///
     /// Pre-conditions:
     /// - manifest/MANIFEST exists.
@@ -946,19 +1149,23 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     /// Post-condition:
     /// - contents of gc/GARBAGE are removed from manifest/MANIFEST.
     #[tracing::instrument(skip(self, _options))]
-    pub(crate) async fn garbage_collect_phase2_update_manifest(
+    async fn garbage_collect_phase2_update_manifest(
         &self,
         _options: &GarbageCollectionOptions,
+        prepared_bound: Option<LogPosition>,
     ) -> Result<(), Error> {
-        let (garbage, _) =
-            match Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await {
-                Ok(Some((garbage, e_tag))) => (garbage, e_tag),
-                Ok(None) => return Ok(()),
-                Err(err) => {
-                    return Err(err);
-                }
-            };
+        let Some((garbage, _)) =
+            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
+        else {
+            return Ok(());
+        };
         if !garbage.is_empty() {
+            // Another collector may have replaced our plan between phases.
+            if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
+                return Err(Error::GarbageCollectionPrecondition(
+                    garbage.fragments_to_drop_limit.into(),
+                ));
+            }
             self.manifest_manager.apply_garbage(garbage.clone()).await.inspect_err(|err| {
                 if let Error::GarbageCollectionPrecondition(err) = err {
                     tracing::event!(Level::ERROR, name = "garbage collection precondition failed", error =? err, garbage =? garbage);
@@ -977,15 +1184,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     ///
     /// Post-condition:
     /// - gc/GARBAGE and the files it references get deleted.
-    #[tracing::instrument(skip(self, options, gc_state))]
+    #[tracing::instrument(skip(self, options))]
     pub(crate) async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
-        gc_state: &GarbageCollectionState,
     ) -> Result<(), Error> {
         async fn delete_paths_in_batches<I, F, Fut>(
             paths: I,
-            batch_size: usize,
             exp_backoff: ExponentialBackoff,
             delete_batch: F,
         ) -> Result<(), Error>
@@ -997,7 +1202,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             let mut batch = vec![];
             for path in paths {
                 batch.push(path);
-                if batch.len() >= batch_size {
+                if batch.len() == DELETE_BATCH_SIZE {
                     let batch = std::mem::take(&mut batch);
                     delete_batch(batch, exp_backoff.clone()).await?;
                 }
@@ -1010,20 +1215,28 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
         let exp_backoff: ExponentialBackoff = options.throttle.into();
         let start = Instant::now();
-        let (garbage, e_tag) =
-            match Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await {
-                Ok(Some((garbage, e_tag))) => (garbage, e_tag),
-                Ok(None) => return Ok(()),
-                Err(err) => {
-                    return Err(err);
-                }
-            };
+        let Some((garbage, e_tag)) =
+            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
+        else {
+            return Ok(());
+        };
+        if garbage.is_empty() {
+            return Ok(());
+        }
+        // Another collector may have finished our plan and staged a new
+        // one since phase 2. Check the persisted bounds for this exact
+        // deletion list. A conditional reset alone is too late to protect it.
+        if !self.garbage_already_applied(&garbage).await? {
+            return Err(Error::GarbageCollectionPrecondition(
+                garbage.fragments_to_drop_limit.into(),
+            ));
+        }
         let Some(e_tag) = e_tag.as_ref() else {
             return Err(Error::GarbageCollection(
                 "loaded garbage without e_tag".to_string(),
             ));
         };
-        let storage = self.batch_manager.preferred_storage().await;
+        let storage = self.batch_manager.storage();
         let delete_batch = |batch: Vec<String>, exp_backoff: ExponentialBackoff| {
             let storage = storage.clone();
             async move {
@@ -1049,65 +1262,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 Ok(())
             }
         };
-        let prefix = self.batch_manager.preferred_prefix().await;
+        let prefix = self.batch_manager.prefix();
         delete_paths_in_batches(
-            garbage.prefixed_paths_to_delete(&prefix),
-            100,
+            garbage.prefixed_paths_to_delete(prefix),
             exp_backoff.clone(),
             &delete_batch,
         )
         .await?;
-        if garbage.fragments_are_uuids {
-            if let Some(limit_uuid) = garbage.fragments_to_drop_uuid_limit {
-                let collected_uuids = gc_state.collected_uuids();
-                // The grace period protects fragments uploaded to storage but not yet linked
-                // into the manifest.  Fragments affirmatively collected in phase 1 (present
-                // in collected_uuids) are deleted unconditionally.  All other unlisted
-                // fragments older than the grace period are treated as orphans and deleted.
-                let grace_period = Duration::from_secs(options.uuid_grace_period_secs);
-                let grace_cutoff = FragmentUuid::cutoff_for_grace_period(grace_period);
-                let fragment_root = format!("{}/log/", prefix);
-                let possible_fragments = storage
-                    .list_prefix(&fragment_root)
-                    .await
-                    .map_err(Arc::new)?;
-                tracing::info!(num_fragments = %possible_fragments.len(), "deleting possible paths");
-                let candidate_paths = possible_fragments.into_iter().filter_map(|full_path| {
-                    let unprefixed_path = match full_path.strip_prefix(&prefix) {
-                        Some(unprefixed_path) => unprefixed_path,
-                        None => {
-                            return Some(Err(Error::GarbageCollection(format!(
-                                "got a fragment I don't trust: {full_path}"
-                            ))));
-                        }
-                    };
-                    let candidate = unprefixed_path.trim_start_matches('/');
-                    let fragment_id = match parse_fragment_path(candidate) {
-                        Some(fragment_id) => fragment_id,
-                        None => return None,
-                    };
-                    let uuid = match fragment_id.as_uuid() {
-                        Some(uuid) => uuid,
-                        None => return None,
-                    };
-                    let dominated_by_limit = uuid < limit_uuid;
-                    let affirmatively_collected = collected_uuids.contains(&uuid);
-                    let old_orphan = !affirmatively_collected && uuid < grace_cutoff;
-                    if dominated_by_limit && (affirmatively_collected || old_orphan) {
-                        Some(Ok(full_path))
-                    } else {
-                        None
-                    }
-                });
-                delete_paths_in_batches(
-                    candidate_paths.collect::<Result<Vec<_>, _>>()?,
-                    100,
-                    exp_backoff.clone(),
-                    &delete_batch,
-                )
-                .await?;
-            }
-        }
         self.batch_manager
             .reset_garbage(&self.options.throttle_manifest, e_tag)
             .await?;
@@ -1120,21 +1281,20 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
-        let gc_state = self
-            .garbage_collect_phase1_compute_garbage(options, keep_at_least)
-            .await?
-            .unwrap_or_default();
-        self.garbage_collect_phase2_update_manifest(options).await?;
-        self.garbage_collect_phase3_delete_garbage(options, &gc_state)
+        let Some(bound) = self.prepare_garbage(options, keep_at_least).await? else {
+            return Ok(());
+        };
+        self.garbage_collect_phase2_update_manifest(options, Some(bound))
             .await?;
+        self.garbage_collect_phase3_delete_garbage(options).await?;
         Ok(())
     }
 
     // NOTE(rescrv): Garbage collection cutoff is responsible for determining the crucial amount of
     // how much to garbage collect.  If there are no cursors, it must bail with an error.
     async fn garbage_collection_cutoff(&self) -> Result<LogPosition, Error> {
-        let storage = Arc::new(self.batch_manager.preferred_storage().await);
-        let prefix = self.batch_manager.preferred_prefix().await;
+        let storage = Arc::new(self.batch_manager.storage().clone());
+        let prefix = self.batch_manager.prefix().to_owned();
         let cursors = CursorStore::new(
             CursorStoreOptions::default(),
             storage,
@@ -1172,6 +1332,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 {
     fn drop(&mut self) {
         self.shutdown();
+        self.closed.notify_one();
     }
 }
 
@@ -1183,505 +1344,11 @@ pub fn now_micros() -> u64 {
         .as_micros() as u64
 }
 
-#[tracing::instrument(skip(messages))]
-pub fn construct_parquet(
-    log_position: Option<LogPosition>,
-    messages: &[Vec<u8>],
-    epoch_micros: u64,
-) -> Result<(Vec<u8>, Setsum), Error> {
-    // Construct the columns and construct the setsum.
-    let mut setsum = Setsum::default();
-    let messages_len = messages.len();
-    let mut positions = Vec::with_capacity(messages_len);
-    let mut bodies = Vec::with_capacity(messages_len);
-    let relative = log_position.is_none();
-    let log_position = log_position.unwrap_or_default();
-    for (index, message) in messages.iter().enumerate() {
-        let position = log_position + index;
-        setsum.insert_vectored(&[
-            &position.offset.to_be_bytes(),
-            &epoch_micros.to_be_bytes(),
-            message.as_slice(),
-        ]);
-        positions.push(position);
-        bodies.push(message.as_slice());
-    }
-    let offsets = positions.iter().map(|p| p.offset).collect::<Vec<_>>();
-    let timestamps_us = vec![epoch_micros; offsets.len()];
-
-    // Create an Arrow record batch
-    let offsets = UInt64Array::from(offsets);
-    let timestamps_us = UInt64Array::from(timestamps_us);
-    let bodies = BinaryArray::from(bodies);
-    let offset_column_name = if relative {
-        "relative_offset"
-    } else {
-        "offset"
-    };
-    // SAFETY(rescrv):  The try_from_iter call will always succeed.
-    // TODO(rescrv):  Arrow pre-allocator.
-    let batch = RecordBatch::try_from_iter(vec![
-        (offset_column_name, Arc::new(offsets) as ArrayRef),
-        ("timestamp_us", Arc::new(timestamps_us) as ArrayRef),
-        ("body", Arc::new(bodies) as ArrayRef),
-    ])
-    .unwrap();
-
-    // Write to parquet.
-    let props = WriterProperties::builder()
-        .set_compression(Compression::SNAPPY)
-        // Log bodies are opaque and never used for predicate pruning.  Page
-        // statistics can copy a large body into min/max metadata multiple
-        // times, making a one-record fragment several times larger than its
-        // payload.
-        .set_column_statistics_enabled(ColumnPath::from("body"), EnabledStatistics::None)
-        .build();
-    let mut buffer = vec![];
-    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
-    writer.write(&batch).map_err(Arc::new)?;
-    writer.close().map_err(Arc::new)?;
-    Ok((buffer, setsum))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::{Setsum, Snapshot, SnapshotPointer};
     use std::collections::VecDeque;
-
-    use arrow::array::Array;
-    use bytes::Bytes;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-    use crate::interfaces::checksum_parquet;
-    use crate::{Snapshot, SnapshotPointer};
-
-    const TEST_EPOCH_MICROS: u64 = 1234567890123456;
-
-    /// Verifies that construct_parquet with Some(log_position) creates absolute offsets.
-    #[test]
-    fn construct_parquet_with_some_log_position_uses_absolute_offsets() {
-        let log_position = LogPosition::from_offset(100);
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
-
-        let (buffer, setsum) = construct_parquet(Some(log_position), &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        // Verify that the parquet buffer is non-empty.
-        assert!(!buffer.is_empty(), "parquet buffer should not be empty");
-
-        // Verify the setsum is non-default (data was inserted).
-        assert_ne!(setsum, Setsum::default(), "setsum should not be default");
-
-        // Parse the parquet and verify the column structure.
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from_owner(buffer))
-            .expect("parquet should be parseable");
-        let reader = builder.build().expect("parquet reader should build");
-
-        for batch in reader {
-            let batch = batch.expect("batch should be readable");
-
-            // Verify that "offset" column exists (not "relative_offset").
-            let offset_column = batch.column_by_name("offset");
-            assert!(
-                offset_column.is_some(),
-                "should have 'offset' column for Some(log_position)"
-            );
-
-            let relative_offset_column = batch.column_by_name("relative_offset");
-            assert!(
-                relative_offset_column.is_none(),
-                "should not have 'relative_offset' column for Some(log_position)"
-            );
-
-            // Verify offset values are absolute (starting at 100).
-            let offset_array = offset_column
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("offset column should be UInt64Array");
-
-            assert_eq!(offset_array.len(), 3, "should have 3 records");
-            println!(
-                "construct_parquet_with_some_log_position_uses_absolute_offsets: offsets = {:?}",
-                (0..offset_array.len())
-                    .map(|i| offset_array.value(i))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(offset_array.value(0), 100, "first offset should be 100");
-            assert_eq!(offset_array.value(1), 101, "second offset should be 101");
-            assert_eq!(offset_array.value(2), 102, "third offset should be 102");
-
-            // Verify body column exists and has correct data.
-            let body_column = batch
-                .column_by_name("body")
-                .expect("body column should exist");
-            let body_array = body_column
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect("body column should be BinaryArray");
-
-            assert_eq!(body_array.value(0), &[1, 2, 3]);
-            assert_eq!(body_array.value(1), &[4, 5, 6]);
-            assert_eq!(body_array.value(2), &[7, 8, 9]);
-        }
-    }
-
-    /// Verifies that construct_parquet with None creates relative offsets.
-    #[test]
-    fn construct_parquet_with_none_log_position_uses_relative_offsets() {
-        let messages = vec![
-            vec![10, 20, 30],
-            vec![40, 50, 60],
-            vec![70, 80, 90],
-            vec![100, 110, 120],
-        ];
-
-        let (buffer, setsum) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        // Verify that the parquet buffer is non-empty.
-        assert!(!buffer.is_empty(), "parquet buffer should not be empty");
-
-        // Verify the setsum is non-default (data was inserted).
-        assert_ne!(setsum, Setsum::default(), "setsum should not be default");
-
-        // Parse the parquet and verify the column structure.
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from_owner(buffer))
-            .expect("parquet should be parseable");
-        let reader = builder.build().expect("parquet reader should build");
-
-        for batch in reader {
-            let batch = batch.expect("batch should be readable");
-
-            // Verify that "relative_offset" column exists (not "offset").
-            let relative_offset_column = batch.column_by_name("relative_offset");
-            assert!(
-                relative_offset_column.is_some(),
-                "should have 'relative_offset' column for None log_position"
-            );
-
-            let offset_column = batch.column_by_name("offset");
-            assert!(
-                offset_column.is_none(),
-                "should not have 'offset' column for None log_position"
-            );
-
-            // Verify relative offset values start at 0.
-            let relative_offset_array = relative_offset_column
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("relative_offset column should be UInt64Array");
-
-            assert_eq!(relative_offset_array.len(), 4, "should have 4 records");
-            println!(
-                "construct_parquet_with_none_log_position_uses_relative_offsets: relative_offsets = {:?}",
-                (0..relative_offset_array.len())
-                    .map(|i| relative_offset_array.value(i))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                relative_offset_array.value(0),
-                0,
-                "first relative offset should be 0"
-            );
-            assert_eq!(
-                relative_offset_array.value(1),
-                1,
-                "second relative offset should be 1"
-            );
-            assert_eq!(
-                relative_offset_array.value(2),
-                2,
-                "third relative offset should be 2"
-            );
-            assert_eq!(
-                relative_offset_array.value(3),
-                3,
-                "fourth relative offset should be 3"
-            );
-
-            // Verify body column exists and has correct data.
-            let body_column = batch
-                .column_by_name("body")
-                .expect("body column should exist");
-            let body_array = body_column
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .expect("body column should be BinaryArray");
-
-            assert_eq!(body_array.value(0), &[10, 20, 30]);
-            assert_eq!(body_array.value(1), &[40, 50, 60]);
-            assert_eq!(body_array.value(2), &[70, 80, 90]);
-            assert_eq!(body_array.value(3), &[100, 110, 120]);
-        }
-    }
-
-    /// Verifies setsum computation differs between Some and None log_position.
-    #[test]
-    fn construct_parquet_setsum_differs_based_on_log_position() {
-        let messages = vec![vec![1, 2, 3]];
-
-        let (_, setsum_with_position) = construct_parquet(
-            Some(LogPosition::from_offset(100)),
-            &messages,
-            TEST_EPOCH_MICROS,
-        )
-        .expect("construct_parquet with Some should succeed");
-
-        let (_, setsum_without_position) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet with None should succeed");
-
-        // The setsums should differ because the offset used in the setsum calculation differs.
-        // With Some(100), offset is 100. With None, offset is 0.
-        println!(
-            "construct_parquet_setsum_differs_based_on_log_position: setsum_with_position = {}, setsum_without_position = {}",
-            setsum_with_position.hexdigest(),
-            setsum_without_position.hexdigest()
-        );
-        assert_ne!(
-            setsum_with_position, setsum_without_position,
-            "setsums should differ when log_position differs"
-        );
-    }
-
-    /// Verifies construct_parquet handles empty messages.
-    #[test]
-    fn construct_parquet_with_empty_messages() {
-        let messages: Vec<Vec<u8>> = vec![];
-
-        let (buffer_with_pos, setsum_with_pos) = construct_parquet(
-            Some(LogPosition::from_offset(1)),
-            &messages,
-            TEST_EPOCH_MICROS,
-        )
-        .expect("construct_parquet with Some and empty messages should succeed");
-
-        let (buffer_without_pos, setsum_without_pos) =
-            construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-                .expect("construct_parquet with None and empty messages should succeed");
-
-        // Both should produce non-empty parquet files (even with 0 rows).
-        assert!(
-            !buffer_with_pos.is_empty(),
-            "parquet buffer should not be empty"
-        );
-        assert!(
-            !buffer_without_pos.is_empty(),
-            "parquet buffer should not be empty"
-        );
-
-        // Setsums should be default (no data inserted).
-        println!(
-            "construct_parquet_with_empty_messages: setsum_with_pos = {}, setsum_without_pos = {}",
-            setsum_with_pos.hexdigest(),
-            setsum_without_pos.hexdigest()
-        );
-        assert_eq!(
-            setsum_with_pos,
-            Setsum::default(),
-            "setsum should be default for empty messages"
-        );
-        assert_eq!(
-            setsum_without_pos,
-            Setsum::default(),
-            "setsum should be default for empty messages"
-        );
-    }
-
-    /// Verifies that construct_parquet with log_position starting at 0 works correctly.
-    #[test]
-    fn construct_parquet_with_zero_log_position() {
-        let log_position = LogPosition::from_offset(0);
-        let messages = vec![vec![1], vec![2]];
-
-        let (buffer, _setsum) = construct_parquet(Some(log_position), &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from_owner(buffer))
-            .expect("parquet should be parseable");
-        let reader = builder.build().expect("parquet reader should build");
-
-        for batch in reader {
-            let batch = batch.expect("batch should be readable");
-
-            // Should have "offset" column since Some was passed.
-            let offset_column = batch
-                .column_by_name("offset")
-                .expect("should have 'offset' column");
-            let offset_array = offset_column
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("offset column should be UInt64Array");
-
-            println!(
-                "construct_parquet_with_zero_log_position: offsets = {:?}",
-                (0..offset_array.len())
-                    .map(|i| offset_array.value(i))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(offset_array.value(0), 0, "first offset should be 0");
-            assert_eq!(offset_array.value(1), 1, "second offset should be 1");
-        }
-    }
-
-    /// Verifies that construct_parquet with a large log_position offset works correctly.
-    #[test]
-    fn construct_parquet_with_large_log_position() {
-        let log_position = LogPosition::from_offset(u64::MAX - 2);
-        let messages = vec![vec![1], vec![2], vec![3]];
-
-        let (buffer, _setsum) = construct_parquet(Some(log_position), &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from_owner(buffer))
-            .expect("parquet should be parseable");
-        let reader = builder.build().expect("parquet reader should build");
-
-        for batch in reader {
-            let batch = batch.expect("batch should be readable");
-
-            let offset_column = batch
-                .column_by_name("offset")
-                .expect("should have 'offset' column");
-            let offset_array = offset_column
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .expect("offset column should be UInt64Array");
-
-            println!(
-                "construct_parquet_with_large_log_position: offsets = {:?}",
-                (0..offset_array.len())
-                    .map(|i| offset_array.value(i))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                offset_array.value(0),
-                u64::MAX - 2,
-                "first offset should be u64::MAX - 2"
-            );
-            assert_eq!(
-                offset_array.value(1),
-                u64::MAX - 1,
-                "second offset should be u64::MAX - 1"
-            );
-            assert_eq!(
-                offset_array.value(2),
-                u64::MAX,
-                "third offset should be u64::MAX - 0"
-            );
-        }
-    }
-
-    /// Verifies that checksum_parquet returns the same setsum as construct_parquet for relative
-    /// offsets.
-    #[test]
-    fn relative_offset_setsum_consistency() {
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
-
-        // Write with relative offsets (None) - setsum computed with offsets 0, 1, 2
-        let (buffer, setsum_from_writer) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet with None should succeed");
-
-        // Read back with checksum_parquet (no starting position)
-        let (setsum_from_reader, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, Some(LogPosition::from_offset(100)))
-                .expect("checksum_parquet should succeed");
-
-        println!(
-            "relative_offset_setsum_consistency: setsum_from_writer = {}, setsum_from_reader = {}",
-            setsum_from_writer.hexdigest(),
-            setsum_from_reader.hexdigest()
-        );
-
-        assert!(
-            uses_relative_offsets,
-            "should detect relative offsets in parquet"
-        );
-        assert_eq!(records.len(), 3, "should have 3 records");
-        assert_eq!(records[0].0.offset(), 100);
-        assert_eq!(records[1].0.offset(), 101);
-        assert_eq!(records[2].0.offset(), 102);
-        assert_eq!(
-            setsum_from_writer, setsum_from_reader,
-            "writer and reader setsums should match for relative-offset files"
-        );
-    }
-
-    /// Verifies that checksum_parquet returns the same setsum as construct_parquet for absolute
-    /// offsets.
-    #[test]
-    fn absolute_offset_setsum_consistency() {
-        let messages = vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
-        let starting_position = LogPosition::from_offset(100);
-
-        // Write with absolute offsets
-        let (buffer, setsum_from_writer) =
-            construct_parquet(Some(starting_position), &messages, TEST_EPOCH_MICROS)
-                .expect("construct_parquet should succeed");
-
-        // Read back with checksum_parquet
-        let (setsum_from_reader, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, None).expect("checksum_parquet should succeed");
-
-        println!(
-            "absolute_offset_setsum_consistency: setsum_from_writer = {}, setsum_from_reader = {}",
-            setsum_from_writer.hexdigest(),
-            setsum_from_reader.hexdigest()
-        );
-
-        assert!(
-            !uses_relative_offsets,
-            "should detect absolute offsets in parquet"
-        );
-        assert_eq!(records.len(), 3, "should have 3 records");
-        // Verify positions are absolute
-        assert_eq!(records[0].0.offset(), 100);
-        assert_eq!(records[1].0.offset(), 101);
-        assert_eq!(records[2].0.offset(), 102);
-        assert_eq!(
-            setsum_from_writer, setsum_from_reader,
-            "writer and reader setsums should match for absolute-offset files"
-        );
-    }
-
-    #[test]
-    fn large_body_is_not_duplicated_in_parquet_metadata() {
-        const BODY_LEN: usize = 1024 * 1024;
-        const METADATA_ALLOWANCE: usize = 64 * 1024;
-
-        // Use deterministic incompressible input so the size assertion does
-        // not rely on Snappy making the body smaller.
-        let mut state = 0x4d595df4d0f33173u64;
-        let body = (0..BODY_LEN)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            })
-            .collect::<Vec<_>>();
-        let mut messages = vec![body];
-
-        let (buffer, writer_setsum) = construct_parquet(None, &messages, TEST_EPOCH_MICROS)
-            .expect("construct_parquet should succeed");
-        assert!(
-            buffer.len() <= BODY_LEN + METADATA_ALLOWANCE,
-            "parquet fragment is {} bytes for a {BODY_LEN}-byte body",
-            buffer.len()
-        );
-
-        let (reader_setsum, records, uses_relative_offsets, _) =
-            checksum_parquet(&buffer, true, Some(LogPosition::from_offset(42)))
-                .expect("checksum_parquet should succeed");
-        assert!(uses_relative_offsets);
-        assert_eq!(reader_setsum, writer_setsum);
-        assert_eq!(
-            records,
-            vec![(LogPosition::from_offset(42), messages.remove(0))]
-        );
-    }
 
     struct TestFragmentFactory;
 
@@ -1693,30 +1360,22 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::FragmentUploader<(FragmentSeqNo, LogPosition)> for TestFragmentUploader {
-        async fn upload_parquet(
+        async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
             _messages: Vec<Vec<u8>>,
             _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<crate::interfaces::UploadResult, Error> {
-            unreachable!("upload_parquet is not used in this test")
+            unreachable!("upload_fragment is not used in this test")
         }
 
-        async fn preferred_storage(&self) -> crate::storage::Storage {
-            unreachable!("preferred_storage is not used in this test")
+        fn storage(&self) -> &crate::storage::Storage {
+            unreachable!("storage is not used in this test")
         }
 
-        async fn preferred_prefix(&self) -> String {
-            unreachable!("preferred_prefix is not used in this test")
-        }
-
-        async fn preferred_storage_wrapper(&self) -> &crate::StorageWrapper {
-            unreachable!("preferred_storage_wrapper is not used in this test")
-        }
-
-        async fn storages(&self) -> &[crate::StorageWrapper] {
-            unreachable!("storages is not used in this test")
+        fn prefix(&self) -> &str {
+            unreachable!("prefix is not used in this test")
         }
     }
 
@@ -1737,10 +1396,6 @@ mod tests {
 
         async fn make_fragment_uploader(&self) -> Result<Self::Uploader, Error> {
             Ok(TestFragmentUploader)
-        }
-
-        async fn preferred_storage(&self) -> crate::storage::Storage {
-            unreachable!("preferred_storage is not used in this test")
         }
 
         fn write_options(&self) -> LogWriterOptions {
@@ -1789,14 +1444,14 @@ mod tests {
             unreachable!("until_next_time is not used in this test")
         }
 
-        async fn upload_parquet(
+        async fn upload_fragment(
             &self,
             _pointer: &Self::FragmentPointer,
             _messages: Vec<Vec<u8>>,
             _fragment_attributes: Option<Attributes>,
             _epoch_micros: u64,
         ) -> Result<crate::interfaces::UploadResult, Error> {
-            unreachable!("upload_parquet is not used in this test")
+            unreachable!("upload_fragment is not used in this test")
         }
 
         async fn read_json_file(
@@ -1806,16 +1461,12 @@ mod tests {
             unreachable!("read_json_file is not used in this test")
         }
 
-        async fn preferred_storage(&self) -> crate::storage::Storage {
-            unreachable!("preferred_storage is not used in this test")
+        fn storage(&self) -> &crate::storage::Storage {
+            unreachable!("storage is not used in this test")
         }
 
-        async fn preferred_prefix(&self) -> String {
-            unreachable!("preferred_prefix is not used in this test")
-        }
-
-        async fn storages(&self) -> Vec<crate::StorageWrapper> {
-            unreachable!("storages is not used in this test")
+        fn prefix(&self) -> &str {
+            unreachable!("prefix is not used in this test")
         }
 
         fn shutdown_prepare(&self) {}
@@ -1846,20 +1497,20 @@ mod tests {
             unreachable!("read_bytes is not used in this test")
         }
 
-        async fn parse_parquet(
+        async fn parse_records(
             &self,
-            _parquet: &[u8],
+            _bytes: &[u8],
             _starting_log_position: LogPosition,
         ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_parquet is not used in this test")
+            unreachable!("parse_records is not used in this test")
         }
 
-        async fn parse_parquet_fast(
+        async fn parse_records_fast(
             &self,
-            _parquet: &[u8],
+            _bytes: &[u8],
             _starting_log_position: LogPosition,
         ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_parquet_fast is not used in this test")
+            unreachable!("parse_records_fast is not used in this test")
         }
 
         async fn read_fragment(
@@ -1939,7 +1590,6 @@ mod tests {
             _num_bytes: u64,
             _setsum: Setsum,
             _required_fragment_start: Option<LogPosition>,
-            _successful_regions: &[String],
         ) -> Result<LogPosition, Error> {
             unreachable!("publish_fragment is not used in this test")
         }

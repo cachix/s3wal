@@ -58,7 +58,7 @@ fn create_snapshot_for_split_test() -> (SnapshotPointer, Snapshot, MockSnapshotC
             create_fragment(
                 5,
                 8,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
+                FragmentSeqNo::from_u64(1),
                 Setsum::from_hexdigest(
                     "00000000aaaaaaaa000000000000000000000000000000000000000000000000",
                 )
@@ -67,7 +67,7 @@ fn create_snapshot_for_split_test() -> (SnapshotPointer, Snapshot, MockSnapshotC
             create_fragment(
                 8,
                 15,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                FragmentSeqNo::from_u64(2),
                 Setsum::from_hexdigest(
                     "0000000000000000bbbbbbbb0000000000000000000000000000000000000000",
                 )
@@ -102,8 +102,6 @@ async fn test_replace_snapshot_triggers_to_split_case_one_level() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -133,7 +131,7 @@ async fn test_replace_snapshot_triggers_to_split_case_one_level() {
     let mut sorted_paths = paths_to_delete;
     sorted_paths.sort();
     assert_eq!(
-        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
+        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
         sorted_paths
     );
 
@@ -152,7 +150,7 @@ async fn test_replace_snapshot_triggers_to_split_case_one_level() {
             fragments: vec![create_fragment(
                 8,
                 15,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                FragmentSeqNo::from_u64(2),
                 Setsum::from_hexdigest(
                     "0000000000000000bbbbbbbb0000000000000000000000000000000000000000",
                 )
@@ -206,8 +204,6 @@ async fn test_replace_snapshot_triggers_to_split_case_two_level() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -246,7 +242,7 @@ async fn test_replace_snapshot_triggers_to_split_case_two_level() {
             fragments: vec![create_fragment(
                 8,
                 15,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                FragmentSeqNo::from_u64(2),
                 Setsum::from_hexdigest(
                     "0000000000000000bbbbbbbb0000000000000000000000000000000000000000",
                 )
@@ -263,7 +259,7 @@ async fn test_replace_snapshot_triggers_to_split_case_two_level() {
     let mut sorted_paths = paths_to_delete;
     sorted_paths.sort();
     assert_eq!(
-        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
+        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
         sorted_paths
     );
 }
@@ -286,8 +282,6 @@ async fn test_replace_snapshot_triggers_to_split_case_three_level() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -317,7 +311,7 @@ async fn test_replace_snapshot_triggers_to_split_case_three_level() {
     let mut sorted_paths = paths_to_delete;
     sorted_paths.sort();
     assert_eq!(
-        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.parquet", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
+        vec!["replace-snapshot/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000001.s3wal", "replace-snapshot/snapshot/SNAPSHOT.00000000aaaaaaaabbbbbbbb0000000000000000000000000000000000000000"],
         sorted_paths
     );
 
@@ -336,7 +330,7 @@ async fn test_replace_snapshot_triggers_to_split_case_three_level() {
             fragments: vec![create_fragment(
                 8,
                 15,
-                FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
+                FragmentSeqNo::from_u64(2),
                 Setsum::from_hexdigest(
                     "0000000000000000bbbbbbbb0000000000000000000000000000000000000000",
                 )
@@ -353,12 +347,7 @@ fn test_drop_frag() {
     let setsum =
         Setsum::from_hexdigest("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
             .unwrap();
-    let fragment = create_fragment(
-        10,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        setsum,
-    );
+    let fragment = create_fragment(10, 20, FragmentSeqNo::from_u64(1), setsum);
 
     let mut garbage = Garbage {
         snapshots_to_drop: vec![],
@@ -366,8 +355,6 @@ fn test_drop_frag() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep: LogPosition::from_offset(10),
     };
@@ -397,18 +384,8 @@ async fn test_drop_snapshot() {
             .unwrap();
     let total_setsum = frag1_setsum + frag2_setsum;
 
-    let fragment1 = create_fragment(
-        10,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        frag1_setsum,
-    );
-    let fragment2 = create_fragment(
-        20,
-        30,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        frag2_setsum,
-    );
+    let fragment1 = create_fragment(10, 20, FragmentSeqNo::from_u64(1), frag1_setsum);
+    let fragment2 = create_fragment(20, 30, FragmentSeqNo::from_u64(2), frag2_setsum);
 
     // Create nested snapshot with fragment1
     let nested_snapshot = Snapshot {
@@ -447,8 +424,6 @@ async fn test_drop_snapshot() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep: LogPosition::from_offset(35),
     };
@@ -489,24 +464,9 @@ async fn test_replace_snapshot_flat() {
         Setsum::from_hexdigest("0000000000000000333333330000000000000000000000000000000000000000")
             .unwrap();
 
-    let fragment1 = create_fragment(
-        5,
-        10,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        frag1_setsum,
-    ); // Will be dropped
-    let fragment2 = create_fragment(
-        10,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        frag2_setsum,
-    ); // Will be kept
-    let fragment3 = create_fragment(
-        20,
-        30,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-        frag3_setsum,
-    ); // Will be kept
+    let fragment1 = create_fragment(5, 10, FragmentSeqNo::from_u64(1), frag1_setsum); // Will be dropped
+    let fragment2 = create_fragment(10, 20, FragmentSeqNo::from_u64(2), frag2_setsum); // Will be kept
+    let fragment3 = create_fragment(20, 30, FragmentSeqNo::from_u64(3), frag3_setsum); // Will be kept
 
     let total_setsum = frag1_setsum + frag2_setsum + frag3_setsum;
 
@@ -533,8 +493,6 @@ async fn test_replace_snapshot_flat() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -581,24 +539,9 @@ async fn test_replace_snapshot_drops_snapshots_prior_to_cutoff() {
         Setsum::from_hexdigest("0000000000000000333333330000000000000000000000000000000000000000")
             .unwrap();
 
-    let fragment1 = create_fragment(
-        5,
-        10,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        frag1_setsum,
-    );
-    let fragment2 = create_fragment(
-        15,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        frag2_setsum,
-    );
-    let fragment3 = create_fragment(
-        25,
-        30,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-        frag3_setsum,
-    ); // Additional fragment for parent
+    let fragment1 = create_fragment(5, 10, FragmentSeqNo::from_u64(1), frag1_setsum);
+    let fragment2 = create_fragment(15, 20, FragmentSeqNo::from_u64(2), frag2_setsum);
+    let fragment3 = create_fragment(25, 30, FragmentSeqNo::from_u64(3), frag3_setsum); // Additional fragment for parent
 
     // Child snapshot before cutoff (will be dropped)
     let child_snapshot1 = Snapshot {
@@ -659,8 +602,6 @@ async fn test_replace_snapshot_drops_snapshots_prior_to_cutoff() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -707,24 +648,9 @@ async fn test_replace_snapshot_drops_fragments_prior_to_cutoff() {
         Setsum::from_hexdigest("3333333333333333333333333333333333333333333333333333333333333333")
             .unwrap();
 
-    let fragment1 = create_fragment(
-        5,
-        8,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        frag1_setsum,
-    ); // Will be dropped
-    let fragment2 = create_fragment(
-        8,
-        10,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        frag2_setsum,
-    ); // Will be dropped
-    let fragment3 = create_fragment(
-        15,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-        frag3_setsum,
-    ); // Will be kept
+    let fragment1 = create_fragment(5, 8, FragmentSeqNo::from_u64(1), frag1_setsum); // Will be dropped
+    let fragment2 = create_fragment(8, 10, FragmentSeqNo::from_u64(2), frag2_setsum); // Will be dropped
+    let fragment3 = create_fragment(15, 20, FragmentSeqNo::from_u64(3), frag3_setsum); // Will be kept
 
     let total_setsum = frag1_setsum + frag2_setsum + frag3_setsum;
 
@@ -751,8 +677,6 @@ async fn test_replace_snapshot_drops_fragments_prior_to_cutoff() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };
@@ -798,24 +722,9 @@ async fn test_replace_snapshot_two_levels_rightmost_leaf() {
         Setsum::from_hexdigest("3333333333333333333333333333333333333333333333333333333333333333")
             .unwrap();
 
-    let fragment1 = create_fragment(
-        5,
-        10,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(1)),
-        frag1_setsum,
-    );
-    let fragment2 = create_fragment(
-        15,
-        20,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(2)),
-        frag2_setsum,
-    );
-    let fragment3 = create_fragment(
-        25,
-        30,
-        FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(3)),
-        frag3_setsum,
-    ); // Additional fragment for interior
+    let fragment1 = create_fragment(5, 10, FragmentSeqNo::from_u64(1), frag1_setsum);
+    let fragment2 = create_fragment(15, 20, FragmentSeqNo::from_u64(2), frag2_setsum);
+    let fragment3 = create_fragment(25, 30, FragmentSeqNo::from_u64(3), frag3_setsum); // Additional fragment for interior
 
     // Left leaf snapshot (will be dropped entirely)
     let left_leaf = Snapshot {
@@ -868,8 +777,6 @@ async fn test_replace_snapshot_two_levels_rightmost_leaf() {
         snapshot_for_root: None,
         fragments_to_drop_start: FragmentSeqNo::from_u64(1),
         fragments_to_drop_limit: FragmentSeqNo::from_u64(1),
-        fragments_to_drop_uuid_limit: None,
-        fragments_are_uuids: false,
         setsum_to_discard: Setsum::default(),
         first_to_keep,
     };

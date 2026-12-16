@@ -277,13 +277,10 @@ async fn test_copy_preserves_fragment_boundaries() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 100,
-            fragment_rollover_threshold: 5,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 100,
+        fragment_rollover_threshold: 5,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),
@@ -377,13 +374,10 @@ async fn test_copy_with_partial_offset_splits_correctly() {
         .init_manifest(&s3wal::Manifest::new_empty("init"))
         .await
         .unwrap();
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 100,
-            fragment_rollover_threshold: 10,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 100,
+        fragment_rollover_threshold: 10,
+    });
     let (fragment_factory, manifest_factory) = create_s3_factories(
         options.clone(),
         LogReaderOptions::default(),

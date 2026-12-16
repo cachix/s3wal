@@ -1,0 +1,471 @@
+//! Exercise durable phase boundaries using separate handles on the same prefix.
+use s3wal::{
+    create_s3_factories, AppendContention, AppendOutcome, Cursor, CursorName, CursorStore, Error,
+    FragmentSeqNo, GarbageCollectionOptions, Limits, LogPosition, LogWriter, LogWriterOptions,
+    ManifestManagerFactory, S3LogWriter, SnapshotOptions, Storage,
+};
+use std::sync::Arc;
+
+pub(super) const PREFIX: &str = "recovery";
+fn pos(n: u64) -> LogPosition {
+    LogPosition::from_offset(n)
+}
+
+pub(super) async fn open(storage: &Arc<Storage>, name: &str) -> S3LogWriter {
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
+    // Opening can recover an orphan and race yet another publication.
+    // Retry only explicit pre-append contention, with a finite budget.
+    let mut retries = 0;
+    loop {
+        let (fragments, manifests) = create_s3_factories(
+            options.clone(),
+            Default::default(),
+            storage.clone(),
+            PREFIX.into(),
+            name.into(),
+            Arc::new(()),
+            Arc::new(()),
+        );
+        match LogWriter::open_or_initialize(options.clone(), name, fragments, manifests, None).await
+        {
+            Err(Error::LogContentionRetry) if retries < 3 => {
+                retries += 1;
+                tokio::task::yield_now().await;
+            }
+            Ok(writer) => return writer,
+            Err(error) => panic!("opening {name} failed: {error:?}"),
+        }
+    }
+}
+
+pub(super) async fn seed(storage: &Arc<Storage>, count: u64) -> S3LogWriter {
+    let writer = open(storage, "seed").await;
+    for i in 1..=count {
+        assert_eq!(writer.append(vec![i as u8]).await.unwrap(), pos(i));
+    }
+    let cursors = CursorStore::new(
+        Default::default(),
+        storage.clone(),
+        PREFIX.into(),
+        "reader".into(),
+    );
+    cursors
+        .init(
+            &CursorName::new("reader").unwrap(),
+            Cursor {
+                position: pos(count),
+                epoch_us: 1,
+                writer: "reader".into(),
+            },
+        )
+        .await
+        .unwrap();
+    writer
+}
+
+pub(super) async fn replay(storage: &Arc<Storage>, start: u64) -> Vec<u8> {
+    let log = open(storage, "audit").await;
+    let reader = log.reader(Default::default()).await.unwrap();
+    reader.scrub(Limits::UNLIMITED).await.unwrap();
+    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(start));
+    let mut values = vec![];
+    for fragment in reader.scan(pos(start), Limits::UNLIMITED).await.unwrap() {
+        for (position, bytes) in reader.read_records(&fragment).await.unwrap().1 {
+            assert_eq!(position, pos(start + values.len() as u64));
+            assert_eq!(bytes.len(), 1);
+            values.push(bytes[0]);
+        }
+    }
+    assert_eq!(
+        reader.next_write_timestamp().await.unwrap(),
+        pos(start + values.len() as u64)
+    );
+    values
+}
+
+#[tokio::test]
+async fn delayed_collector_must_not_delete_a_successors_unpublished_plan() {
+    let storage = Arc::new(crate::support::storage());
+    let first = seed(&storage, 8).await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(first
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await
+        .unwrap());
+    first
+        .garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    let next = open(&storage, "next").await;
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert!(next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    // The first collector resumes after the second one has replaced gc/GARBAGE.
+    let result = first.garbage_collect_phase3_delete_garbage(&gc).await;
+    assert_eq!(replay(&storage, 3).await, [3, 4, 5, 6, 7, 8]);
+    assert!(matches!(
+        result,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    next.garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(replay(&storage, 6).await, [6, 7, 8]);
+}
+
+#[tokio::test]
+async fn restart_after_manifest_update_finishes_physical_deletion() {
+    let storage = Arc::new(crate::support::storage());
+    let gc = GarbageCollectionOptions::default();
+    let first = seed(&storage, 8).await;
+    assert!(first
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(2)))
+        .await
+        .unwrap());
+    first
+        .garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    drop(first);
+    let path = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    assert!(storage.get(&path).await.is_ok());
+    let resumed = open(&storage, "resumed").await;
+    resumed.garbage_collect(&gc, Some(pos(2))).await.unwrap();
+    assert!(matches!(
+        storage.get(&path).await,
+        Err(s3wal::StorageError::NotFound { .. })
+    ));
+    assert_eq!(replay(&storage, 2).await, [2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[tokio::test]
+async fn stale_writer_cannot_claim_a_recreated_collected_slot_is_durable() {
+    let storage = Arc::new(crate::support::storage());
+    let stale = open(&storage, "stale").await;
+    let current = seed(&storage, 4).await;
+    let reader = current.reader(Default::default()).await.unwrap();
+    let old = reader.scan(pos(1), Limits::UNLIMITED).await.unwrap();
+    current
+        .garbage_collect(&Default::default(), Some(pos(3)))
+        .await
+        .unwrap();
+    let result = stale
+        .append_with_options_outcome(vec![99], None)
+        .await
+        .unwrap();
+    assert_eq!(replay(&storage, 3).await, [3, 4]);
+    assert_eq!(
+        result,
+        AppendOutcome::Contended(AppendContention::Indeterminate)
+    );
+    let path = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    assert!(matches!(
+        storage.get(&path).await,
+        Err(s3wal::StorageError::NotFound { .. })
+    ));
+
+    // Simulate another stale writer dying just after the PUT. A reader
+    // holding its old reference must never get the new bytes.
+    upload(&storage, 1, 99).await;
+    assert!(matches!(
+        reader.read_records(&old[0]).await,
+        Err(Error::CorruptFragment(_))
+    ));
+    assert_eq!(current.cleanup_retired_fragments().await.unwrap(), 1);
+    assert_eq!(current.cleanup_retired_fragments().await.unwrap(), 0);
+}
+
+async fn upload(storage: &Storage, seq: u64, value: u8) {
+    s3wal::upload_fragment(
+        storage,
+        PREFIX,
+        FragmentSeqNo::from_u64(seq),
+        pos(seq),
+        vec![vec![value]],
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sweep_uses_persisted_bounds_and_preserves_recovery_and_foreign_keys() {
+    let storage = Arc::new(crate::support::storage());
+    let stale = open(&storage, "maintenance").await;
+    let writer = seed(&storage, 12).await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(writer
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await
+        .unwrap());
+    // A staged plan has no authority to delete anything.
+    assert_eq!(stale.cleanup_retired_fragments().await.unwrap(), 0);
+    assert_eq!(replay(&storage, 1).await, (1..=12).collect::<Vec<_>>());
+    writer
+        .garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    writer
+        .garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    upload(&storage, 1, 91).await;
+    upload(&storage, 2, 92).await;
+    upload(&storage, 13, 13).await;
+    let key = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let untouched = [
+        s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::ZERO),
+        s3wal::prefixed_fragment_path("recovery-other", FragmentSeqNo::BEGIN),
+        key.replace("Bucket=0000000000000000", "Bucket=0000000000001000"),
+        key.replace("/log/", "/log/nested/"),
+        key.replace("0000000000000001.s3wal", "1.s3wal"),
+        s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(15)),
+    ];
+    for path in &untouched {
+        storage
+            .put_bytes(path, vec![42], s3wal::object_store::PutMode::Create.into())
+            .await
+            .unwrap();
+    }
+    assert_eq!(stale.cleanup_retired_fragments().await.unwrap(), 2);
+    assert_eq!(stale.cleanup_retired_fragments().await.unwrap(), 0);
+    for path in &untouched {
+        assert_eq!(storage.get(path).await.unwrap().as_slice(), [42]);
+    }
+    assert_eq!(replay(&storage, 3).await, (3..=13).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn sweep_handles_sparse_retired_buckets_and_a_partly_live_bucket() {
+    check_sparse_sweep(crate::support::storage()).await;
+}
+
+pub(super) async fn check_sparse_sweep(storage: Storage) {
+    let storage = Arc::new(storage);
+    // Seed an empty, already collected log with a large gap between buckets.
+    const FIRST: u64 = (1 << 40) + 1;
+    let (_, manifests) = create_s3_factories(
+        Default::default(),
+        Default::default(),
+        storage.clone(),
+        PREFIX.into(),
+        "seed".into(),
+        Arc::new(()),
+        Arc::new(()),
+    );
+    let mut manifest = s3wal::Manifest::new_empty("seed");
+    manifest.initial_offset = Some(pos(FIRST));
+    manifest.initial_seq_no = Some(FragmentSeqNo::from_u64(FIRST));
+    manifests.init_manifest(&manifest).await.unwrap();
+    let writer = open(&storage, "maintenance").await;
+    assert_eq!(writer.append(vec![42]).await.unwrap(), pos(FIRST));
+    for n in [1, 4095, 4096, FIRST - 1] {
+        upload(&storage, n, 99).await;
+    }
+    upload(&storage, FIRST + 1, 43).await;
+    upload(&storage, FIRST + 4096, 44).await;
+    assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 4);
+    assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 0);
+    assert_eq!(replay(&storage, FIRST).await, [42, 43]);
+    let future = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(FIRST + 4096));
+    assert!(storage.get(&future).await.is_ok());
+}
+
+#[tokio::test]
+async fn sweep_after_interrupted_gc_while_writer_appends() {
+    let storage = Arc::new(crate::support::storage());
+    let writer = seed(&storage, 102).await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(writer
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap());
+    writer
+        .garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    let (fragments, manifests) = create_s3_factories(
+        Default::default(),
+        Default::default(),
+        storage.clone(),
+        PREFIX.into(),
+        "sweep".into(),
+        Arc::new(()),
+        Arc::new(()),
+    );
+    let collector = s3wal::GarbageCollector::open(Default::default(), fragments, manifests)
+        .await
+        .unwrap();
+    let appender = open(&storage, "live").await;
+    let (removed, appended) = tokio::join!(
+        collector.cleanup_retired_fragments(),
+        appender.append(vec![103])
+    );
+    assert_eq!(removed.unwrap(), 101);
+    assert_eq!(appended.unwrap(), pos(103));
+    // The pending plan can still finish, including its snapshot deletes.
+    collector
+        .garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(replay(&storage, 102).await, [102, 103]);
+}
+
+#[tokio::test]
+async fn sweep_rejects_a_boundary_inside_a_live_snapshot() {
+    let storage = Arc::new(crate::support::storage());
+    let writer = seed(&storage, 12).await;
+    writer
+        .garbage_collect(&Default::default(), Some(pos(3)))
+        .await
+        .unwrap();
+    upload(&storage, 1, 91).await;
+    let path = format!("{PREFIX}/manifest/MANIFEST");
+    let bytes = storage.get(&path).await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let root = &mut json["s3wal-v2"];
+    assert_eq!(root["initial_seq_no"], 3);
+    assert!(!root["snapshots"].as_array().unwrap().is_empty());
+    root["initial_seq_no"] = 4.into();
+    storage
+        .put_bytes(
+            &path,
+            serde_json::to_vec(&json).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer.cleanup_retired_fragments().await,
+        Err(Error::CorruptManifest(_))
+    ));
+    assert!(storage
+        .get(&s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN))
+        .await
+        .is_ok());
+    storage
+        .put_bytes(&path, bytes.as_ref().clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(replay(&storage, 3).await, (3..=12).collect::<Vec<_>>());
+}
+
+async fn write_stream(storage: &Arc<Storage>, name: &str, base: u8) -> Vec<(LogPosition, u8)> {
+    let mut expected = vec![];
+    for value in base..base + 8 {
+        for attempt in 0..32 {
+            let writer = open(storage, name).await;
+            let position = writer
+                .manifest_and_witness()
+                .await
+                .unwrap()
+                .manifest
+                .next_write_timestamp();
+            let opts = s3wal::AppendOptions::default().with_required_fragment_start(position);
+            tokio::task::yield_now().await;
+            match writer
+                .append_with_options_outcome(vec![value], Some(opts))
+                .await
+                .unwrap()
+            {
+                AppendOutcome::Committed(actual) => assert_eq!(actual, position),
+                // Repeated races can exhaust recovery's retry budget even
+                // on healthy storage. Never replay a possibly durable write.
+                // Require its unique value at this exact position after reopen.
+                AppendOutcome::Contended(
+                    AppendContention::Durable | AppendContention::Indeterminate,
+                ) => {}
+                AppendOutcome::Contended(AppendContention::Retryable) => {
+                    assert!(attempt < 31, "writer starved");
+                    continue;
+                }
+            }
+            expected.push((position, value));
+            break;
+        }
+    }
+    expected
+}
+
+pub(super) async fn resume_with_writers(
+    storage: &Arc<Storage>,
+    bound: LogPosition,
+    base: u8,
+) -> Vec<(LogPosition, u8)> {
+    let gc = GarbageCollectionOptions::default();
+    let collect = async {
+        let collector = open(storage, "collector").await;
+        tokio::task::yield_now().await;
+        match collector.garbage_collect(&gc, Some(bound)).await {
+            Ok(())
+            | Err(
+                Error::LogContentionDurable
+                | Error::LogContentionRetry
+                | Error::LogContentionFailure
+                | Error::GarbageCollectionPrecondition(_),
+            ) => {}
+            Err(err) => panic!("unexpected collection failure: {err:?}"),
+        }
+    };
+    let (a, b, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(
+            write_stream(storage, "a", base),
+            write_stream(storage, "b", base + 20),
+            collect
+        )
+    })
+    .await
+    .expect("recovery, append or collection stalled");
+    // A snapshot rollover can invalidate the saved plan. A fresh collector
+    // must finish the prefix after the writers have quiesced.
+    let collector = open(storage, "finish").await;
+    collector.garbage_collect(&gc, Some(bound)).await.unwrap();
+    a.into_iter().chain(b).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_recover_orphan_and_interrupted_collection() {
+    let storage = Arc::new(crate::support::storage());
+    let gc = GarbageCollectionOptions::default();
+    let writer = seed(&storage, 12).await;
+    assert!(writer
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    drop(writer);
+    // Simulate process loss after a fragment PUT, before its manifest CAS.
+    upload(&storage, 13, 13).await;
+    let writes = resume_with_writers(&storage, pos(6), 20).await;
+    let values = replay(&storage, 6).await;
+    assert_eq!(values.len(), 8 + 16);
+    assert_eq!(values[..8], [6, 7, 8, 9, 10, 11, 12, 13]);
+    for (position, value) in writes {
+        assert_eq!(values[(position.offset() - 6) as usize], value);
+    }
+}
+
+#[tokio::test]
+async fn restarted_collection_honors_a_more_conservative_retention_bound() {
+    let storage = Arc::new(crate::support::storage());
+    let gc = GarbageCollectionOptions::default();
+    let first = seed(&storage, 8).await;
+    assert!(first
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    drop(first);
+    let resumed = open(&storage, "resumed").await;
+    resumed.garbage_collect(&gc, Some(pos(3))).await.unwrap();
+    assert_eq!(replay(&storage, 3).await, [3, 4, 5, 6, 7, 8]);
+}

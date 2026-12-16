@@ -9,13 +9,10 @@ use s3wal::{
 
 #[tokio::test]
 async fn test_84_bootstrap_empty() {
-    let options = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let storage = Arc::new(support::storage());
     const PREFIX: &str = "test_84_bootstrap_empty";
     const WRITER: &str = "test_84_bootstrap writer";
@@ -66,13 +63,10 @@ async fn test_84_bootstrap_empty() {
         .await
         .unwrap();
 
-    let options2 = LogWriterOptions {
-        snapshot_manifest: SnapshotOptions {
-            snapshot_rollover_threshold: 2,
-            fragment_rollover_threshold: 2,
-        },
-        ..LogWriterOptions::default()
-    };
+    let options2 = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+        snapshot_rollover_threshold: 2,
+        fragment_rollover_threshold: 2,
+    });
     let (fragment_factory2, manifest_factory2) = create_s3_factories(
         options2.clone(),
         LogReaderOptions::default(),
