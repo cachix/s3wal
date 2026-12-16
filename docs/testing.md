@@ -1,0 +1,76 @@
+# Testing s3wal
+
+Run the in-memory suite and local HTTP tests from the repository root.
+
+```sh
+cargo test --locked
+```
+
+The checkout enables `test-support` for tests and benchmarks through a
+development dependency. Applications only need the default features.
+In the packaged crate, add `--features test-support` to enable the S3
+integration suite and the `wal` benchmark. CI tests both the checkout
+and the packaged crate, including all crash tests on RustFS 1.0.6.
+
+## Run the S3 suite on RustFS
+
+Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
+`--aws-sigv4` support. This command includes all four crash tests and
+discards the local bucket when it finishes.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --test s3 -- --include-ignored
+```
+
+Cargo skips the crash tests by default. The writer crash test uses a
+shared bucket and stops a writer before and after fragment upload, after
+manifest publication, and after acknowledgement. It also interrupts
+orphan recovery on both sides of the conditional manifest write.
+
+Each server crash test starts a private loopback RustFS process with
+temporary credentials and storage. These tests ignore `S3WAL_TEST_ENDPOINT`.
+
+The single-writer test uses a TCP relay to interrupt fragment and
+manifest PUTs halfway through the body or after RustFS accepts the write.
+One outage lasts through the writer's readback,
+which must report `Indeterminate`. The test restarts RustFS on the same
+data directory and checks replay and the next append without resubmitting
+the record. This exercises process failure while the host stays running.
+
+The concurrent test runs four independent `MultiWriter` clients against one
+log. In each of four rounds they race for the same position. The test
+records which fragment RustFS accepted, kills the server and simulates
+lost responses for all four writers. It alternates immediate restarts with
+outages that last through readback. The same handles then make 12 more
+append attempts each. After each race, each burst and a final restart,
+the test compares replay against the accepted uploads and the outcomes
+reported to callers. It checks for gaps, duplicates and changes to earlier
+records. Contention makes the number of records vary across runs.
+
+The garbage collection test interrupts a writer and collector together
+after saving the collection plan, publishing the manifest, deleting one
+fragment, and completing a bulk delete. Before recovery it checks which
+keys survived each restart. Two writers then race with the resumed
+collector to recover an unpublished fragment and append new records.
+The test verifies replay, the retention boundary and physical deletion
+after each round and one final restart.
+
+To run all three server crash tests, put `rustfs` and `curl` on PATH and run
+
+```sh
+cargo test --locked --test s3 rustfs_restart -- --ignored
+```
+
+## Use an existing server
+
+For an existing RustFS or compatible S3 server, create a disposable
+bucket named `s3wal-tests` in `us-east-1`, set `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` to the test credentials, and run
+
+```sh
+export S3WAL_TEST_ENDPOINT=http://127.0.0.1:9000
+cargo test --locked
+cargo bench --locked --bench wal -- --quick
+```
+
+Each test uses a unique prefix. Discard the bucket after testing.

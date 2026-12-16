@@ -1,4 +1,4 @@
-//! End-to-end workloads for the public s3wal API. See README.md for usage.
+//! End-to-end workloads for the public s3wal API. See benchmarks/README.md for usage.
 use std::future::Future;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};

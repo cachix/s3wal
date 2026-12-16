@@ -1,0 +1,76 @@
+# Benchmarks
+
+Run these commands from the repository root.
+
+| Workload | What it measures |
+| --- | --- |
+| [Writer profiles](results.md#profile-benchmarks) | How scheduling affects latency and throughput |
+| [Sustained producers](results.md#sustained-producers) | Continuous appends on a shared writer |
+| [Mixed traffic](results.md#mixed-traffic) | The first append after a burst |
+| [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
+| [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
+
+## Run the suite
+
+Use [`benchmarks/rustfs.sh`](rustfs.sh) to benchmark against
+a fresh local RustFS server. Put `rustfs` on PATH (tested with 1.0.6).
+The runner also uses Bash, Python 3 and curl with `--aws-sigv4` support.
+
+```sh
+bash benchmarks/rustfs.sh --quick
+S3WAL_BENCH_PROFILE=throughput bash benchmarks/rustfs.sh --sustained
+```
+
+The runner binds RustFS to a free loopback port, disables the console,
+generates temporary credentials and creates the `s3wal-tests` bucket.
+It stops the server and removes its data when the command exits.
+The server version goes to stderr. The benchmark reports `backend=S3`
+because it uses the standard S3 client.
+
+With no flags the runner executes the full optimized suite. It passes
+flags to `cargo bench --locked --bench wal` after `--`. To benchmark in
+memory, run Cargo directly with `S3WAL_TEST_ENDPOINT` unset. To use an
+existing server, see [the test setup](../docs/testing.md#use-an-existing-server).
+Historical results labeled MinIO were measured before the switch to RustFS.
+
+The suite measures single and conditional appends, a 64-record batch, 16
+concurrent appends on one writer, changed and unchanged manifest refreshes,
+cached fragment decoding with and without setsum, and sequential replay of
+1 MiB across 16 fragments. Replay includes the manifest scan and storage reads.
+Each workload checks its results and fails on errors.
+
+Each row reports p50 and p95 latency in microseconds, operations per second,
+records per second, and payload MiB per second over 100 samples after five
+warm-ups. The quick run uses five samples. One operation covers the entire
+batch, concurrent group, or replay. Refresh operations carry no record payload.
+Input generation, opening and closing the writer are outside the timed region.
+
+Set `S3WAL_BENCH_PROFILE` to `latency` (default), `throughput` or
+`multi_writer`. This selects the writer policy. The separate `--profile`
+flag measures recovery time in contention runs.
+
+```sh
+for profile in latency throughput multi_writer; do
+  S3WAL_BENCH_PROFILE=$profile bash benchmarks/rustfs.sh
+done
+```
+
+The benchmark also supports isolated parameter experiments.
+`S3WAL_BENCH_INTERVAL_US` overrides fragment start spacing. An explicit
+zero raises the rate limit to 1,000,000 fragments/s to isolate CPU costs.
+Leave all overrides unset when comparing profiles.
+
+On S3, `HTTP/op` and `HTTP/rec` show the mean number of HTTP requests per
+operation and per record. These include retries by the object store client.
+Setup, warm-up, and post-run checks are excluded. Refresh has no record
+count, so its per-record value is shown as `-`. For example, a 64-record
+batch that writes one fragment and one manifest costs 2 requests per
+operation, or 0.03125 per record.
+
+The benchmark writes under unique test prefixes and leaves objects in
+any externally managed bucket. A full run writes about 115 MiB of payload
+plus metadata.
+
+For the optional [Casita publication benchmark](https://github.com/cachix/s3wal/tree/main/benchmarks/casita),
+use a source checkout of both projects. It measures requests per committed
+record and per imported root across four fragment intervals.
