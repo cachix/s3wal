@@ -150,16 +150,6 @@ async fn run(
 }
 
 impl Suite {
-    fn rtt_ms(&self) -> Result<u16, Box<dyn std::error::Error>> {
-        let rtt_ms: u16 = std::env::var("S3WAL_BENCH_RTT_MS")
-            .unwrap_or_else(|_| "0".into())
-            .parse()?;
-        if rtt_ms != 0 && self.requests.is_none() {
-            return Err("S3WAL_BENCH_RTT_MS requires an S3 endpoint".into());
-        }
-        Ok(rtt_ms)
-    }
-
     pub(super) async fn contention(
         &self,
         backend: &str,

@@ -11,30 +11,109 @@ for historical comparison.
 bash benchmarks/rustfs.sh --idempotency
 ```
 
-With a single writer, a new key used three times as many requests as
-an ordinary append. Retrying a completed key took one GET and returned
-the original position.
+An active writer now uses **four requests per new key**, down from six.
+It skips the initial receipt and manifest reads. All four conditional
+PUTs remain, covering the claim, fragment, manifest and completed receipt.
+This saves two GETs per new key. The local runs did not establish a
+latency improvement.
+
+| Operation, 1 KiB | Previous HTTP/op | Current HTTP/op | Previous p50 ms | Current p50 ms | Previous p95 ms | Current p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `append` | 2 | 2 | 29.81 | 47.41 | 50.67 | 77.59 |
+| `append_once`, new key | 6 | 4 | 87.14 | 94.62 | 98.07 | 152.13 |
+| Completed key, same writer | 1 | 1 | 0.86 | 0.82 | 1.16 | 1.19 |
+| Completed key, reopened writer | n/a | 2 | n/a | 1.69 | n/a | 2.81 |
+
+We compared commit `184d4f7` with the optimized writer in four pairs on
+loopback RustFS 1.0.6. Each version ran first twice. Each run used a fresh
+prefix and the default latency profile. The table shows medians across
+runs, with 100 sequential samples per row after five warm-ups. The earlier
+benchmark did not measure retries after reopening. Opening the writer
+is outside the timer. Replay checked all 105 keyed records after each run.
+
+The HTTP counts held across all four pairs. Local load varied and some
+runs overlapped a build. New-key p50 was lower in two pairs and higher
+in two. Even the unchanged ordinary append ranged from 16.59 to 61.77 ms.
+
+A recent retry uses one receipt GET. Without a local hint, the writer
+tries a conditional create before reading the existing receipt. Idle
+writers and `MultiWriter` also refresh the manifest before a claim.
+Snapshots, contention and interrupted writes can add requests.
+See [retry semantics](../docs/operations.md#retry-a-write-safely).
+
+### Batching keyed writes
+
+With 16 fresh 1 KiB records, 16 sequential `append_once` calls take 64
+requests. A shared key brings that down to **4**. Keeping independent
+keys takes **34** on the uncontended path. Both batch methods normally
+write one fragment. Independent keys still need two receipt PUTs each.
+
+| Method | Records/call | p50 ms/call | p95 ms/call | Records/s | HTTP/call | HTTP/record |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `append_once` | 1 | 94.33 | 100.84 | 11 | 4 | 4 |
+| `append_many_once` | 16 | 66.89 | 97.27 | 225 | 4 | 0.25 |
+| `append_keyed` | 16 | 136.58 | 162.87 | 100 | 34 | 2.125 |
+
+Each column shows the median of three fresh loopback RustFS 1.0.6 runs
+with the default latency profile. Each row used five warm-ups and 100
+sequential measured calls. Input preparation and replay were outside the
+timer. Replay checked each position and payload, and the benchmark checked
+that each batch produced one fragment.
+
+Throughput varied considerably. Single writes ranged from 10 to 30
+records/s, shared keys from 145 to 383, and independent keys from 100
+to 241. The last independent-key run made one extra HTTP request across
+100 calls. These figures cover fresh keys. Choose based on
+[what you need to retry](../docs/operations.md#batch-retries).
+
+### Mixing new keys and retries
+
+`append_keyed` now writes the eight new records in one fragment when a
+call alternates eight completed keys and eight new keys. Repeated keys
+keep their original positions.
+
+| Eight retries per call | Previous HTTP/call | Current HTTP/call | Previous p50 ms | Current p50 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Recent keys | 40 | 26 | 432.08 | 85.67 |
+| After reopening | 99 | 42 | 514.98 | 103.04 |
+
+The recent case reads eight receipts and spends 18 PUTs on the new
+records. After reopening, the writer discovers completed keys through
+eight failed conditional creates. In this order, removing them shifts
+all eight new record indices. The writer conditionally updates those
+receipts before uploading, adding eight more requests. Other input
+orders can require fewer corrections.
+
+We compared the previous per-record fallback and the optimized writer
+in three pairs of short RustFS 1.0.6 runs using
+`bash benchmarks/rustfs.sh --idempotency --quick`. Each row used five
+warm-ups and five timed calls with 1 KiB records and the latency profile.
+The recent case reuses the same eight keys. The reopened writer sees a
+different set of completed keys on every call. Replay verified the
+positions and contents outside the timer.
+
+Values are medians across runs. Request counts held in all three pairs.
+Treat latency as indicative only. One optimized call after reopening
+took 1.43 seconds, and some runs overlapped compilation.
+
+A longer run exposed occasional eviction of the eight reused keys as new
+keys filled the 256-entry history. Refreshing entries on use kept the
+recent case at 26 requests per call over 100 measured calls. That final
+run averaged 94 new records/s with recent keys and 70 after reopening.
+The reopened case averaged 42 requests per call. The all-new 16-key
+workload still used 34 requests per call.
+
+### Earlier six-request baseline
+
+The original five-run comparison used a fresh local RustFS 1.0.6 bucket
+per run. These figures predate the change and were collected separately
+from the paired measurements above.
 
 | Operation, 1 KiB | p50 ms | p95 ms | Ops/s | HTTP/op |
 | --- | ---: | ---: | ---: | ---: |
 | `append` | 15.89 | 19.85 | 63 | 2 |
 | `append_once`, new key | 27.37 | 33.03 | 35 | 6 |
 | `append_once`, completed key | 0.52 | 0.76 | 1,827 | 1 |
-
-A new keyed write reads the receipt and manifest, creates the receipt,
-uploads the fragment, publishes the manifest and marks the receipt
-complete. A retry of a pending key can require additional recovery work.
-See [retry semantics](../docs/operations.md#retry-a-write-safely).
-
-Each column shows the median of five optimized runs on loopback RustFS
-1.0.6 with the default latency profile. Each run used a fresh bucket and
-measured 100 sequential calls per row after five warm-ups. The benchmark
-runs the rows in table order, then replays all 105 keyed records to check
-their positions and payloads and to rule out duplicate appends.
-
-The request counts were identical in every run. Local timing varied.
-For example, the p50 for a new key ranged from 26.94 to 61.50 ms.
-Measure against your own store before sizing a deployment.
 
 ## Profile benchmarks
 

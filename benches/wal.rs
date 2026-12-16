@@ -130,6 +130,16 @@ struct Suite {
 }
 
 impl Suite {
+    fn rtt_ms(&self) -> Result<u16, Box<dyn std::error::Error>> {
+        let rtt_ms: u16 = std::env::var("S3WAL_BENCH_RTT_MS")
+            .unwrap_or_else(|_| "0".into())
+            .parse()?;
+        if rtt_ms != 0 && self.requests.is_none() {
+            return Err("S3WAL_BENCH_RTT_MS requires an S3 endpoint".into());
+        }
+        Ok(rtt_ms)
+    }
+
     fn storage(&self) -> Arc<s3wal::Storage> {
         Arc::new(match &self.requests {
             Some(counter) => s3wal::Storage::new(support::store_with_connector(counter.clone())),
@@ -179,6 +189,7 @@ impl Suite {
             if i == WARMUP {
                 if let Some(counter) = &self.requests {
                     counter.take();
+                    counter.delay_ns.store(0, Ordering::Relaxed);
                 }
             }
             // Allocate input records before starting the timer.
@@ -202,12 +213,17 @@ impl Suite {
             rate * payload_bytes as f64 / MIB as f64,
         );
         if let Some(counter) = &self.requests {
-            let per_op = counter.take().iter().sum::<u64>() as f64 / self.samples as f64;
+            let requests = counter.take().iter().sum::<u64>();
+            let per_op = requests as f64 / self.samples as f64;
             print!(" {per_op:>10.3}");
             if records == 0 {
                 print!(" {:>10}", "-");
             } else {
                 print!(" {:>10.4}", per_op / records as f64);
+            }
+            if counter.rtt_ms.load(Ordering::Relaxed) != 0 {
+                let added = counter.delay_ns.load(Ordering::Relaxed) as f64 / 1e6;
+                print!(" {:>10.2}", added / requests.max(1) as f64);
             }
         }
         println!();
@@ -240,14 +256,23 @@ impl Suite {
     }
 
     async fn keyed_writes(&self) -> Result<(), Error> {
-        let writer = self.open().await?;
+        let storage = self.storage();
+        let mut writer = self.open_writer(storage.clone(), "writer").await?;
         let first = LogPosition::from_offset(1);
         let count = WARMUP + self.samples;
         let keys: Vec<_> = (0..count).map(|i| format!("order-{i:08}")).collect();
         let data = payload(count, KIB);
         // Replay the same sequence of distinct keys, including warm-ups.
         // A successful retry is an operation but adds no records or bytes.
-        for (name, added) in [("append_once/new/1KiB", 1), ("append_once/retry/1KiB", 0)] {
+        for (name, added, reopen) in [
+            ("append_once/new/1KiB", 1, false),
+            ("append_once/retry/1KiB", 0, false),
+            ("append_once/reopened/1KiB", 0, true),
+        ] {
+            if reopen {
+                writer.close().await?;
+                writer = self.open_writer(storage.clone(), "reopened").await?;
+            }
             self.measure(name, added, added * KIB, |i| {
                 let writer = &writer;
                 let key = &keys[i];
@@ -269,6 +294,108 @@ impl Suite {
             assert_eq!(record.data, expected);
         }
         assert!(replay.try_next().await?.is_none(), "retry added a record");
+        writer.close().await
+    }
+
+    async fn keyed_batches(&self, independent: bool) -> Result<(), Error> {
+        const N: usize = 16;
+        let writer = self.open().await?;
+        let first = LogPosition::from_offset(1);
+        let count = WARMUP + self.samples;
+        let data = payload(count * N, KIB);
+        if independent {
+            self.measure("append_keyed/16x1KiB", N, N * KIB, |i| {
+                let writer = &writer;
+                let entries = data[i * N..(i + 1) * N]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, data)| (format!("order-{:08}", i * N + j), data.clone()))
+                    .collect();
+                async move {
+                    let positions = writer.append_keyed(entries).await?;
+                    assert_eq!(positions.len(), N);
+                    for (j, at) in positions.into_iter().enumerate() {
+                        assert_eq!(at, first + i * N + j);
+                    }
+                    Ok(())
+                }
+            })
+            .await?;
+        } else {
+            self.measure("append_many_once/16x1KiB", N, N * KIB, |i| {
+                let writer = &writer;
+                let records = data[i * N..(i + 1) * N].to_vec();
+                let key = format!("batch-{i:08}");
+                async move {
+                    let at = writer.append_many_once(&key, records).await?;
+                    assert_eq!(at, first + i * N);
+                    Ok(())
+                }
+            })
+            .await?;
+        }
+
+        let reader = writer
+            .reader(Default::default())
+            .await
+            .expect("open reader");
+        assert_eq!(reader.scan(first, Limits::UNLIMITED).await?.len(), count);
+        let mut replay = writer.replay_from(first);
+        for (i, expected) in data.into_iter().enumerate() {
+            let record = replay.try_next().await?.expect("missing batch record");
+            assert_eq!(record.position, first + i);
+            assert_eq!(record.data, expected);
+        }
+        assert!(replay.try_next().await?.is_none());
+        writer.close().await
+    }
+
+    async fn mixed_keys(&self, reopen: bool) -> Result<(), Error> {
+        const N: usize = 8;
+        let storage = self.storage();
+        let mut writer = self.open_writer(storage.clone(), "writer").await?;
+        let first = LogPosition::from_offset(1);
+        let count = WARMUP + self.samples;
+        // The reopened writer sees a different set of old keys on every call.
+        let seeded = if reopen { count * N } else { N };
+        let data = payload(seeded + count * N, KIB);
+        let entry = |j: usize| (format!("order-{j:08}"), data[j].clone());
+        writer
+            .append_keyed((0..seeded).map(entry).collect())
+            .await?;
+        let name = if reopen {
+            writer.close().await?;
+            writer = self.open_writer(storage, "reopened").await?;
+            "keyed/8new+8cold"
+        } else {
+            "keyed/8new+8recent"
+        };
+        self.measure(name, N, N * KIB, |i| {
+            let writer = &writer;
+            let old = if reopen { i * N } else { 0 };
+            let new = seeded + i * N;
+            let entries = (0..N)
+                .flat_map(|j| [entry(old + j), entry(new + j)])
+                .collect();
+            async move {
+                let positions = writer.append_keyed(entries).await?;
+                assert_eq!(positions.len(), N * 2);
+                for j in 0..N {
+                    assert_eq!(positions[2 * j], first + old + j);
+                    assert_eq!(positions[2 * j + 1], first + new + j);
+                }
+                Ok(())
+            }
+        })
+        .await?;
+
+        let mut replay = writer.replay_from(first);
+        for (i, expected) in data.into_iter().enumerate() {
+            let record = replay.try_next().await?.expect("missing mixed record");
+            assert_eq!(record.position, first + i);
+            assert_eq!(record.data, expected);
+        }
+        assert!(replay.try_next().await?.is_none());
         writer.close().await
     }
 
@@ -432,8 +559,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
     let quick = std::env::args().any(|arg| arg == "--quick");
     let contention = mode == Workload::Contention;
-    if !contention && mode != Workload::Mixed && std::env::var_os("S3WAL_BENCH_RTT_MS").is_some() {
-        return Err("S3WAL_BENCH_RTT_MS requires --contention or --mixed".into());
+    if !matches!(
+        mode,
+        Workload::Contention | Workload::Mixed | Workload::Idempotency
+    ) && std::env::var_os("S3WAL_BENCH_RTT_MS").is_some()
+    {
+        return Err("S3WAL_BENCH_RTT_MS requires --contention, --mixed or --idempotency".into());
     }
     if !contention && std::env::var_os("S3WAL_BENCH_WRITERS").is_some() {
         return Err("S3WAL_BENCH_WRITERS requires --contention".into());
@@ -534,17 +665,28 @@ async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         return Ok(());
     }
-    println!("backend={backend} samples={samples} warmup={WARMUP} batch_interval_us={interval} fragment_limit_per_s={throughput}");
+    let rtt_ms = suite.rtt_ms()?;
+    if let Some(counter) = &suite.requests {
+        counter.rtt_ms.store(rtt_ms.into(), Ordering::Relaxed);
+    }
+    println!("backend={backend} samples={samples} warmup={WARMUP} batch_interval_us={interval} fragment_limit_per_s={throughput} rtt_ms={rtt_ms}");
     print!(
         "{:<28} {:>10} {:>10} {:>12} {:>12} {:>10}",
         "workload", "p50 us", "p95 us", "ops/s", "records/s", "MiB/s"
     );
     if suite.requests.is_some() {
         print!(" {:>10} {:>10}", "HTTP/op", "HTTP/rec");
+        if rtt_ms != 0 {
+            print!(" {:>10}", "added_ms");
+        }
     }
     println!();
     suite.writes("append/1KiB", Write::Single, 1, KIB).await?;
     suite.keyed_writes().await?;
+    suite.keyed_batches(false).await?;
+    suite.keyed_batches(true).await?;
+    suite.mixed_keys(false).await?;
+    suite.mixed_keys(true).await?;
     if mode == Workload::Idempotency {
         return Ok(());
     }

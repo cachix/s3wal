@@ -20,6 +20,7 @@ The runner also uses Bash, Python 3 and curl with `--aws-sigv4` support.
 ```sh
 bash benchmarks/rustfs.sh --quick
 bash benchmarks/rustfs.sh --idempotency
+S3WAL_BENCH_RTT_MS=20 bash benchmarks/rustfs.sh --idempotency
 S3WAL_BENCH_PROFILE=throughput bash benchmarks/rustfs.sh --sustained
 ```
 
@@ -35,9 +36,19 @@ memory, run Cargo directly with `S3WAL_TEST_ENDPOINT` unset. To use an
 existing server, see [the test setup](../docs/testing.md#use-an-existing-server).
 Historical results labeled MinIO were measured before the switch to RustFS.
 
-Use `--idempotency` to run just the three 1 KiB append cases. The standard
-suite also includes these rows. A completed retry returns a position
-without writing any records, so use `ops/s` and `HTTP/op` for that row.
+Use `--idempotency` to compare ordinary 1 KiB appends, new keys, retries
+on the same writer and retries after reopening. It also measures
+[16-record batches](results.md#batching-keyed-writes) with one key per
+batch or one per record. The [mixed-key rows](results.md#mixing-new-keys-and-retries)
+alternate eight retries with eight new records. Only new records count
+toward `records/s`, `MiB/s` and `HTTP/rec`. Use `ops/s` and `HTTP/op` for
+rows that only retry completed keys. The standard suite includes these rows.
+
+To model a slower network, set `S3WAL_BENCH_RTT_MS` with `--idempotency`.
+The S3 transport waits half the requested delay before each HTTP call
+and half after it. The `added_ms` column reports the measured mean delay
+per request. Concurrent requests can overlap. The delay adds to the
+backend's own response time.
 
 The suite also measures conditional appends, a 64-record batch, 16
 concurrent appends on one writer, changed and unchanged manifest refreshes,
