@@ -27,7 +27,20 @@ whether the first request resumes, times out or is cancelled, and when
 to collect records. After each restart, the test compares positions and
 retained records with a reference log. Failures print the seed.
 
-The simulation controls request ordering in memory. The RustFS tests
+A separate test covers both batch APIs at the same four writes, before
+and after storage, with cancellation, timeout and normal completion.
+These 48 cases include a competing retry of a record whose bytes match
+another record in the batch. Another test overlaps two groups of 20 keys
+and checks every position after reopening.
+
+Mixed batches also exercise 18 interruptions during index correction,
+upload and publication. A separate race holds an individual retry's
+receipt read until the batch has changed that record's index and
+published the fragment.
+
+The suite also checks request counts for new, recent and reopened keys,
+recovery with stale manifests, and retries after a key leaves the local
+history. The simulation controls request ordering in memory. The RustFS tests
 below cover process and server failure.
 
 ## Run the S3 suite on RustFS

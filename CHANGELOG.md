@@ -10,6 +10,8 @@ uses `object_store` and has no Chroma dependencies.
   new writes with `tail` or `tail_from`.
 - Retry `append_once` with the same key and payload across writers and
   restarts. Completed receipts survive garbage collection.
+- Retry an atomic batch with `append_many_once` or group independently
+  retryable records with `append_keyed`.
 - Choose `Latency`, `Throughput` or `MultiWriter` scheduling when opening a writer.
 - Distinguish committed, durable, retryable and indeterminate outcomes.
   Reconcile indeterminate writes by operation ID before retrying.

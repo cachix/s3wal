@@ -37,6 +37,8 @@ pub struct EpochWriter<
     MP: ManifestPublisher<P> = ManifestManager,
 > {
     epoch: u64,
+    // These hashes only decide whether to try GET or conditional PUT first.
+    recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
@@ -48,6 +50,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     fn default() -> Self {
         Self {
             epoch: 0,
+            recent_keys: Default::default(),
             writer: None,
             pending: None,
         }

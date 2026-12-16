@@ -63,8 +63,10 @@ atomic creation, conditional updates with ETags, and read-after-write
 consistency.
 
 **If you retry writes**, use `log.append_once("order-42-paid", data).await?`.
-Retry with the same key and bytes to get the original position. Each key
-uses one persistent receipt and each keyed write gets its own fragment.
+Retry with the same key and bytes to get the original position. For
+[batch retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#batch-retries),
+use `append_many_once` when the whole batch must commit together or
+`append_keyed` when each record needs its own key.
 
 ## Guides
 

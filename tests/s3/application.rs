@@ -154,3 +154,146 @@ async fn damaged_receipt_cannot_authorize_another_append() -> Result<(), Error> 
     assert_eq!(replay.try_collect::<Vec<_>>().await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn atomic_batch_retries_check_boundaries_and_keep_the_first_position() -> Result<(), Error> {
+    let store = support::store();
+    let writer = open(store.clone(), "group").await?;
+    assert!(matches!(
+        writer.append_many_once("group", vec![]).await,
+        Err(Error::EmptyBatch)
+    ));
+    let batch = vec![b"ab".to_vec(), b"c".to_vec(), vec![]];
+    let first = writer.append_many_once("group", batch.clone()).await?;
+    let reader = writer.reader(Default::default()).await.unwrap();
+    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].limit, first + 3u64);
+    assert_eq!(writer.append(vec![42]).await?, first + 3u64);
+    writer.close().await?;
+    let reopened = open(store.clone(), "group").await?;
+    assert_eq!(
+        reopened.append_many_once("group", batch.clone()).await?,
+        first
+    );
+    for different in [
+        vec![b"a".to_vec(), b"bc".to_vec(), vec![]],
+        vec![b"abc".to_vec()],
+        vec![b"c".to_vec(), b"ab".to_vec(), vec![]],
+        vec![b"ab".to_vec(), b"c".to_vec()],
+    ] {
+        assert!(matches!(
+            reopened.append_many_once("group", different).await,
+            Err(Error::IdempotencyConflict)
+        ));
+    }
+    let one = reopened.append_once("solo", vec![99]).await?;
+    assert_eq!(
+        reopened.append_many_once("solo", vec![vec![99]]).await?,
+        one
+    );
+    reader
+        .update_intrinsic_cursor(first + 3u64, 42, "reader", false)
+        .await?;
+    reopened.garbage_collect(&Default::default(), None).await?;
+    assert_eq!(reopened.append_many_once("group", batch).await?, first);
+    assert_eq!(reader.next_write_timestamp().await?, first + 5u64);
+    Ok(())
+}
+
+#[tokio::test]
+async fn individual_keys_share_a_fragment_and_can_be_retried_in_any_order() -> Result<(), Error> {
+    let store = support::store();
+    let log = open(store.clone(), "many").await?;
+    assert!(matches!(
+        log.append_keyed::<&str>(vec![]).await,
+        Err(Error::EmptyBatch)
+    ));
+    assert!(matches!(
+        log.append_keyed(vec![("a", vec![1]), ("", vec![1])]).await,
+        Err(Error::EmptyIdempotencyKey)
+    ));
+    assert!(matches!(
+        log.append_keyed(vec![("x", vec![1]), ("x", vec![2])]).await,
+        Err(Error::IdempotencyConflict)
+    ));
+    let entries: Vec<_> = (0..20).map(|i| (format!("key-{i}"), vec![i % 3])).collect();
+    let positions = log.append_keyed(entries.clone()).await?;
+    let first = LogPosition::from_offset(1);
+    assert_eq!(
+        positions,
+        (0..20usize).map(|i| first + i).collect::<Vec<_>>()
+    );
+    let reader = log.reader(Default::default()).await.unwrap();
+    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].limit, first + entries.len());
+    log.close().await?;
+    let reopened = open(store.clone(), "many").await?;
+    for (i, (key, data)) in entries.iter().enumerate().rev() {
+        assert_eq!(reopened.append_once(key, data.clone()).await?, positions[i]);
+    }
+    assert!(matches!(
+        reopened.append_once("key-5", vec![42]).await,
+        Err(Error::IdempotencyConflict)
+    ));
+    let mixed = reopened
+        .append_keyed(vec![
+            ("key-8", vec![2]),
+            ("new", vec![42]),
+            ("key-8", vec![2]),
+        ])
+        .await?;
+    assert_eq!(mixed, [positions[8], first + 20u64, positions[8]]);
+    let replay = reopened.replay_from(first).try_collect::<Vec<_>>().await?;
+    assert_eq!(replay.len(), 21);
+    for (i, (_, data)) in entries.iter().enumerate() {
+        assert_eq!(replay[i].data, *data);
+    }
+    reader
+        .update_intrinsic_cursor(first + 20u64, 42, "reader", false)
+        .await?;
+    reopened.garbage_collect(&Default::default(), None).await?;
+    let fresh = open(store, "many").await?;
+    assert_eq!(fresh.append_keyed(entries).await?, positions);
+    assert_eq!(reader.next_write_timestamp().await?, first + 21u64);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_retries_after_reopen_share_one_new_fragment_across_claim_chunks() -> Result<(), Error>
+{
+    let store = support::store();
+    let writer = open(store.clone(), "mixed").await?;
+    let old: Vec<_> = (0..20u8).map(|i| (format!("old-{i}"), vec![i])).collect();
+    let original = writer.append_keyed(old.clone()).await?;
+    writer.close().await?;
+
+    let reopened = open(store.clone(), "mixed").await?;
+    let first = LogPosition::from_offset(1);
+    let mut entries = Vec::new();
+    let mut expected = Vec::new();
+    for (i, entry) in old.into_iter().enumerate() {
+        let fresh = (format!("new-{i}"), entry.1.clone());
+        entries.extend([entry, fresh.clone(), fresh]);
+        expected.extend([original[i], first + 20usize + i, first + 20usize + i]);
+    }
+    assert_eq!(reopened.append_keyed(entries.clone()).await?, expected);
+    let reader = reopened.reader(Default::default()).await.unwrap();
+    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    assert_eq!(fragments.len(), 2);
+    assert_eq!(fragments[1].start, first + 20usize);
+    assert_eq!(fragments[1].limit, first + 40usize);
+    reopened.close().await?;
+
+    let retry = open(store, "mixed").await?;
+    entries.reverse();
+    expected.reverse();
+    assert_eq!(retry.append_keyed(entries).await?, expected);
+    let replay = retry.replay_from(first).try_collect::<Vec<_>>().await?;
+    assert_eq!(replay.len(), 40);
+    for (i, record) in replay.iter().enumerate() {
+        assert_eq!(record.data, vec![(i % 20) as u8]);
+    }
+    Ok(())
+}

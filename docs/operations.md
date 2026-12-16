@@ -120,7 +120,7 @@ log prefix. A different payload returns `Error::IdempotencyConflict`.
 Empty keys are rejected. A key protects one append. Consumers still need
 to checkpoint their own side effects.
 
-Each new key costs a dedicated fragment and a small receipt stored under
+Each new key uses a small persistent receipt stored under
 `idempotency/v1/<SHA-256 of key>`. The writer creates the receipt
 conditionally before uploading, then updates it by ETag after publication.
 A pending receipt fixes the payload digest, position, sequence number,
@@ -129,13 +129,74 @@ move to another slot only after verifying that a different fragment was
 published at the reserved position. Ordinary appends keep their usual
 batching and make no receipt requests.
 
+An active `Latency` or `Throughput` writer normally uses four conditional
+PUTs for a new key. It tries to create the receipt directly and uses the
+last stable manifest's ETag for publication. After a second of inactivity
+it reads a fresh manifest before claiming a key. Choose `MultiWriter`
+for independent writers sharing a log. This profile always refreshes
+the manifest before a claim, at the cost of one additional GET.
+
+The writer remembers up to 256 recent key hashes to decide whether to read
+the receipt first. Each retry refreshes the key's place in that history.
+The stored receipt always determines the result. A recent completed key
+takes one GET. After reopening or eviction, a retry
+usually tries to create the receipt first, then reads it on conflict.
+See the [request counts](../benchmarks/results.md#idempotent-writes).
+
 Completed receipts live until the log is destroyed. Even if GC has removed
 the record, a retry returns its original position. If GC overtakes a
 pending receipt, `Error::IdempotencyExpired` means the outcome can no
-longer be verified. Reconcile with application state before proceeding.
-Keep data long enough to finish outstanding retries. Exclude receipts
+longer be verified. This can happen on a first attempt if the cached tail
+has already been collected. Reconcile with application state before
+proceeding. Keep data long enough to finish outstanding retries. Exclude receipts
 from bucket expiration rules and keep them intact when restoring a log.
 Copying records to a different prefix starts a new key namespace.
+
+### Batch retries
+
+Use **`append_many_once`** when you can retry the entire batch together.
+The records commit atomically in one fragment. The returned position is
+the first record's position. Save the original order and record boundaries
+for retries. Changing either causes `Error::IdempotencyConflict`. A batch
+of one can also be retried with `append_once`.
+
+```rust
+let records = vec![b"debit 42".to_vec(), b"credit 57".to_vec()];
+let first = log.append_many_once("transfer-8", records).await?;
+```
+
+Use **`append_keyed`** when each operation already has its own key.
+It returns one position per input in input order. Retry any subset, in
+any order, or retry a single record with `append_once`.
+
+```rust
+let positions = log.append_keyed(vec![
+    ("order-42", b"paid".to_vec()),
+    ("order-57", b"sent".to_vec()),
+]).await?;
+assert_eq!(log.append_once("order-57", b"sent".to_vec()).await?, positions[1]);
+```
+
+Independent keys can **partially succeed**. After a timeout, retry with
+the same keys and bytes. Even a failed call can reserve keys.
+
+You can mix retries and new keys in one call. Completed keys return their
+original positions. The writer normally puts the distinct new records
+in one fragment in order of first appearance. Pending receipts or
+competing writers can split that fragment. Always use the returned
+positions, which may have gaps or appear out of order. Repeating an
+identical pair returns the same position twice. Conflicting uses of a
+key within one call are rejected before writing. Both APIs reject empty
+batches.
+
+For an active, uncontended writer, one batch key takes four PUTs. With
+`n` fresh independent keys, the writer claims each key, publishes one
+fragment and its manifest, then completes each receipt. That takes
+`2n + 2` PUTs. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
+
+Upgrade all writers before using `append_keyed`. A pending receipt can
+refer to a shared upload and a record index. Older writers reject these
+receipts. Completed receipts and the fragment format are unchanged.
 
 ## Append outcomes
 

@@ -269,6 +269,32 @@ impl ManifestManager {
         })
     }
 
+    /// Reuse a recently active writer's stable manifest and ETag, never
+    /// its reservations or pending GC. An idle handle may have fallen
+    /// behind retention. This age check is only an optimization. The
+    /// conditional writes still decide whether the slot can be published.
+    pub(crate) fn fork_for_append(&self) -> Option<Self> {
+        let staging = {
+            let current = self.staging.lock().unwrap();
+            if current.tearing_down || current.last_batch.elapsed() >= Duration::from_secs(1) {
+                return None;
+            }
+            Staging::new(current.stable.clone()).ok()?
+        };
+        Some(Self {
+            refresh_before_recovery: self.refresh_before_recovery,
+            throttle: self.throttle,
+            snapshot: self.snapshot,
+            storage: Arc::clone(&self.storage),
+            prefix: self.prefix.clone(),
+            writer: self.writer.clone(),
+            staging: Mutex::new(staging),
+            do_work_mutex: tokio::sync::Mutex::new(()),
+            mark_dirty: Arc::clone(&self.mark_dirty),
+            snapshot_cache: Arc::clone(&self.snapshot_cache),
+        })
+    }
+
     /// Recheck a possible orphan before publishing it. A concurrent writer
     /// may have advanced the manifest while we were reading the fragment.
     async fn find_orphan(&mut self) -> Result<Option<Fragment>, Error> {
@@ -837,6 +863,27 @@ mod tests {
     use crate::*;
 
     use super::*;
+
+    #[tokio::test]
+    async fn idle_manifest_is_not_used_for_a_new_claim() {
+        let storage = Arc::new(Storage::in_memory());
+        let (_, factory) = create_s3_factories(
+            Default::default(),
+            Default::default(),
+            storage,
+            "log".into(),
+            "test".into(),
+            Arc::new(()),
+            Arc::new(()),
+        );
+        factory
+            .init_manifest(&Manifest::new_empty("test"))
+            .await
+            .unwrap();
+        let manager = factory.open_publisher().await.unwrap();
+        manager.staging.lock().unwrap().last_batch -= Duration::from_secs(2);
+        assert!(manager.fork_for_append().is_none());
+    }
 
     #[tokio::test]
     async fn test_manager_staging() {

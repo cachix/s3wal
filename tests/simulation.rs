@@ -1,5 +1,6 @@
 //! Deterministic I/O interleavings against the real writer, reader and GC.
 //! S3WAL_SEED=42 cargo test --test simulation -- --nocapture
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::{stream::BoxStream, TryStreamExt};
@@ -30,12 +31,22 @@ impl Cut {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Request {
+    Get,
+    Put(Write),
+}
+
 #[derive(Debug, Default)]
 struct Network {
     disk: InMemory,
+    requests: Mutex<Vec<Request>>,
     cut: Mutex<Option<Cut>>,
     paused: Notify,
     resume: Notify,
+    pause_receipt: AtomicBool,
+    receipt_read: Notify,
+    release_receipt: Notify,
 }
 
 impl std::fmt::Display for Network {
@@ -65,6 +76,7 @@ impl ObjectStore for Network {
         } else {
             return self.disk.put_opts(path, payload, opts).await;
         };
+        self.requests.lock().unwrap().push(Request::Put(write));
         let cut = {
             let mut scheduled = self.cut.lock().unwrap();
             scheduled.take_if(|cut| cut.write == write)
@@ -93,7 +105,15 @@ impl ObjectStore for Network {
     }
 
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
-        self.disk.get_opts(path, opts).await
+        self.requests.lock().unwrap().push(Request::Get);
+        let result = self.disk.get_opts(path, opts).await?;
+        if path.as_ref().contains("/idempotency/")
+            && self.pause_receipt.swap(false, Ordering::Relaxed)
+        {
+            self.receipt_read.notify_one();
+            self.release_receipt.notified().await;
+        }
+        Ok(result)
     }
     async fn put_multipart_opts(
         &self,
@@ -328,4 +348,508 @@ async fn delayed_create_after_collection_cannot_resurrect_a_slot() {
             }
         ]
     );
+}
+
+#[tokio::test]
+async fn uncontended_claims_need_four_puts_and_recent_retries_only_read() {
+    use Request::{Get, Put};
+    use Write::{Claim, Commit, Fragment, Manifest};
+    let store = Arc::new(Network::default());
+    let take = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let writer = open(store.clone(), "log").await.unwrap();
+    take();
+    for i in 1..=3 {
+        let key = format!("order-{i}");
+        let at = writer.append_once(&key, vec![i as u8]).await.unwrap();
+        assert_eq!(at, pos(i));
+        assert_eq!(
+            take(),
+            [Put(Claim), Put(Fragment), Put(Manifest), Put(Commit)]
+        );
+        assert_eq!(writer.append_once(&key, vec![i as u8]).await.unwrap(), at);
+        assert_eq!(take(), [Get]);
+    }
+    writer.close().await.unwrap();
+    let reopened = open(store.clone(), "log").await.unwrap();
+    take();
+    assert_eq!(
+        reopened.append_once("order-1", vec![1]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(take(), [Put(Claim), Get]);
+    assert!(matches!(
+        reopened.append_once("order-1", vec![4]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(take(), [Get]);
+    assert_eq!(reopened.append_once("next", vec![4]).await.unwrap(), pos(4));
+    assert_eq!(
+        take(),
+        [Put(Claim), Put(Fragment), Put(Manifest), Put(Commit)]
+    );
+}
+
+#[tokio::test]
+async fn stale_view_reconciles_with_published_batch_and_refreshes_for_next_key() {
+    let store = Arc::new(Network::default());
+    let stale = open(store.clone(), "log").await.unwrap();
+    let other = open(store.clone(), "log").await.unwrap();
+    other.append_many(vec![vec![42], vec![7]]).await.unwrap();
+    assert_eq!(stale.append_once("fresh", vec![42]).await.unwrap(), pos(3));
+    store.requests.lock().unwrap().clear();
+    assert_eq!(stale.append_once("other", vec![8]).await.unwrap(), pos(4));
+    assert_eq!(store.requests.lock().unwrap().len(), 4);
+    let records = stale
+        .replay_from(pos(1))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        records.into_iter().map(|r| r.data).collect::<Vec<_>>(),
+        [vec![42], vec![7], vec![42], vec![8]]
+    );
+}
+
+#[tokio::test]
+async fn stale_view_after_gc_fails_closed_and_refreshes_the_writer() {
+    let store = Arc::new(Network::default());
+    let stale = open(store.clone(), "log").await.unwrap();
+    let other = open(store.clone(), "log").await.unwrap();
+    other.append(vec![42]).await.unwrap();
+    other.append(vec![7]).await.unwrap();
+    collect(&other, 2).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            stale.append_once("late", vec![42]).await,
+            Err(s3wal::Error::IdempotencyExpired)
+        ));
+    }
+    assert_eq!(stale.append_once("other", vec![8]).await.unwrap(), pos(3));
+    assert_eq!(other.cleanup_retired_fragments().await.unwrap(), 1);
+    let records = stale
+        .replay_from(pos(2))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        records.into_iter().map(|r| r.data).collect::<Vec<_>>(),
+        [vec![7], vec![8]]
+    );
+}
+
+#[tokio::test]
+async fn multi_writer_refreshes_before_claiming_a_key_after_gc() {
+    let store = Arc::new(Network::default());
+    let writer =
+        s3wal::open_with_profile(store.clone(), "log", "peer", s3wal::Profile::MultiWriter)
+            .await
+            .unwrap();
+    let other = open(store.clone(), "log").await.unwrap();
+    other.append(vec![42]).await.unwrap();
+    other.append(vec![7]).await.unwrap();
+    collect(&other, 2).await;
+    store.requests.lock().unwrap().clear();
+    assert_eq!(writer.append_once("new", vec![42]).await.unwrap(), pos(3));
+    use Request::{Get, Put};
+    use Write::{Claim, Commit, Fragment, Manifest};
+    assert_eq!(
+        *store.requests.lock().unwrap(),
+        [Get, Put(Claim), Put(Fragment), Put(Manifest), Put(Commit)]
+    );
+    assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn evicted_key_still_uses_the_durable_receipt() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    for i in 0..257 {
+        writer.append_once(&i.to_string(), vec![1]).await.unwrap();
+        store.requests.lock().unwrap().clear();
+    }
+    assert_eq!(writer.append_once("0", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(
+        *store.requests.lock().unwrap(),
+        [Request::Put(Write::Claim), Request::Get]
+    );
+}
+
+#[tokio::test]
+async fn atomic_and_independent_batches_have_distinct_request_costs() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let take = || std::mem::take(&mut *store.requests.lock().unwrap());
+    take();
+    let data: Vec<_> = (0..16).map(|i| vec![i]).collect();
+    assert_eq!(
+        writer
+            .append_many_once("batch", data.clone())
+            .await
+            .unwrap(),
+        pos(1)
+    );
+    use Request::Put;
+    use Write::{Claim, Commit, Fragment, Manifest};
+    assert_eq!(
+        take(),
+        [Put(Claim), Put(Fragment), Put(Manifest), Put(Commit)]
+    );
+    let entries: Vec<_> = data
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| (format!("{i}"), d))
+        .collect();
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    assert_eq!(positions, (17..33).map(pos).collect::<Vec<_>>());
+    let ops = take();
+    assert_eq!(ops.len(), 34);
+    assert!(ops[..16].iter().all(|op| *op == Put(Claim)));
+    assert_eq!(ops[16..18], [Put(Fragment), Put(Manifest)]);
+    assert!(ops[18..].iter().all(|op| *op == Put(Commit)));
+    assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(take().len(), 16);
+}
+
+#[tokio::test]
+async fn interrupt_every_stage_of_atomic_and_independent_batches() {
+    for write in [
+        Write::Claim,
+        Write::Fragment,
+        Write::Manifest,
+        Write::Commit,
+    ] {
+        for after in [false, true] {
+            for (crash, timeout) in [(false, false), (true, false), (false, true)] {
+                for atomic in [false, true] {
+                    let cut = Cut {
+                        write,
+                        after,
+                        timeout,
+                    };
+                    exercise_batch_race(cut, crash, atomic).await;
+                }
+            }
+        }
+    }
+}
+
+async fn exercise_batch_race(cut: Cut, crash: bool, atomic: bool) {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let entries = vec![("a", vec![1]), ("b", vec![1]), ("c", vec![2])];
+    let data = vec![vec![1], vec![1], vec![2]];
+    *store.cut.lock().unwrap() = Some(cut);
+    let mut delayed = Box::pin(async {
+        if atomic {
+            let at = writer.append_many_once("batch", data.clone()).await?;
+            Ok(vec![at, at + 1u64, at + 2u64])
+        } else {
+            writer.append_keyed(entries.clone()).await
+        }
+    });
+    tokio::select! {
+        result = &mut delayed => panic!("missed cut {cut:?}: {result:?}"),
+        _ = store.paused.notified() => {}
+    }
+    let other = open(store.clone(), "log").await.unwrap();
+    let b = if atomic {
+        other.append_many_once("batch", data.clone()).await.unwrap() + 1u64
+    } else {
+        other.append_once("b", vec![1]).await.unwrap()
+    };
+    assert_eq!(
+        b,
+        if atomic || cut.uploaded() {
+            pos(2)
+        } else {
+            pos(1)
+        }
+    );
+    let observed = if crash {
+        drop(delayed);
+        None
+    } else {
+        store.resume.notify_one();
+        match delayed.await {
+            Ok(positions) => Some(positions),
+            Err(s3wal::Error::StorageError(_)) if cut.timeout => None,
+            Err(err) => panic!("atomic={atomic} {cut:?}: {err:?}"),
+        }
+    };
+    drop(writer);
+    drop(other);
+    let recovered = open(store, "log").await.unwrap();
+    let positions = if atomic {
+        let start = recovered
+            .append_many_once("batch", data.clone())
+            .await
+            .unwrap();
+        vec![start, start + 1u64, start + 2u64]
+    } else {
+        recovered.append_keyed(entries.clone()).await.unwrap()
+    };
+    assert_eq!(positions[1], b);
+    if let Some(observed) = observed {
+        assert_eq!(observed, positions);
+    }
+    let mut sorted = positions.clone();
+    sorted.sort();
+    assert_eq!(sorted, [pos(1), pos(2), pos(3)]);
+    let replay = recovered
+        .replay_from(pos(1))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 3);
+    for (i, (key, bytes)) in entries.into_iter().enumerate() {
+        let at = positions[i];
+        assert_eq!(replay[(at.offset() - 1) as usize].data, bytes);
+        if !atomic {
+            assert_eq!(recovered.append_once(key, bytes).await.unwrap(), at);
+        }
+    }
+    assert_eq!(recovered.append(vec![99]).await.unwrap(), pos(4));
+}
+
+#[tokio::test]
+async fn overlapping_groups_resolve_partial_claims_after_restart() {
+    let store = Arc::new(Network::default());
+    let left = open(store.clone(), "log").await.unwrap();
+    let right = open(store.clone(), "log").await.unwrap();
+    let group = |start: u8| {
+        (start..start + 20)
+            .map(|i| (format!("key-{i}"), vec![i]))
+            .collect::<Vec<_>>()
+    };
+    // Pause after the first group owns all 20 claims. The other group
+    // encounters a mix of existing and new claims in its first 16 PUTs.
+    *store.cut.lock().unwrap() = Some(Cut {
+        write: Write::Fragment,
+        after: false,
+        timeout: false,
+    });
+    let mut a = tokio::spawn(async move { left.append_keyed(group(0)).await.unwrap() });
+    tokio::select! {
+        result = &mut a => panic!("missed fragment upload: {result:?}"),
+        _ = store.paused.notified() => {}
+    }
+    let b = right.append_keyed(group(10)).await.unwrap();
+    store.resume.notify_one();
+    let a = a.await.unwrap();
+    drop(right);
+    assert_eq!(a[10..], b[..10]);
+    let reopened = open(store, "log").await.unwrap();
+    let replay = reopened
+        .replay_from(pos(1))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 30);
+    for (i, at) in a.iter().chain(&b[10..]).enumerate() {
+        assert_eq!(replay[(at.offset() - 1) as usize].data, vec![i as u8]);
+    }
+}
+
+#[tokio::test]
+async fn collection_expires_only_unresolved_members_of_a_shared_fragment() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    *store.cut.lock().unwrap() = Some(Cut {
+        write: Write::Manifest,
+        after: true,
+        timeout: false,
+    });
+    let entries = vec![("pending", vec![42]), ("resolved", vec![42])];
+    let mut delayed = Box::pin(writer.append_keyed(entries));
+    tokio::select! {
+        result = &mut delayed => panic!("missed manifest publication: {result:?}"),
+        _ = store.paused.notified() => {}
+    }
+    drop(delayed);
+    drop(writer);
+    let peer = open(store.clone(), "log").await.unwrap();
+    assert_eq!(
+        peer.append_once("resolved", vec![42]).await.unwrap(),
+        pos(2)
+    );
+    assert_eq!(peer.append(vec![3]).await.unwrap(), pos(3));
+    collect(&peer, 3).await;
+    drop(peer);
+    let reopened = open(store, "log").await.unwrap();
+    assert_eq!(
+        reopened.append_once("resolved", vec![42]).await.unwrap(),
+        pos(2)
+    );
+    assert!(matches!(
+        reopened.append_once("pending", vec![42]).await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+    assert_eq!(reopened.append(vec![4]).await.unwrap(), pos(4));
+}
+
+#[tokio::test]
+async fn mixed_batches_only_publish_fresh_distinct_keys() {
+    use Request::{Get, Put};
+    use Write::{Claim, Commit, Fragment, Manifest};
+    for reopen in [false, true] {
+        let store = Arc::new(Network::default());
+        let mut writer = open(store.clone(), "log").await.unwrap();
+        let old: Vec<_> = (0..8).map(|i| (format!("old-{i}"), vec![i])).collect();
+        writer.append_keyed(old.clone()).await.unwrap();
+        if reopen {
+            drop(writer);
+            writer = open(store.clone(), "log").await.unwrap();
+        }
+        let mut mixed = Vec::new();
+        let mut expected = Vec::new();
+        for (i, entry) in old.iter().enumerate() {
+            mixed.push(entry.clone());
+            mixed.push((format!("new-{i}"), vec![i as u8]));
+            expected.extend([pos(i + 1), pos(i + 9)]);
+        }
+        mixed.extend_from_within(0..4);
+        expected.extend_from_within(0..4);
+        let take = || std::mem::take(&mut *store.requests.lock().unwrap());
+        take();
+        assert_eq!(writer.append_keyed(mixed.clone()).await.unwrap(), expected);
+        let ops = take();
+        let count = |op| ops.iter().filter(|o| **o == op).count();
+        assert_eq!(count(Get), 8);
+        assert_eq!(count(Put(Claim)), if reopen { 16 } else { 8 });
+        // After reopening, each new key follows an unexpected existing key.
+        // Each shifted index must be persisted before the fragment PUT.
+        assert_eq!(count(Put(Commit)), if reopen { 16 } else { 8 });
+        assert_eq!(count(Put(Fragment)), 1);
+        assert_eq!(count(Put(Manifest)), 1);
+        assert_eq!(ops.len(), if reopen { 42 } else { 26 });
+
+        assert_eq!(writer.append_keyed(mixed).await.unwrap(), expected);
+        let reads = take();
+        assert_eq!(reads.len(), 16);
+        assert!(reads.iter().all(|op| *op == Get));
+        assert!(matches!(
+            writer
+                .append_keyed(vec![("new-0", vec![99]), ("free", vec![4])])
+                .await,
+            Err(s3wal::Error::IdempotencyConflict)
+        ));
+        assert_eq!(take(), [Get]);
+        assert_eq!(writer.append_once("free", vec![5]).await.unwrap(), pos(17));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_mixed_batch_preserves_shifted_indices() {
+    // The first conditional receipt update (Commit) in this cold batch
+    // corrects a member index, before there is any group upload.
+    for write in [Write::Commit, Write::Fragment, Write::Manifest] {
+        for after in [false, true] {
+            for (crash, timeout) in [(true, false), (false, false), (false, true)] {
+                let store = Arc::new(Network::default());
+                let seed = open(store.clone(), "log").await.unwrap();
+                seed.append_once("old", vec![7]).await.unwrap();
+                drop(seed);
+                let writer = open(store.clone(), "log").await.unwrap();
+                let entries = vec![
+                    ("old", vec![7]),
+                    ("a", vec![7]),
+                    ("b", vec![7]),
+                    ("a", vec![7]),
+                ];
+                let cut = Cut {
+                    write,
+                    after,
+                    timeout,
+                };
+                *store.cut.lock().unwrap() = Some(cut);
+                let mut delayed = Box::pin(writer.append_keyed(entries.clone()));
+                tokio::select! {
+                    result = &mut delayed => panic!("missed cut {cut:?}: {result:?}"),
+                    _ = store.paused.notified() => {}
+                }
+                let peer = open(store.clone(), "log").await.unwrap();
+                // Race the same member during index correction. After upload,
+                // retry the second member to check its nonzero compacted index.
+                let key = if write == Write::Commit { "a" } else { "b" };
+                let observed = peer.append_once(key, vec![7]).await.unwrap();
+                let uploaded = write == Write::Manifest || (write == Write::Fragment && after);
+                let (a, b) = if uploaded || key == "a" {
+                    (pos(2), pos(3))
+                } else {
+                    (pos(3), pos(2))
+                };
+                assert_eq!(observed, if key == "a" { a } else { b }, "{cut:?}");
+                let expected = [pos(1), a, b, a];
+                if crash {
+                    drop(delayed);
+                } else {
+                    store.resume.notify_one();
+                    match delayed.await {
+                        Ok(positions) => assert_eq!(positions, expected, "{cut:?}"),
+                        Err(s3wal::Error::StorageError(_)) if timeout => {}
+                        Err(e) => panic!("{cut:?}: {e:?}"),
+                    }
+                }
+                drop(writer);
+                drop(peer);
+                let log = open(store, "log").await.unwrap();
+                assert_eq!(
+                    log.append_keyed(entries).await.unwrap(),
+                    expected,
+                    "{cut:?}"
+                );
+                assert_eq!(log.append_once("a", vec![7]).await.unwrap(), a);
+                assert_eq!(log.append(vec![9]).await.unwrap(), pos(4));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn individual_retry_can_hold_a_provisional_index_across_publication() {
+    let store = Arc::new(Network::default());
+    let seed = open(store.clone(), "log").await.unwrap();
+    seed.append_once("old", vec![1]).await.unwrap();
+    drop(seed);
+    let writer = open(store.clone(), "log").await.unwrap();
+    let peer = open(store.clone(), "log").await.unwrap();
+    *store.cut.lock().unwrap() = Some(Cut {
+        write: Write::Commit,
+        after: false,
+        timeout: false,
+    });
+    let mut batch = Box::pin(writer.append_keyed(vec![("old", vec![1]), ("new", vec![2])]));
+    tokio::select! {
+        result = &mut batch => panic!("missed index correction: {result:?}"),
+        _ = store.paused.notified() => {}
+    }
+    // Hold the original receipt (index 1) while the writer corrects it to
+    // index 0 and publishes a one-record fragment.
+    store.pause_receipt.store(true, Ordering::Relaxed);
+    let mut retry = Box::pin(peer.append_once("new", vec![2]));
+    tokio::select! {
+        result = &mut retry => panic!("missed receipt read: {result:?}"),
+        _ = store.receipt_read.notified() => {}
+    }
+    store.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(1), pos(2)]);
+    store.release_receipt.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(2));
+    assert_eq!(writer.append(vec![3]).await.unwrap(), pos(3));
+}
+
+#[tokio::test]
+async fn frequent_retries_stay_recent_as_new_keys_arrive() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    writer.append_once("hot", vec![42]).await.unwrap();
+    // Insert more than the history's 256 keys while reusing one in every batch.
+    for i in 0..34 {
+        let mut entries = vec![("hot".to_owned(), vec![42])];
+        entries.extend((0..8).map(|j| (format!("{i}-{j}"), vec![j])));
+        store.requests.lock().unwrap().clear();
+        let positions = writer.append_keyed(entries).await.unwrap();
+        assert_eq!(positions[0], pos(1));
+        assert_eq!(store.requests.lock().unwrap().len(), 19, "batch {i}");
+    }
 }

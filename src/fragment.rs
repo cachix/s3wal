@@ -40,7 +40,7 @@ pub(crate) fn encode(
 
 pub(crate) fn encode_with_id(
     start: LogPosition,
-    messages: &[Vec<u8>],
+    messages: &[impl AsRef<[u8]>],
     timestamp: u64,
     upload_id: [u8; 16],
 ) -> Result<(Vec<u8>, Setsum), Error> {
@@ -53,8 +53,9 @@ pub(crate) fn encode_with_id(
         .offset()
         .checked_add(u64::from(count))
         .ok_or(Error::LogFull)?;
-    let mut buffer =
-        Vec::with_capacity(HEADER_SIZE + 4 + messages.iter().map(|m| m.len() + 4).sum::<usize>());
+    let mut buffer = Vec::with_capacity(
+        HEADER_SIZE + 4 + messages.iter().map(|m| m.as_ref().len() + 4).sum::<usize>(),
+    );
     buffer.extend_from_slice(MAGIC);
     buffer.extend_from_slice(&upload_id);
     buffer.put_u64(start.offset());
@@ -62,6 +63,7 @@ pub(crate) fn encode_with_id(
     buffer.put_u32(count);
     let mut sum = Setsum::default();
     for (index, body) in messages.iter().enumerate() {
+        let body = body.as_ref();
         let size =
             u32::try_from(body.len()).map_err(|_| Error::Overflow("record length".into()))?;
         buffer.put_u32(size);
@@ -73,6 +75,7 @@ pub(crate) fn encode_with_id(
 }
 
 pub(crate) struct Decoded {
+    pub upload_id: [u8; 16],
     pub records: Vec<(LogPosition, Vec<u8>)>,
     pub timestamp: u64,
     pub setsum: Setsum,
@@ -92,7 +95,9 @@ pub(crate) fn decode(
     if crc32fast::hash(data) != trailer.get_u32() {
         return Err(Error::CorruptFragment("CRC32 mismatch".into()));
     }
-    data.advance(MAGIC.len() + 16);
+    data.advance(MAGIC.len());
+    let mut upload_id = [0; 16];
+    data.copy_to_slice(&mut upload_id);
     let start = LogPosition::from_offset(data.get_u64());
     let timestamp = data.get_u64();
     let count = data.get_u32() as usize;
@@ -125,6 +130,7 @@ pub(crate) fn decode(
         return Err(Error::CorruptFragment("trailing bytes".into()));
     }
     Ok(Decoded {
+        upload_id,
         records,
         timestamp,
         setsum,

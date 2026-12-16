@@ -73,8 +73,9 @@ pub async fn open_or_initialize(
     open_with_profile(store, prefix, writer, Profile::Latency).await
 }
 
-/// Open or initialize a log with a writer profile. Profiles affect scheduling
-/// only. All profiles use the same storage format and durability checks.
+/// Open or initialize a log with a writer profile. MultiWriter refreshes the
+/// manifest before claiming new keys. All profiles use the same storage
+/// format and durability checks.
 pub async fn open_with_profile(
     store: Arc<dyn object_store::ObjectStore>,
     prefix: &str,
@@ -595,6 +596,7 @@ pub enum Profile {
     /// for returning producers when multiple append calls were active.
     Throughput,
     /// Periodically let competing writers catch up after a burst of writes.
+    /// Refresh the manifest before claiming an idempotency key.
     MultiWriter,
 }
 
