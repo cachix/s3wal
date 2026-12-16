@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::future::try_join_all;
+use futures::{future::try_join_all, TryStreamExt};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
@@ -239,6 +239,39 @@ impl Suite {
         writer.close().await
     }
 
+    async fn keyed_writes(&self) -> Result<(), Error> {
+        let writer = self.open().await?;
+        let first = LogPosition::from_offset(1);
+        let count = WARMUP + self.samples;
+        let keys: Vec<_> = (0..count).map(|i| format!("order-{i:08}")).collect();
+        let data = payload(count, KIB);
+        // Replay the same sequence of distinct keys, including warm-ups.
+        // A successful retry is an operation but adds no records or bytes.
+        for (name, added) in [("append_once/new/1KiB", 1), ("append_once/retry/1KiB", 0)] {
+            self.measure(name, added, added * KIB, |i| {
+                let writer = &writer;
+                let key = &keys[i];
+                let record = data[i].clone();
+                async move {
+                    assert_eq!(writer.append_once(key, record).await?, first + i);
+                    Ok(())
+                }
+            })
+            .await?;
+        }
+
+        // Check the published log outside the timed region. Returning the
+        // original positions would not, by itself, rule out duplicate writes.
+        let mut replay = writer.replay_from(first);
+        for (i, expected) in data.into_iter().enumerate() {
+            let record = replay.try_next().await?.expect("missing keyed record");
+            assert_eq!(record.position, first + i);
+            assert_eq!(record.data, expected);
+        }
+        assert!(replay.try_next().await?.is_none(), "retry added a record");
+        writer.close().await
+    }
+
     async fn reads(&self) -> Result<(), Error> {
         const FRAGMENTS: usize = 16;
         const BATCH: usize = 64;
@@ -358,6 +391,7 @@ const PRODUCER_WORKERS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workload {
     Standard,
+    Idempotency,
     Cleanup,
     Contention,
     Sustained,
@@ -370,6 +404,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let mut modes = std::env::args().filter_map(|arg| match arg.as_str() {
+        "--idempotency" => Some(Workload::Idempotency),
         "--cleanup" => Some(Workload::Cleanup),
         "--contention" => Some(Workload::Contention),
         "--sustained" => Some(Workload::Sustained),
@@ -378,7 +413,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mode = modes.next().unwrap_or(Workload::Standard);
     if modes.next().is_some() {
-        return Err("select only one of --cleanup, --contention, --sustained or --mixed".into());
+        return Err(
+            "select only one of --idempotency, --cleanup, --contention, --sustained or --mixed"
+                .into(),
+        );
     }
     // Preserve the single-threaded scheduler for historical comparisons.
     let mut runtime = if matches!(mode, Workload::Sustained | Workload::Mixed) {
@@ -420,7 +458,7 @@ async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--no-pool requires --profile and an S3 endpoint".into());
     }
     let (quick_samples, full_samples) = match mode {
-        Workload::Standard => (5, 100),
+        Workload::Standard | Workload::Idempotency => (5, 100),
         Workload::Cleanup => (3, 20),
         Workload::Contention => (32, 256),
         Workload::Sustained => (128, 2048),
@@ -506,6 +544,10 @@ async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!();
     suite.writes("append/1KiB", Write::Single, 1, KIB).await?;
+    suite.keyed_writes().await?;
+    if mode == Workload::Idempotency {
+        return Ok(());
+    }
     suite
         .writes("conditional/1KiB", Write::Conditional, 1, KIB)
         .await?;

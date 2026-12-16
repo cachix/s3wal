@@ -4,6 +4,7 @@ Run these commands from the repository root.
 
 | Workload | What it measures |
 | --- | --- |
+| [Idempotent writes](results.md#idempotent-writes) | The cost of a new key and a retry compared with an ordinary append |
 | [Writer profiles](results.md#profile-benchmarks) | How scheduling affects latency and throughput |
 | [Sustained producers](results.md#sustained-producers) | Continuous appends on a shared writer |
 | [Mixed traffic](results.md#mixed-traffic) | The first append after a burst |
@@ -18,6 +19,7 @@ The runner also uses Bash, Python 3 and curl with `--aws-sigv4` support.
 
 ```sh
 bash benchmarks/rustfs.sh --quick
+bash benchmarks/rustfs.sh --idempotency
 S3WAL_BENCH_PROFILE=throughput bash benchmarks/rustfs.sh --sustained
 ```
 
@@ -33,7 +35,11 @@ memory, run Cargo directly with `S3WAL_TEST_ENDPOINT` unset. To use an
 existing server, see [the test setup](../docs/testing.md#use-an-existing-server).
 Historical results labeled MinIO were measured before the switch to RustFS.
 
-The suite measures single and conditional appends, a 64-record batch, 16
+Use `--idempotency` to run just the three 1 KiB append cases. The standard
+suite also includes these rows. A completed retry returns a position
+without writing any records, so use `ops/s` and `HTTP/op` for that row.
+
+The suite also measures conditional appends, a 64-record batch, 16
 concurrent appends on one writer, changed and unchanged manifest refreshes,
 cached fragment decoding with and without setsum, and sequential replay of
 1 MiB across 16 fragments. Replay includes the manifest scan and storage reads.

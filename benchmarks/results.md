@@ -5,6 +5,37 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Idempotent writes
+
+```sh
+bash benchmarks/rustfs.sh --idempotency
+```
+
+With a single writer, a new key used three times as many requests as
+an ordinary append. Retrying a completed key took one GET and returned
+the original position.
+
+| Operation, 1 KiB | p50 ms | p95 ms | Ops/s | HTTP/op |
+| --- | ---: | ---: | ---: | ---: |
+| `append` | 15.89 | 19.85 | 63 | 2 |
+| `append_once`, new key | 27.37 | 33.03 | 35 | 6 |
+| `append_once`, completed key | 0.52 | 0.76 | 1,827 | 1 |
+
+A new keyed write reads the receipt and manifest, creates the receipt,
+uploads the fragment, publishes the manifest and marks the receipt
+complete. A retry of a pending key can require additional recovery work.
+See [retry semantics](../docs/operations.md#retry-a-write-safely).
+
+Each column shows the median of five optimized runs on loopback RustFS
+1.0.6 with the default latency profile. Each run used a fresh bucket and
+measured 100 sequential calls per row after five warm-ups. The benchmark
+runs the rows in table order, then replays all 105 keyed records to check
+their positions and payloads and to rule out duplicate appends.
+
+The request counts were identical in every run. Local timing varied.
+For example, the p50 for a new key ranged from 26.94 to 61.50 ms.
+Measure against your own store before sizing a deployment.
+
 ## Profile benchmarks
 
 These measurements used the original `Throughput` policy, which yielded
