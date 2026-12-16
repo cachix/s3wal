@@ -2,7 +2,7 @@
 
 - [Open a log and resume a reader](#open-a-log-and-resume-a-reader)
 - [Choose a writer profile](#writer-profiles)
-- [Decide whether to retry](#append-outcomes)
+- [Retry a write safely](#retry-a-write-safely)
 - [Collect old records](#garbage-collection-and-recovery)
 - [Understand the storage format](#storage-format)
 
@@ -16,7 +16,25 @@ The backend must support atomic create, conditional updates using ETags, and
 read-after-write consistency. Configure encryption on the bucket or client.
 The optional attributes in the low-level writer API apply to fragment uploads.
 
-A reader scans fragments starting with the fragment that contains the
+Use `log.replay_from(position)` for a finite stream. It includes the
+requested position and stops at the end of the manifest fetched on the
+first poll. A fresh log starts at position 1. Save `record.position + 1u64`
+with the state produced by applying the record.
+
+Use `log.tail_from(position)` to resume from that checkpoint and then
+follow new writes. Use `log.tail().await?` to capture the current end
+and follow only later writes. An idle tail uses conditional manifest
+requests with a delay that grows from 25 ms to 1 s. It reuses a changed
+response and stops polling when dropped. All three methods also work on
+the S3-backed `LogReader`.
+
+Read with `futures::TryStreamExt::try_next`. The stream checks each fragment
+against the manifest and decodes one fragment at a time. Errors end the
+stream. A start before the oldest retained position returns
+`Error::GarbageCollected`. Replay does not pin data. Keep a cursor for
+a slow consumer so collection cannot remove unread fragments.
+
+The lower-level `scan` API returns fragments starting with the fragment that contains the
 requested position. `read_records` returns the whole fragment. When
 resuming in the middle of a batch, skip records before the next position
 you need. Use `Limits` to bound work on long logs.
@@ -33,7 +51,7 @@ Choose a profile when opening the writer. Existing calls to
 | `MultiWriter` | Independent writers competing for one log | Gives other writers time to catch up after four published fragments. |
 
 For example, to share a writer across concurrent producers, replace the
-call to `open_or_initialize` in the [quick start](../README.md#try-it-locally)
+call to `s3wal::open` in the [quick start](../README.md#try-it-locally)
 with the following call.
 
 ```rust
@@ -86,6 +104,38 @@ are `{"profile":"latency"}`, `{"profile":"throughput"}` or
 `{"profile":"multi_writer"}`. An empty object selects latency. Unknown fields are
 rejected. See [profile benchmarks](../benchmarks/results.md#profile-benchmarks)
 for trade-offs.
+
+## Retry a write safely
+
+When you need to retry after a timeout or restart, choose a stable key
+before the first attempt. Two writers can submit the same operation.
+
+```rust
+let position = log.append_once("order-42-paid", b"order-42 paid".to_vec()).await?;
+```
+
+Retry an I/O or contention error with the same key and the same bytes.
+The first successful claim reserves the key for that payload within the
+log prefix. A different payload returns `Error::IdempotencyConflict`.
+Empty keys are rejected. A key protects one append. Consumers still need
+to checkpoint their own side effects.
+
+Each new key costs a dedicated fragment and a small receipt stored under
+`idempotency/v1/<SHA-256 of key>`. The writer creates the receipt
+conditionally before uploading, then updates it by ETag after publication.
+A pending receipt fixes the payload digest, position, sequence number,
+timestamp and upload ID. A retry can reconstruct the exact upload. It can
+move to another slot only after verifying that a different fragment was
+published at the reserved position. Ordinary appends keep their usual
+batching and make no receipt requests.
+
+Completed receipts live until the log is destroyed. Even if GC has removed
+the record, a retry returns its original position. If GC overtakes a
+pending receipt, `Error::IdempotencyExpired` means the outcome can no
+longer be verified. Reconcile with application state before proceeding.
+Keep data long enough to finish outstanding retries. Exclude receipts
+from bucket expiration rules and keep them intact when restoring a log.
+Copying records to a different prefix starts a new key namespace.
 
 ## Append outcomes
 

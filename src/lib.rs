@@ -17,6 +17,7 @@ mod gc;
 pub mod interfaces;
 mod manifest;
 mod reader;
+mod replay;
 mod snapshot_cache;
 pub mod storage;
 mod writer;
@@ -42,6 +43,7 @@ pub use manifest::{
 };
 pub use object_store;
 pub use reader::{scan_from_manifest, Limits, LogReader};
+pub use replay::{Record, RecordStream};
 pub use snapshot_cache::SnapshotCache;
 pub use storage::{ETag, Storage, StorageError};
 pub use writer::{now_micros, LogWriter, MarkDirty};
@@ -49,6 +51,14 @@ pub use writer::{now_micros, LogWriter, MarkDirty};
 /// A writer backed by one S3-compatible bucket.
 pub type S3LogWriter =
     LogWriter<(FragmentSeqNo, LogPosition), S3FragmentManagerFactory, S3ManifestManagerFactory>;
+
+/// Open or create a log with the default profile and a generated writer ID.
+pub async fn open(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+) -> Result<S3LogWriter, Error> {
+    open_or_initialize(store, prefix, &uuid::Uuid::new_v4().to_string()).await
+}
 
 /// Open a log, creating it if the manifest does not exist.
 ///
@@ -121,6 +131,14 @@ pub enum Error {
     LogContentionRetry,
     #[error("log contention, and your data may or may not be durable")]
     LogContentionFailure,
+    #[error("an idempotency key cannot be empty")]
+    EmptyIdempotencyKey,
+    #[error("this idempotency key was already used with different data")]
+    IdempotencyConflict,
+    #[error("garbage collection removed the evidence for a pending append")]
+    IdempotencyExpired,
+    #[error("invalid idempotency receipt or missing ETag")]
+    InvalidReceipt,
     #[error("the log is full")]
     LogFull,
     #[error("the log is closed")]

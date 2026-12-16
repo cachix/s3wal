@@ -335,8 +335,18 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             // incrementally as we find snapshots that reference snapshots.
             for (r, s) in std::iter::zip(resolved.iter(), std::mem::take(&mut snapshots)) {
                 if let Some(r) = r {
-                    snapshots.extend(r.snapshots.iter().cloned());
-                    fragments.extend(r.fragments.iter().cloned());
+                    snapshots.extend(
+                        r.snapshots
+                            .iter()
+                            .filter(|s| ranges_overlap(log_position_range, (s.start, s.limit)))
+                            .cloned(),
+                    );
+                    fragments.extend(
+                        r.fragments
+                            .iter()
+                            .filter(|f| ranges_overlap(log_position_range, (f.start, f.limit)))
+                            .cloned(),
+                    );
                 } else {
                     return Err(Error::CorruptManifest(format!(
                         "snapshot {} is missing",

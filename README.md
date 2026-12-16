@@ -9,10 +9,11 @@ separate coordination service.
 
 ## Try it locally
 
-In a Rust project, add s3wal from GitHub and Tokio from crates.io.
+Add s3wal and the dependencies for this example to a Rust project.
 
 ```sh
 cargo add s3wal --git https://github.com/cachix/s3wal
+cargo add futures
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -21,27 +22,26 @@ without AWS credentials. Paste it into `src/main.rs` and run `cargo run`.
 
 ```rust
 use std::sync::Arc;
-use s3wal::{object_store::memory::InMemory, open_or_initialize, Limits};
+use futures::TryStreamExt;
+use s3wal::object_store::memory::InMemory;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = InMemory::new();
-    let log = open_or_initialize(Arc::new(store), "orders", "writer-1").await?;
+    let log = s3wal::open(Arc::new(store), "orders").await?;
     let start = log.append(b"order-42 paid".to_vec()).await?;
 
-    let reader = log.reader(Default::default()).await.ok_or("no reader")?;
-    for fragment in reader.scan(start, Limits::UNLIMITED).await? {
-        let (_, records, _, _) = reader.read_records(&fragment).await?;
-        for (position, bytes) in records {
-            if position >= start {
-                println!("{} {}", position.offset(), String::from_utf8(bytes)?);
-            }
-        }
+    let mut records = log.replay_from(start);
+    while let Some(record) = records.try_next().await? {
+        println!("{} {}", record.position.offset(), String::from_utf8(record.data)?);
     }
     log.close().await?;
     Ok(())
 }
 ```
+
+Use `log.tail_from(start)` to keep following new records after replay.
+For new records only, call `log.tail().await?` before the next write.
 
 ## Use S3
 
@@ -62,15 +62,14 @@ log and the same prefix to reopen it. An S3-compatible store must support
 atomic creation, conditional updates with ETags, and read-after-write
 consistency.
 
-**If you retry writes**, include a stable operation ID in each record and
-use `append_with_options_outcome`. A write can succeed even if its response
-is lost. For an `Indeterminate` outcome, reopen the log and check for the
-operation ID before retrying.
+**If you retry writes**, use `log.append_once("order-42-paid", data).await?`.
+Retry with the same key and bytes to get the original position. Each key
+uses one persistent receipt and each keyed write gets its own fragment.
 
 ## Guides
 
 - [Choose a writer profile](https://github.com/cachix/s3wal/blob/main/docs/operations.md#writer-profiles)
-- [Handle retries and recover after a crash](https://github.com/cachix/s3wal/blob/main/docs/operations.md#append-outcomes)
+- [Handle retries and recover after a crash](https://github.com/cachix/s3wal/blob/main/docs/operations.md#retry-a-write-safely)
 - [Retain records for readers and collect old data](https://github.com/cachix/s3wal/blob/main/docs/operations.md#garbage-collection-and-recovery)
 - [Run benchmarks and compare results](https://github.com/cachix/s3wal/tree/main/benchmarks)
 - [Run the tests](https://github.com/cachix/s3wal/blob/main/docs/testing.md)

@@ -314,6 +314,27 @@ impl ManifestManager {
         Err(Error::LogContentionRetry)
     }
 
+    // A keyed append publishes with a separate manager. Keep subsequent
+    // regular appends and GC on this handle current, but never move an
+    // assigned slot, replace queued work, or interfere with an active PUT.
+    pub(crate) fn observe_publication(&self, view: ManifestAndWitness) {
+        let Ok(_guard) = self.do_work_mutex.try_lock() else {
+            return;
+        };
+        let mut staging = self.staging.lock().unwrap();
+        if !staging.tearing_down
+            && staging.garbage.is_none()
+            && staging.fragments.is_empty()
+            && staging.next_seq_no_to_assign == staging.next_seq_no_to_apply
+            && view.manifest.next_write_timestamp() > staging.next_log_position
+            && view.manifest.oldest_timestamp() >= staging.stable.manifest.oldest_timestamp()
+        {
+            if let Ok(updated) = Staging::new(view) {
+                *staging = updated;
+            }
+        }
+    }
+
     /// Return the latest stable manifest
     pub fn latest(&self) -> ManifestAndWitness {
         let staging = self.staging.lock().unwrap();

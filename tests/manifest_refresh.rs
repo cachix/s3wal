@@ -395,3 +395,20 @@ async fn malformed_successes_fail_instead_of_reusing_cached_state() {
         fixture.endpoint.assert_conditional_gets(1, "\"first\"");
     }
 }
+
+#[tokio::test]
+async fn idle_tail_reuses_witness_and_stops_on_missing_manifest() {
+    use futures::TryStreamExt;
+    let fixture = Fixture::new(1).await;
+    let mut tail = fixture.reader.tail().await.unwrap();
+    fixture.endpoint.state.lock().unwrap().requests.clear();
+    fixture
+        .endpoint
+        .enqueue([Response::Object, Response::Error(404, "NoSuchKey")]);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), tail.try_next())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::UninitializedLog)));
+    assert!(tail.try_next().await.unwrap().is_none());
+    fixture.endpoint.assert_conditional_gets(2, "\"first\"");
+}

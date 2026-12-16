@@ -45,6 +45,9 @@ async fn test_97_destroy() {
         log.append_many(messages).await.unwrap();
     }
 
+    log.append_once("durable-key", vec![42]).await.unwrap();
+    log.close().await.unwrap();
+
     storage
         .put_bytes(
             &format!(

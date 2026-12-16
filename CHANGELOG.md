@@ -6,6 +6,10 @@ First standalone release of `s3wal`, extracted from Chroma's wal3. The crate
 uses `object_store` and has no Chroma dependencies.
 
 - Append individual records or atomic batches and replay them by log position.
+- Open a log with `open`, stream records with `replay_from`, and follow
+  new writes with `tail` or `tail_from`.
+- Retry `append_once` with the same key and payload across writers and
+  restarts. Completed receipts survive garbage collection.
 - Choose `Latency`, `Throughput` or `MultiWriter` scheduling when opening a writer.
 - Distinguish committed, durable, retryable and indeterminate outcomes.
   Reconcile indeterminate writes by operation ID before retrying.

@@ -71,7 +71,7 @@ impl S3FragmentManagerFactory {
         )
     }
 
-    fn build_fragment_puller(&self) -> S3FragmentPuller {
+    pub(crate) fn build_fragment_puller(&self) -> S3FragmentPuller {
         S3FragmentPuller::new(
             self.read.clone(),
             Arc::new(self.storage.clone()),
@@ -120,6 +120,17 @@ pub struct S3ManifestManagerFactory {
     pub snapshot_cache: Arc<dyn SnapshotCache>,
 }
 
+impl S3ManifestManagerFactory {
+    pub(crate) fn build_manifest_reader(&self) -> ManifestReader {
+        ManifestReader::new(
+            self.read.clone(),
+            Arc::clone(&self.storage),
+            self.prefix.clone(),
+            Arc::clone(&self.snapshot_cache),
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl ManifestManagerFactory for S3ManifestManagerFactory {
     type FragmentPointer = (FragmentSeqNo, LogPosition);
@@ -153,12 +164,7 @@ impl ManifestManagerFactory for S3ManifestManagerFactory {
 
     async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
         crate::storage::validate_prefix(&self.prefix)?;
-        Ok(ManifestReader::new(
-            self.read.clone(),
-            Arc::clone(&self.storage),
-            self.prefix.clone(),
-            Arc::clone(&self.snapshot_cache),
-        ))
+        Ok(self.build_manifest_reader())
     }
 }
 

@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod ambiguity;
+mod application;
 mod common;
 mod crash_recovery;
 mod gc_recovery;

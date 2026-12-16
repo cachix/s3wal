@@ -35,6 +35,15 @@ pub(crate) fn encode(
     messages: &[Vec<u8>],
     timestamp: u64,
 ) -> Result<(Vec<u8>, Setsum), Error> {
+    encode_with_id(start, messages, timestamp, *Uuid::new_v4().as_bytes())
+}
+
+pub(crate) fn encode_with_id(
+    start: LogPosition,
+    messages: &[Vec<u8>],
+    timestamp: u64,
+    upload_id: [u8; 16],
+) -> Result<(Vec<u8>, Setsum), Error> {
     let count =
         u32::try_from(messages.len()).map_err(|_| Error::Overflow("record count".into()))?;
     if count == 0 {
@@ -47,7 +56,7 @@ pub(crate) fn encode(
     let mut buffer =
         Vec::with_capacity(HEADER_SIZE + 4 + messages.iter().map(|m| m.len() + 4).sum::<usize>());
     buffer.extend_from_slice(MAGIC);
-    buffer.extend_from_slice(Uuid::new_v4().as_bytes());
+    buffer.extend_from_slice(&upload_id);
     buffer.put_u64(start.offset());
     buffer.put_u64(timestamp);
     buffer.put_u32(count);

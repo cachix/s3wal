@@ -1,3 +1,5 @@
+mod once;
+
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -81,6 +83,18 @@ pub struct LogWriter<
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
+}
+
+impl crate::S3LogWriter {
+    // Both factories have already validated the prefix when opening this
+    // writer. The stream can own a reader without borrowing the writer.
+    pub(crate) fn stream_reader(&self) -> LogReader {
+        LogReader::new(
+            self.new_manifest_publisher.read.clone(),
+            self.new_fragment_publisher.build_fragment_puller(),
+            self.new_manifest_publisher.build_manifest_reader(),
+        )
+    }
 }
 
 impl<
