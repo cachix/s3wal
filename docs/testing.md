@@ -12,6 +12,24 @@ In the packaged crate, add `--features test-support` to enable the S3
 integration suite and the `wal` benchmark. CI tests both the checkout
 and the packaged crate, including all crash tests on RustFS 1.0.6.
 
+## Reproduce a simulated failure
+
+```sh
+cargo test --locked --test simulation
+S3WAL_SEED=1 cargo test --locked --test simulation seeded_recovery -- --nocapture
+```
+
+The default run exercises 16 seeds. Each seed pauses a writer before and
+after each of four writes, covering the key claim, fragment upload,
+manifest publication and receipt completion. A second writer intervenes
+while the first request is paused. The seed controls which key it uses,
+whether the first request resumes, times out or is cancelled, and when
+to collect records. After each restart, the test compares positions and
+retained records with a reference log. Failures print the seed.
+
+The simulation controls request ordering in memory. The RustFS tests
+below cover process and server failure.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
