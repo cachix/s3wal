@@ -90,7 +90,7 @@ impl Suite {
         // The wall clock includes gaps and task setup. Phase timers measure
         // only the time spent submitting and awaiting the appends.
         let mut start = Instant::now();
-        for (i, cycle) in records.chunks_exact(CYCLE).enumerate() {
+        for (i, cycle) in records.as_chunks::<CYCLE>().0.iter().enumerate() {
             if i == warmup {
                 if let Some(counter) = counter {
                     counter.take();
@@ -135,10 +135,10 @@ impl Suite {
         let (positions, fragments) = verify(&audit, &records, &results, warmup * CYCLE).await?;
         audit.close().await?;
         // The burst can interleave streams. Both probes must follow it in order.
-        for (i, cycle) in positions.chunks_exact(CYCLE).enumerate() {
+        for (i, cycle) in positions.as_chunks::<CYCLE>().0.iter().enumerate() {
             let end = ((i + 1) * CYCLE) as u64;
             assert_eq!(cycle[BURST..], [end - 1, end]);
-            for stream in cycle[..BURST].chunks_exact(PER_PRODUCER) {
+            for stream in cycle[..BURST].as_chunks::<PER_PRODUCER>().0 {
                 assert!(stream.windows(2).all(|pair| pair[0] < pair[1]));
             }
         }
