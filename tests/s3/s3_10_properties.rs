@@ -292,6 +292,88 @@ proptest::proptest! {
         eprintln!("victim = {victim:?}");
         eprintln!("position = {:?}", victim.limit - 1);
         let garbage = rt.block_on(Garbage::new(&manifest, &*cache, &mock_publisher, victim.limit - 1)).unwrap();
-        eprintln!("garbage = {garbage:?}");
+        if let Some(plan) = garbage {
+            let mut keys = std::collections::HashSet::new();
+            for snap in &plan.snapshots_to_make {
+                assert!(keys.insert(&snap.path));
+                assert_ne!(snap.snapshots.len(), 1);
+                assert!(plan.snapshots_to_drop.iter().all(|old| old.path_to_snapshot != snap.path));
+            }
+            manifest.apply_garbage(plan).unwrap().unwrap().scrub().unwrap();
+        }
     }
+}
+
+#[tokio::test]
+async fn split_preserves_an_unchanged_leaf_with_a_deeper_pointer() {
+    // Older splits could leave a parent pointer to a shallower object
+    // because both had the same setsum and storage key.
+    let mut manifest = Manifest::new_empty("test");
+    let cache = TestingSnapshotCache::default();
+    let deltas = (1..=5)
+        .map(|id| {
+            let mut setsum = Setsum::default();
+            setsum.insert(&[id]);
+            FragmentDelta {
+                num_bytes: 1,
+                num_records: 2,
+                setsum,
+            }
+        })
+        .collect::<Vec<_>>();
+    for fragment in deltas_to_fragment_sequence(&deltas) {
+        manifest.apply_fragment(fragment);
+        if let Some(snapshot) =
+            manifest.generate_snapshot(crate::gc_recovery::SMALL_SNAPSHOTS, "test")
+        {
+            manifest.apply_snapshot(&snapshot).unwrap();
+            cache.add_snapshots(vec![snapshot]);
+        }
+    }
+    manifest.snapshots[1].depth = 2;
+    let kept = &manifest.snapshots[1];
+    // The cutoff is inside the first fragment of the second leaf.
+    let plan = Garbage::new(
+        &manifest,
+        &cache,
+        &MockManifestPublisher::new(),
+        kept.start + 1usize,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_to_keep, kept.start);
+    assert!(plan.snapshots_to_make.is_empty());
+    assert_eq!(plan.snapshots_to_drop, manifest.snapshots[..1]);
+    let updated = manifest.apply_garbage(plan.clone()).unwrap().unwrap();
+    assert_eq!(updated.snapshots, std::slice::from_ref(kept));
+    assert_eq!(updated.apply_garbage(plan).unwrap(), None);
+}
+
+#[test]
+fn leaf_rollover_keeps_the_direct_tail() {
+    let mut manifest = Manifest::new_empty("test");
+    let options = SnapshotOptions::default();
+    let count = options.fragment_rollover_threshold;
+    let delta = FragmentDelta {
+        num_bytes: 1,
+        num_records: 1,
+        ..Default::default()
+    };
+    let fragments = deltas_to_fragment_sequence(&vec![delta; count + 2]);
+    for frag in &fragments[..count] {
+        manifest.apply_fragment(frag.clone());
+    }
+    assert!(manifest.generate_snapshot(options, "test").is_none());
+    for frag in &fragments[count..] {
+        manifest.apply_fragment(frag.clone());
+    }
+    let leaf = manifest.generate_snapshot(options, "test").unwrap();
+    assert_eq!(leaf.fragments, fragments[..count]);
+    manifest.apply_snapshot(&leaf).unwrap();
+    assert_eq!(manifest.fragments, fragments[count..]);
+    assert_eq!(
+        manifest.next_fragment_seq_no(),
+        fragments.last().unwrap().seq_no.successor()
+    );
 }

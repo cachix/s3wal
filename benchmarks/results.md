@@ -686,6 +686,36 @@ varied, and these small local samples do not establish a speedup.
 
 ## Collection contention
 
+### Snapshot rollover during collection
+
+When collection leaves one child in a snapshot, the child already has
+the same storage key that a new parent would use. The collector now
+points directly at that child. This avoids duplicate conditional writes
+and can also change when the next parent fills up.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --test s3 snapshot_rollover_with_a_moving_cursor -- --nocapture
+```
+
+The test appends 64 single-record fragments with both thresholds set
+to two. Starting at append 16, it collects every four appends and
+keeps nine records. It checks replay, collects the remaining records
+and verifies that no snapshot objects remain.
+
+| Per run on RustFS 1.0.6 | Snapshot PUT attempts | Objects created | Duplicate attempts |
+| --- | ---: | ---: | ---: |
+| Before (`ee033c0`) | 104 | 78 | 26 |
+| Promote the surviving child | 72 | 72 | 0 |
+
+We counted snapshot writes at the storage boundary in two pairs on
+loopback, reversing the order in the second pair. Both pairs gave the
+same counts. The small thresholds deliberately force deep trees.
+
+With four competing keyed writers, two 12-round runs per version
+created 217 snapshots in total before the change and 218 afterwards.
+Writers can race to create the same object. The single-writer savings
+did not carry over to that workload.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

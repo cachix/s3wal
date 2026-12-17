@@ -384,7 +384,6 @@ impl Garbage {
                 )
                 .await?;
         }
-        let new_snapshot_pointer;
         // SAFETY(rescrv):  This has 0 or 1 elements by the snapshot balance check above.
         if let Some(to_split) = snapshots_to_split.pop() {
             let (drop_delta, new_child) = Box::pin(self.replace_snapshot_until(
@@ -400,6 +399,23 @@ impl Garbage {
             if let Some(new_child) = new_child {
                 snapshots_to_keep.insert(0, new_child);
             }
+        }
+        // A cutoff inside the first fragment can leave this entire
+        // subtree intact. Keep the original pointer, even if a previous
+        // split recorded a greater depth than the object on disk.
+        if fragments_to_drop.is_empty() && snapshots_to_keep == snapshot.snapshots {
+            return Ok((drop_acc, Some(ptr.clone())));
+        }
+        for frag in fragments_to_drop {
+            drop_acc += self.drop_fragment(frag, first, dropped_through)?;
+        }
+        self.snapshots_to_drop.push(ptr.clone());
+        // A parent with just one child would use the child's setsum and
+        // object key. Promote the child, whether we kept it or just split it.
+        match (snapshots_to_keep.as_slice(), fragments_to_keep.as_slice()) {
+            ([], []) => return Ok((drop_acc, None)),
+            ([child], []) => return Ok((drop_acc, Some(child.clone()))),
+            _ => {}
         }
         let snapshots = snapshots_to_keep;
         let fragments = fragments_to_keep;
@@ -421,23 +437,9 @@ impl Garbage {
             fragments,
             writer: "garbage collection".to_string(),
         };
-        if new_snapshot.to_pointer() != *ptr
-            && (!new_snapshot.fragments.is_empty() || !new_snapshot.snapshots.is_empty())
-        {
-            new_snapshot_pointer = Some(new_snapshot.to_pointer());
-            self.snapshots_to_drop.push(ptr.clone());
-            self.snapshots_to_make.push(new_snapshot);
-        } else {
-            // NOTE(rescrv):  The pointer is the same as the new snapshot or they differ and both
-            // fragments and snapshots were empty.  I can reason to say that the latter case is
-            // impossible (a half open interval necessary to make that happen will never match the
-            // replace condition), so the only case that can happen is the former.
-            new_snapshot_pointer = Some(ptr.clone());
-        }
-        for frag in fragments_to_drop.iter() {
-            drop_acc += self.drop_fragment(frag, first, dropped_through)?;
-        }
-        Ok((drop_acc, new_snapshot_pointer))
+        let replacement = new_snapshot.to_pointer();
+        self.snapshots_to_make.push(new_snapshot);
+        Ok((drop_acc, Some(replacement)))
     }
 
     /// Only call this function if you know what bug you are fixing.  The code documents the bug,

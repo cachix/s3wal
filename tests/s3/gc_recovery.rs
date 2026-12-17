@@ -480,3 +480,58 @@ async fn restarted_collection_honors_a_more_conservative_retention_bound() {
     resumed.garbage_collect(&gc, Some(pos(3))).await.unwrap();
     assert_eq!(replay(&storage, 3).await, [3, 4, 5, 6, 7, 8]);
 }
+
+#[tokio::test]
+async fn split_promotes_the_only_surviving_child() {
+    for cutoff in [3, 4] {
+        let storage = Arc::new(crate::support::storage());
+        let log = seed(&storage, 6).await;
+        // The root covers [1,5) with two leaves. Retain the entire right
+        // leaf at 3, or just its final fragment at 4.
+        let manifest = log.manifest_and_witness().await.unwrap().manifest;
+        let parent = &manifest.snapshots[0];
+        let bytes = storage
+            .get(&format!("{PREFIX}/{}", parent.path_to_snapshot))
+            .await
+            .unwrap();
+        let tree: s3wal::Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(tree.snapshots.len(), 2);
+
+        let gc = GarbageCollectionOptions::default();
+        assert!(log
+            .garbage_collect_phase1_compute_garbage(&gc, Some(pos(cutoff)))
+            .await
+            .unwrap());
+        let bytes = storage.get(&s3wal::Garbage::path(PREFIX)).await.unwrap();
+        let plan: s3wal::Garbage = serde_json::from_slice(&bytes).unwrap();
+        let root = plan.snapshot_for_root.unwrap();
+        assert_eq!(plan.snapshots_to_make.len(), usize::from(cutoff == 4));
+        if cutoff == 3 {
+            assert_eq!(root, tree.snapshots[1]);
+        } else {
+            assert_eq!(root, plan.snapshots_to_make[0].to_pointer());
+        }
+        assert!(plan.snapshots_to_drop.contains(parent));
+        assert!(plan
+            .snapshots_to_drop
+            .iter()
+            .all(|p| p.path_to_snapshot != root.path_to_snapshot));
+
+        drop(log);
+        let resumed = open(&storage, "resumed").await;
+        resumed
+            .garbage_collect(&gc, Some(pos(cutoff)))
+            .await
+            .unwrap();
+        let remaining = storage
+            .list_prefix(&format!("{PREFIX}/snapshot"))
+            .await
+            .unwrap();
+        assert_eq!(remaining, [format!("{PREFIX}/{}", root.path_to_snapshot)]);
+        assert_eq!(
+            replay(&storage, cutoff).await,
+            (cutoff as u8..=6).collect::<Vec<_>>()
+        );
+        assert_eq!(resumed.append(vec![7]).await.unwrap(), pos(7));
+    }
+}

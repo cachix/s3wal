@@ -32,6 +32,8 @@ struct Gate {
     disk: Arc<dyn ObjectStore>,
     at: Mutex<Option<At>>,
     maintenance_reads: AtomicUsize,
+    snapshot_puts: AtomicUsize,
+    snapshot_creates: AtomicUsize,
     paused: Notify,
     resume: Notify,
 }
@@ -78,6 +80,12 @@ impl ObjectStore for Gate {
             self.pause(At::BeforeManifest).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
+        if path.as_ref().contains("/snapshot/") {
+            self.snapshot_puts.fetch_add(1, Ordering::Relaxed);
+            let result = self.disk.put_opts(path, data, opts).await?;
+            self.snapshot_creates.fetch_add(1, Ordering::Relaxed);
+            return Ok(result);
+        }
         let result = self.disk.put_opts(path, data, opts).await?;
         if path.as_ref().contains("/idempotency/") {
             self.pause(if create { At::Claimed } else { At::Updated })
@@ -157,6 +165,8 @@ fn network() -> (Arc<Gate>, Arc<Storage>) {
         disk: crate::support::store(),
         at: Mutex::new(None),
         maintenance_reads: AtomicUsize::new(0),
+        snapshot_puts: AtomicUsize::new(0),
+        snapshot_creates: AtomicUsize::new(0),
         paused: Notify::new(),
         resume: Notify::new(),
     });
@@ -448,4 +458,33 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
         .await
         .unwrap();
     assert_eq!(replay(&store, 6).await, [6, 7, 8]);
+}
+
+#[tokio::test]
+async fn snapshot_rollover_with_a_moving_cursor() {
+    let (gate, store) = network();
+    let writer = open(&store, "writer").await;
+    // Keep nine records at each cutoff. The cutoff repeatedly
+    // splits a leaf as the writer rolls up pairs of snapshots.
+    for i in 1..=64u8 {
+        assert_eq!(writer.append(vec![i]).await.unwrap(), pos(i.into()));
+        if i >= 16 && i % 4 == 0 {
+            collect(&writer, u64::from(i - 8)).await;
+        }
+    }
+    assert_eq!(replay(&store, 56).await, (56..=64).collect::<Vec<_>>());
+    collect(&writer, 65).await;
+    let puts = gate.snapshot_puts.load(Ordering::Relaxed);
+    let creates = gate.snapshot_creates.load(Ordering::Relaxed);
+    eprintln!("64 appends, {puts} snapshot PUT attempts, {creates} snapshots created");
+    assert!(creates > 0);
+    assert_eq!(
+        puts, creates,
+        "a single writer attempted duplicate snapshots"
+    );
+    assert!(store
+        .list_prefix(&format!("{PREFIX}/snapshot"))
+        .await
+        .unwrap()
+        .is_empty());
 }
