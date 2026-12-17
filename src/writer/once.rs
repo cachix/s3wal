@@ -17,6 +17,8 @@ use crate::{
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
 
+const CLAIM_ATTEMPTS: usize = 16;
+
 fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
@@ -69,6 +71,12 @@ struct Receipt {
     // The original upload_id remains available for a standalone retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member: Option<Member>,
+}
+
+struct PublishedSlot {
+    bytes: Arc<Vec<u8>>,
+    decoded: crate::fragment::Decoded,
+    limit: LogPosition,
 }
 
 impl Receipt {
@@ -185,10 +193,10 @@ impl S3LogWriter {
             }
         }
 
-        // Only speculate for a fresh claim. A stale tail is fenced by
-        // fragment creation and manifest CAS. After any conflict, read
-        // the authoritative receipt and reconcile with a fresh manifest.
-        for _ in 0..16 {
+        // A successful create or move gives us the receipt and its ETag.
+        // Fragment creation and manifest CAS fence a stale tail. After a
+        // conflict, reload the receipt and reconcile with a fresh manifest.
+        for _ in 0..CLAIM_ATTEMPTS {
             let (publisher, mut receipt, tag) = if let Some(new) = claim.take() {
                 new
             } else {
@@ -248,9 +256,13 @@ impl S3LogWriter {
                 let Some(actual_position) = matched else {
                     // Only a different, published fragment can fence all late
                     // PUTs to this slot. CAS moves the claim to the new tail.
-                    Receipt::pending(payload.clone(), &current.manifest, records.len())?
-                        .save(storage, &path, tag.update())
-                        .await?;
+                    let moved =
+                        Receipt::pending(payload.clone(), &current.manifest, records.len())?;
+                    if let Some(tag) = moved.save(storage, &path, tag.update()).await? {
+                        // Start at the tail verified by identify_slot, which
+                        // may have advanced since the original lookup.
+                        claim = Some((publisher.fork_at(current)?, moved, tag));
+                    }
                     continue;
                 };
                 receipt.position = actual_position;
@@ -335,6 +347,38 @@ impl S3LogWriter {
         receipt: &Receipt,
         bytes: &[u8],
     ) -> Result<(Option<LogPosition>, ManifestAndWitness), Error> {
+        let position = receipt.position;
+        let (slot, current) = self.read_slot(manifest, receipt).await?;
+        let matched = if slot.bytes.as_slice() == bytes {
+            Some(position)
+        } else if let Some(member) = receipt
+            .member
+            .as_ref()
+            .filter(|m| m.upload_id == slot.decoded.upload_id)
+        {
+            // A batch may have won while an individual retry was in flight.
+            // Verify membership by upload identity, index and payload. Equal
+            // bytes alone cannot identify two operations with different keys.
+            let (at, data) = slot
+                .decoded
+                .records
+                .get(member.index as usize)
+                .ok_or(Error::InvalidReceipt)?;
+            if hash(data) != receipt.payload || *at >= slot.limit {
+                return Err(Error::InvalidReceipt);
+            }
+            Some(*at)
+        } else {
+            None
+        };
+        Ok((matched, current))
+    }
+
+    async fn read_slot(
+        &self,
+        manifest: &Manifest,
+        receipt: &Receipt,
+    ) -> Result<(PublishedSlot, ManifestAndWitness), Error> {
         let slot = receipt.slot;
         let position = receipt.position;
         // Publication won the race, possibly via orphan recovery.
@@ -370,28 +414,14 @@ impl S3LogWriter {
                 "receipt slot checksum mismatch".into(),
             ));
         }
-        let matched = if actual.as_slice() == bytes {
-            Some(position)
-        } else if let Some(member) = receipt
-            .member
-            .as_ref()
-            .filter(|m| m.upload_id == decoded.upload_id)
-        {
-            // A batch may have won while an individual retry was in flight.
-            // Verify membership by upload identity, index and payload. Equal
-            // bytes alone cannot identify two operations with different keys.
-            let (at, data) = decoded
-                .records
-                .get(member.index as usize)
-                .ok_or(Error::InvalidReceipt)?;
-            if hash(data) != receipt.payload || *at >= fragment.limit {
-                return Err(Error::InvalidReceipt);
-            }
-            Some(*at)
-        } else {
-            None
-        };
-        Ok((matched, current))
+        Ok((
+            PublishedSlot {
+                bytes: actual,
+                decoded,
+                limit: fragment.limit,
+            },
+            current,
+        ))
     }
 
     async fn publish_once(

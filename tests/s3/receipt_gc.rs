@@ -27,6 +27,7 @@ enum At {
     BeforeSnapshot,
     BeforeSnapshotPut,
     BeforeManifest,
+    BeforeCreate,
     BeforeFragment,
     FragmentRead,
 }
@@ -104,6 +105,9 @@ impl ObjectStore for Gate {
         if path.as_ref().ends_with("/MANIFEST") {
             self.manifest_puts.fetch_add(1, Ordering::Relaxed);
             self.pause(At::BeforeManifest).await;
+        }
+        if path.as_ref().ends_with(".s3wal") {
+            self.pause(At::BeforeCreate).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
         if path.as_ref().contains("/snapshot/") {
@@ -674,6 +678,155 @@ async fn competing_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWrit
     )
     .await;
     (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn pending_shared_key_keeps_private_claims_together() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, owner.append_once("shared", vec![1]))
+            .await,
+    );
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    let batch = vec![("shared", vec![1]), ("a", vec![2]), ("b", vec![3])];
+    let positions = peer.append_keyed(batch.clone()).await.unwrap();
+    assert_eq!(positions, [pos(1), pos(2), pos(3)]);
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 2);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_keyed(batch).await.unwrap(), positions);
+}
+
+#[tokio::test]
+async fn displaced_batch_moves_as_one_fragment_and_keeps_member_positions() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let mut batch = Box::pin(peer.append_keyed(vec![("a", vec![7]), ("b", vec![7])]));
+    // Repeatedly displace both keys with unrelated uploads of identical bytes.
+    for index in 1..=5 {
+        let paused = gate.hold(At::BeforeCreate, batch.as_mut()).await;
+        assert_eq!(
+            owner
+                .append_once(&format!("other-{index}"), vec![7])
+                .await
+                .unwrap(),
+            pos(index)
+        );
+        gate.resume.notify_one();
+        drop(paused);
+    }
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    assert_eq!(batch.await.unwrap(), [pos(6), pos(7)]);
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(7));
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(6));
+    assert_eq!(replay(&store, 1).await, [7; 7]);
+}
+
+#[tokio::test]
+async fn displaced_batch_never_moves_a_member_that_won_alone() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let batch = gate
+        .hold(
+            At::BeforeCreate,
+            peer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]),
+        )
+        .await;
+    // Leave the winning member pending, so its receipt ETag still matches.
+    drop(
+        gate.hold(At::Published, owner.append_once("b", vec![2]))
+            .await,
+    );
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(2), pos(1)]);
+    assert_eq!(replay(&store, 1).await, [2, 1]);
+}
+
+#[tokio::test]
+async fn losing_one_member_update_prevents_the_entire_batch_upload() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let batch = gate
+        .hold(
+            At::BeforeCreate,
+            peer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]),
+        )
+        .await;
+    assert_eq!(owner.append_once("other", vec![0]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    // Between checking the winning fragment and moving both receipts,
+    // a solo retry moves and commits b. Its old ETag can no longer match.
+    let batch = gate.hold(At::FragmentRead, batch).await;
+    assert_eq!(owner.append_once("b", vec![2]).await.unwrap(), pos(2));
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(3), pos(2)]);
+    assert_eq!(replay(&store, 1).await, [0, 2, 1]);
+}
+
+#[tokio::test]
+async fn interrupted_batch_move_is_recoverable_by_individual_keys() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    // Force a second chunk so that the last member is still at slot 1
+    // when the first move is interrupted.
+    let entries: Vec<_> = (1..=17u8).map(|id| (id.to_string(), vec![id])).collect();
+    let batch = gate
+        .hold(At::BeforeCreate, peer.append_keyed(entries.clone()))
+        .await;
+    assert_eq!(owner.append_once("other", vec![0]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    drop(gate.hold(At::Updated, batch).await);
+    drop(peer);
+    let audit = open(&store, "audit").await;
+    for (key, data) in entries {
+        let expected = pos(u64::from(data[0]) + 1);
+        assert_eq!(audit.append_once(&key, data).await.unwrap(), expected);
+    }
+    assert_eq!(replay(&store, 1).await, (0..=17).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn moved_claim_can_publish_without_rereading_the_receipt_or_manifest() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![2]))
+            .await,
+    );
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    let moved = gate
+        .hold(At::Updated, peer.append_once("peer", vec![2]))
+        .await;
+    let before = gate.reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(2));
+    assert_eq!(gate.reads.load(Ordering::Relaxed), before);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![3]))
+            .await,
+    );
+    assert_eq!(owner.append_once("first", vec![1]).await.unwrap(), pos(1));
+    // The move to slot 2 is durable but the response is delayed. Another
+    // writer wins that slot and finishes the pending key at slot 3.
+    let moved = gate
+        .hold(At::Updated, peer.append_once("peer", vec![3]))
+        .await;
+    assert_eq!(owner.append_once("second", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(owner.append_once("peer", vec![3]).await.unwrap(), pos(3));
+    collect(&owner, 3).await;
+    let stable = owner.manifest_and_witness().await.unwrap();
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(3));
+    assert_eq!(owner.manifest_and_witness().await.unwrap(), stable);
+    // A delayed PUT can recreate a retired key. The sweep must preserve
+    // the live fragment, including across restart.
+    owner.cleanup_retired_fragments().await.unwrap();
+    assert_eq!(replay(&store, 3).await, [3]);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("peer", vec![3]).await.unwrap(), pos(3));
 }
 
 #[tokio::test]

@@ -892,6 +892,73 @@ first twice across two fresh RustFS 1.0.6 servers. Host load varied.
 At 5 ms the [measured delay per HTTP attempt](etag-short-wait.csv)
 ranged from 5.37 to 8.44 ms, so the size of the gain is uncertain.
 
+### Keyed writer fairness
+
+Grouped retries reduced HTTP attempts in all eight final pairs, from
+22,141 to 15,454 in total. Caller retries fell from 21 to one. Both
+p95 and the longest wait fell in seven pairs. In the other pair, with
+30 ms of added delay and continuous collection, the worst wait rose
+from 5.64 to 8.58 seconds.
+
+Faster batches did not consistently improve fairness. Other writers
+finished more batches during a single wait in five pairs. The collector
+usually limits how far a fast writer can get ahead, which makes the
+unpaced case especially useful.
+
+We ran [four independent writers](../docs/testing.md#keep-writers-and-collection-running-together)
+for 12 rounds on RustFS 1.0.6. Each run checked 108 distinct keys in
+replay and again after collection. The unpaced case deferred replay
+and collection until all batches had finished. The other case ran
+collection throughout. Both used the same small snapshots.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_unpaced -- --nocapture
+```
+
+The baseline (`cec3a51`, labeled `reload` in the data) rereads
+the receipt and manifest after moving a pending key to a new slot.
+The first experiment reused the successful
+update's ETag and the manifest just checked during recovery. At 30 ms
+it lowered p95 in all four pairs, but reduced throughput in both
+unpaced pairs. At 5 ms, p95 rose in two pairs.
+
+The second experiment kept two or more displaced keys together for up
+to four moves. It first verified that neither the batch nor any member
+won the old slot, then updated every receipt conditionally. This reduced
+requests and p95 in all four pairs, yet in the 30 ms unpaced run the
+longest wait rose from 7.76 to 13.23 seconds. Peers finished 29 batches
+during a single wait, up from 15.
+
+Resolving a pending shared key separately kept the other claims
+together. Even so, the unpaced peer count rose from 10 to 21 at 5 ms
+and from 17 to 19 at 30 ms. We kept grouped retries with the same
+16-attempt limit as single keys before falling back to individual retries.
+
+| Collection | Added RTT (ms) | Policy | Peer batches | Longest (s) | p95 (s) | HTTP/key | Keys/s |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| At end | 5 | Baseline | 12, 14 | 2.92 | 1.29 | 29.3 | 9.00 |
+| At end | 5 | Grouped | 11, 18 | 2.32 | 0.84 | 16.6 | 17.01 |
+| At end | 30 | Baseline | 17, 16 | 7.12 | 5.28 | 19.1 | 3.65 |
+| At end | 30 | Grouped | 15, 9 | 4.22 | 2.19 | 13.8 | 5.78 |
+| Continuous | 5 | Baseline | 7, 6 | 5.27 | 2.61 | 26.9 | 8.86 |
+| Continuous | 5 | Grouped | 10, 7 | 1.21 | 0.91 | 20.7 | 17.42 |
+| Continuous | 30 | Baseline | 6, 8 | 5.64 | 4.70 | 27.2 | 2.89 |
+| Continuous | 30 | Grouped | 7, 9 | 8.58 | 4.39 | 20.4 | 3.40 |
+
+Each row combines two runs in opposite execution orders. Peer counts
+show each run's maximum number of peer completions during one batch.
+Longest is the worst wait across both runs. The p95 column takes the
+median of the two run percentiles. Throughput and requests include
+replay and collection.
+
+The [run data](keyed-fairness.csv) includes per-writer times, peer counts
+and caller retries in execution order. Servers A and B tested receipt
+reuse, C tested group moves, D added separate handling of pending keys
+and E and F tested 16 attempts. Host load varied. Some builds and tests
+overlapped the runs, including the 30 ms collection pair on E. These
+short runs cannot establish a bound on how long a writer may wait.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

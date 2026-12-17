@@ -212,6 +212,14 @@ For an active, uncontended writer, one batch key takes four PUTs. With
 fragment and its manifest, then completes each receipt. That takes
 `2n + 2` PUTs. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
 
+With `MultiWriter`, losing a slot can trigger a [group retry](../benchmarks/results.md#keyed-writer-fairness).
+The writer checks the published fragment against the batch upload ID and
+every member's individual upload ID. Only an unrelated winner lets it
+move the group. Every moved receipt must pass its ETag check before the
+new upload. If only some receipts move, each key remains independently
+recoverable. The writer can also finish a pending shared key separately
+while keeping other new records together.
+
 Each pending key in a shared fragment identifies the upload and its
 record index. Two identical records can therefore have different keys
 and positions. Collection can leave one key completed and another

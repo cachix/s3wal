@@ -282,14 +282,20 @@ impl ManifestManager {
     /// behind retention. This age check is only an optimization. The
     /// conditional writes still decide whether the slot can be published.
     pub(crate) fn fork_for_append(&self) -> Option<Self> {
-        let staging = {
+        let view = {
             let current = self.staging.lock().unwrap();
             if current.tearing_down || current.last_batch.elapsed() >= Duration::from_secs(1) {
                 return None;
             }
-            Staging::new(current.stable.clone()).ok()?
+            current.stable.clone()
         };
-        Some(Self {
+        self.fork_at(view).ok()
+    }
+
+    /// Build an independent publisher at a verified manifest and ETag.
+    pub(crate) fn fork_at(&self, view: ManifestAndWitness) -> Result<Self, Error> {
+        let staging = Staging::new(view)?;
+        Ok(Self {
             refresh_before_recovery: self.refresh_before_recovery,
             throttle: self.throttle,
             snapshot: self.snapshot,
