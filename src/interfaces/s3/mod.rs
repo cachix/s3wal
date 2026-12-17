@@ -175,20 +175,22 @@ async fn snapshot_load(
     snapshot_cache: &dyn SnapshotCache,
     pointer: &SnapshotPointer,
 ) -> Result<Option<Snapshot>, Error> {
-    match snapshot_cache.get(pointer).await {
-        Ok(Some(snapshot)) => return Ok(Some(snapshot)),
-        Ok(None) => {
-            // pass
-        }
+    let cached = match snapshot_cache.get(pointer).await {
+        Ok(value) => value,
         Err(err) => {
             tracing::event!(Level::ERROR, name = "cache error", error =? err);
+            None
         }
     };
-    if let Some(res) = uncached_snapshot_load(throttle, storage, prefix, pointer).await? {
-        Ok(Some(res))
-    } else {
-        Ok(None)
+    let snapshot = match cached {
+        Some(snapshot) => Some(snapshot),
+        None => uncached_snapshot_load(throttle, storage, prefix, pointer).await?,
+    };
+    if let Some(snapshot) = &snapshot {
+        snapshot.validate_for(pointer)?;
+        validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
     }
+    Ok(snapshot)
 }
 
 async fn uncached_snapshot_load(
@@ -234,7 +236,37 @@ enum StoredManifest<T> {
     V2(T),
 }
 
+// Paths and sequence numbers are not covered by the logical record checksum.
+// Only follow the names the v2 writer would generate under this log prefix.
+pub(crate) fn validate_paths(
+    pointers: &[SnapshotPointer],
+    fragments: &[Fragment],
+) -> Result<(), Error> {
+    for pointer in pointers {
+        if pointer.path_to_snapshot != crate::unprefixed_snapshot_path(pointer.setsum) {
+            return Err(Error::CorruptManifest("noncanonical snapshot path".into()));
+        }
+    }
+    for fragment in fragments {
+        if fragment.path != crate::unprefixed_fragment_path(fragment.seq_no) {
+            return Err(Error::CorruptManifest(format!(
+                "wrong path for fragment {}",
+                fragment.seq_no
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
+    manifest
+        .scrub()
+        .map_err(|e| Error::CorruptManifest(e.to_string()))?;
+    validate_paths(&manifest.snapshots, &manifest.fragments)
+}
+
 pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
+    validate_manifest(manifest)?;
     serde_json::to_vec(&StoredManifest::V2(manifest))
         .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e}")))
 }
@@ -244,6 +276,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
     let StoredManifest::V2(manifest) = serde_json::from_slice(bytes).map_err(|e| {
         Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
     })?;
+    validate_manifest(&manifest)?;
     Ok(manifest)
 }
 
@@ -396,4 +429,13 @@ pub async fn read_fragment(
         num_bytes,
         setsum,
     }))
+}
+
+#[test]
+fn writer_preserves_the_frozen_v2_manifest_fields() {
+    let bytes = include_bytes!("../../../tests/fixtures/v2/manifest/MANIFEST");
+    let manifest = decode_manifest(bytes).unwrap();
+    let encoded = encode_manifest(&manifest).unwrap();
+    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+    assert_eq!(json(&encoded), json(bytes));
 }

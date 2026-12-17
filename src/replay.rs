@@ -28,6 +28,7 @@ struct Replay<R> {
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
+    previous: Option<crate::FragmentSeqNo>,
     fragments: IntoIter<Fragment>,
     records: IntoIter<(LogPosition, Vec<u8>)>,
 }
@@ -52,10 +53,17 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 if !(fragment.start <= self.next && self.next < fragment.limit) {
                     return Err(Error::CorruptManifest("gap in replay".into()));
                 }
-                let (_, rows, _, _) = reader.read_records(&fragment).await?;
-                if rows.len() as u64 != fragment.limit - fragment.start {
-                    return Err(Error::CorruptFragment("wrong record count".into()));
+                // Include the boundary between scan windows and tail refreshes.
+                if self
+                    .previous
+                    .is_some_and(|seq| seq.successor() != Some(fragment.seq_no))
+                {
+                    return Err(Error::CorruptManifest(
+                        "fragment sequence gap during replay".into(),
+                    ));
                 }
+                let (_, rows, _, _) = reader.read_records(&fragment).await?;
+                self.previous = Some(fragment.seq_no);
                 self.records = rows.into_iter();
                 continue;
             }
@@ -114,6 +122,7 @@ fn records<'a>(
         next,
         follow,
         view,
+        previous: None,
         fragments: IntoIter::default(),
         records: IntoIter::default(),
     };

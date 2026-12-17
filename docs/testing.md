@@ -12,6 +12,19 @@ In the packaged crate, add `--features test-support` to enable the S3
 integration suite and the `wal` benchmark. CI tests both the checkout
 and the packaged crate, including all crash tests on RustFS 1.0.6.
 
+## Check storage compatibility
+
+```sh
+cargo test --locked --test storage_format
+cargo test --locked --lib frozen_v2
+```
+
+The integration tests restore a [frozen v2 log](../tests/fixtures/README.md)
+and exercise replay, retry recovery, appends, collection and reopening.
+They also corrupt copies of individual objects to test rejection. The unit
+tests compare the writer's fragment bytes and JSON manifest fields with
+the same capture.
+
 ## Reproduce a simulated failure
 
 ```sh

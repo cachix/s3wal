@@ -291,6 +291,24 @@ The sweep can run alongside writes and collection. Repeat it after an error
 or if a stale writer recreates a key during the scan. Never destroy or reuse
 the log prefix while writers or collectors are running.
 
+## Verify a log
+
+Loading a manifest checks its record ranges, direct fragment sequence,
+object paths and totals. A snapshot pointer records a range of offsets.
+It does not say how many fragments cover that range. The reader checks
+each snapshot against its pointer as it loads it and checks the sequence
+across the fragments resolved by a scan.
+
+For a full check, call `reader.scrub(Limits::UNLIMITED).await`. This reads
+all retained fragments and verifies their checksums, sizes and record
+ranges. Plan for the read traffic and pause collection during the check
+so it cannot remove objects named by the manifest being checked.
+
+A bounded scrub checks whole fragments. If `short_read` is true, the
+reported byte count and checksum cover only the verified prefix.
+Corruption in that prefix still returns an error. Scrubbing does not
+repair objects or verify receipts and cursors.
+
 ## Storage format
 
 **Use a fresh prefix for s3wal.** The current format rejects wal3 logs and

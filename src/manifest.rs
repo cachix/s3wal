@@ -42,6 +42,99 @@ pub fn snapshot_setsum(path: &str) -> Result<Setsum, Error> {
 
 ///////////////////////////////////////////// scrubbing /////////////////////////////////////////////
 
+fn corrupt(source: &str, what: impl Into<String>) -> Box<ScrubError> {
+    Box::new(ScrubError::CorruptManifest {
+        manifest: source.into(),
+        what: what.into(),
+    })
+}
+
+// A sequence number identifies a fragment, regardless of how many records
+// it contains. The first number may be unknown for a snapshot or a subrange.
+pub(crate) fn check_sequence(
+    fragments: &[Fragment],
+    first: Option<FragmentSeqNo>,
+) -> Result<(), Box<ScrubError>> {
+    let Some(head) = fragments.first() else {
+        return Ok(());
+    };
+    let mut expected = first.unwrap_or(head.seq_no.max(FragmentSeqNo::BEGIN));
+    for (i, frag) in fragments.iter().enumerate() {
+        if i > 0 {
+            expected = expected
+                .successor()
+                .ok_or_else(|| corrupt(&frag.path, "fragment sequence overflow"))?;
+        }
+        if frag.seq_no != expected {
+            return Err(Box::new(ScrubError::NonContiguousFragments {
+                expected,
+                got: frag.seq_no,
+            }));
+        }
+    }
+    Ok(())
+}
+
+// A root contains a snapshot prefix and a direct fragment tail. Snapshot
+// pointers carry record ranges, but do not say how many fragments they cover.
+fn scrub_layout(
+    source: &str,
+    snapshots: &[SnapshotPointer],
+    fragments: &[Fragment],
+    mut next: Option<LogPosition>,
+    first_seq: Option<FragmentSeqNo>,
+) -> Result<ScrubSuccess, Box<ScrubError>> {
+    if snapshots.iter().any(|p| p.depth == 0) {
+        return Err(corrupt(source, "zero snapshot depth"));
+    }
+    let mut bytes_read = 0u64;
+    let mut calculated_setsum = Setsum::default();
+    let ranges = snapshots
+        .iter()
+        .map(|p| (p.start, p.limit, p.num_bytes, p.setsum))
+        .chain(
+            fragments
+                .iter()
+                .map(|f| (f.start, f.limit, f.num_bytes, f.setsum)),
+        );
+    for (start, limit, bytes, sum) in ranges {
+        if start >= limit || next.is_some_and(|expected| start != expected) {
+            return Err(corrupt(
+                source,
+                format!("invalid range {start:?}..{limit:?}, expected start {next:?}"),
+            ));
+        }
+        next = Some(limit);
+        bytes_read = bytes_read
+            .checked_add(bytes)
+            .ok_or_else(|| corrupt(source, "byte count overflow"))?;
+        calculated_setsum += sum;
+    }
+    if snapshots.is_empty() {
+        check_sequence(fragments, first_seq)?;
+    } else {
+        check_sequence(fragments, None)?;
+        if let (Some(first), Some(tail)) = (first_seq, fragments.first()) {
+            // Each snapshot contains at least one fragment, and each
+            // fragment contains at least one record. Check exact adjacency
+            // across snapshot boundaries when the reader resolves them.
+            let hidden = tail.seq_no.as_u64().checked_sub(first.as_u64());
+            let records = tail.start.offset() - snapshots[0].start.offset();
+            if !hidden.is_some_and(|n| (snapshots.len() as u64..=records).contains(&n)) {
+                return Err(corrupt(
+                    source,
+                    "fragment sequence inconsistent with snapshot prefix",
+                ));
+            }
+        }
+    }
+    Ok(ScrubSuccess {
+        calculated_setsum,
+        bytes_read,
+        short_read: false,
+    })
+}
+
 ////////////////////////////////////////// SnapshotPointer /////////////////////////////////////////
 
 /// A SnapshotPointer is a pointer to a snapshot.
@@ -94,73 +187,47 @@ impl Snapshot {
             + self.fragments.iter().map(|f| f.num_bytes).sum::<u64>()
     }
 
-    /// Scrub the setsums of this snapshot and compare to the fragments.
+    /// Validate one snapshot without fetching its children.
     pub fn scrub(&self) -> Result<ScrubSuccess, Box<ScrubError>> {
-        if !self.fragments.is_empty() && !self.snapshots.is_empty() {
-            return Err(ScrubError::CorruptManifest {
-                manifest: self.path.to_string(),
-                what: format!(
-                "snapshot contains both fragments and snapshots in {}: fragments:{} snapshots:{}",
-                self.path,
-                self.fragments.len(),
-                self.snapshots.len(),
-            ),
-            }
-            .into());
+        if self.fragments.is_empty() == self.snapshots.is_empty() {
+            return Err(corrupt(
+                &self.path,
+                "expected either fragments or child snapshots",
+            ));
         }
-        let mut calculated_setsum = Setsum::default();
-        let mut bytes_read = 0u64;
-        for snapshot in self.snapshots.iter() {
-            calculated_setsum += snapshot.setsum;
-            bytes_read += snapshot.num_bytes;
+        if self.depth == 0 || self.snapshots.iter().any(|s| s.depth >= self.depth) {
+            return Err(corrupt(&self.path, "snapshot depth does not decrease"));
         }
-        let depth = self.snapshots.iter().map(|s| s.depth).max().unwrap_or(0);
-        if depth >= self.depth {
-            return Err(Box::new(ScrubError::CorruptManifest {
-                manifest: self.path.to_string(),
-                what: format!(
-                    "expected snapshot depth is not monotonoic for {}",
-                    self.path
-                ),
-            }));
+        let result = scrub_layout(&self.path, &self.snapshots, &self.fragments, None, None)?;
+        if result.calculated_setsum != self.setsum
+            || self.path != unprefixed_snapshot_path(self.setsum)
+        {
+            return Err(corrupt(
+                &self.path,
+                "snapshot setsum, contents and path disagree",
+            ));
         }
-        for frag in self.fragments.iter() {
-            calculated_setsum += frag.setsum;
-            bytes_read += frag.num_bytes;
+        Ok(result)
+    }
+
+    pub(crate) fn validate_for(&self, pointer: &SnapshotPointer) -> Result<(), Error> {
+        let checked = self
+            .scrub()
+            .map_err(|e| Error::CorruptManifest(e.to_string()))?;
+        // A GC split can reuse a shallower object with identical contents.
+        if self.depth > pointer.depth
+            || self.path != pointer.path_to_snapshot
+            || self.setsum != pointer.setsum
+            || checked.bytes_read != pointer.num_bytes
+            || self.minimum_log_position() != pointer.start
+            || self.limiting_log_position() != pointer.limit
+        {
+            return Err(Error::CorruptManifest(format!(
+                "snapshot does not match pointer {}",
+                pointer.path_to_snapshot
+            )));
         }
-        if calculated_setsum != self.setsum {
-            return Err(ScrubError::CorruptManifest{
-                manifest: self.path.to_string(),
-                what: format!(
-                "expected snapshot setsum does not match observed contents in {}: expected:{} != observed:{}",
-                self.path,
-                self.setsum.hexdigest(),
-                calculated_setsum.hexdigest()
-            )}.into());
-        }
-        let path_setsum = snapshot_setsum(&self.path).map_err(|_| ScrubError::CorruptManifest {
-            manifest: self.path.to_string(),
-            what: format!(
-                "expected snapshot setsum does not match observed path in {}: expected:{}",
-                self.path,
-                self.setsum.hexdigest(),
-            ),
-        })?;
-        if path_setsum != self.setsum {
-            return Err(ScrubError::CorruptManifest{
-                manifest: self.path.to_string(),
-                what: format!(
-                "expected snapshot setsum does not match observed path in {}: expected:{} != observed:{}",
-                self.path,
-                self.setsum.hexdigest(),
-                path_setsum.hexdigest(),
-            )}.into());
-        }
-        Ok(ScrubSuccess {
-            calculated_setsum,
-            bytes_read,
-            short_read: false,
-        })
+        Ok(())
     }
 
     /// Return the the next address to insert into the log.
@@ -301,7 +368,7 @@ impl Manifest {
                 tracing::info!("generating snapshot {path}");
                 return Some(Snapshot {
                     path,
-                    depth: snapshot_depth + 1,
+                    depth: snapshot_depth.checked_add(1)?,
                     setsum,
                     writer,
                     snapshots,
@@ -355,50 +422,31 @@ impl Manifest {
     /// snapshot and removes from the manifest all data that is now part of the snapshot.
     pub fn apply_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         self.scrub()?;
-        if snapshot.fragments.len() > self.fragments.len() {
-            return Err(Error::CorruptManifest(format!(
-                "snapshot has more fragments than manifest: {} > {}",
-                snapshot.fragments.len(),
-                self.fragments.len()
-            )));
-        }
-        for (idx, (lhs, rhs)) in
-            std::iter::zip(self.fragments.iter(), snapshot.fragments.iter()).enumerate()
+        snapshot.scrub()?;
+        // A new leaf replaces the oldest direct fragments. An internal
+        // snapshot replaces the newest pointers. Check the exact entries
+        // before mutating, including paths and ranges not covered by Setsum.
+        if !self.fragments.starts_with(&snapshot.fragments)
+            || snapshot.fragments.len() >= self.fragments.len()
+            || !self.snapshots.ends_with(&snapshot.snapshots)
         {
-            if lhs != rhs {
-                return Err(Error::CorruptManifest(format!(
-                    "fragment {} does not match: {:?} != {:?}",
-                    idx, lhs, rhs
-                )));
-            }
+            return Err(Error::CorruptManifest(
+                "snapshot must replace adjacent entries and leave a fragment tail".into(),
+            ));
         }
-        // Remove all snapshots now part of the current snapshot.
         self.snapshots
-            .retain(|s| !snapshot.snapshots.iter().any(|t| t.setsum == s.setsum));
-        // Remove all fragments referenced by the snapshot.
-        // This assumes the fragments are in offset order and that the snapshot is a contiguous set
-        // of fragments.
-        // The setsum is intended to catch cases where this doesn't hold.
-        self.fragments = self.fragments.split_off(snapshot.fragments.len());
-        self.snapshots.push(SnapshotPointer {
-            setsum: snapshot.setsum,
-            path_to_snapshot: snapshot.path.clone(),
-            depth: snapshot.depth,
-            start: snapshot.minimum_log_position(),
-            limit: snapshot.limiting_log_position(),
-            num_bytes: snapshot.num_bytes(),
-        });
+            .truncate(self.snapshots.len() - snapshot.snapshots.len());
+        self.fragments.drain(..snapshot.fragments.len());
+        self.snapshots.push(snapshot.to_pointer());
         self.scrub()?;
         Ok(())
     }
 
-    /// Can the fragment be applied to the manifest.  True iff sequentiality.
-    ///
-    /// Once upon a time there was more parallelism in s3wal and this was a more interesting.  Now
-    /// it mostly returns true unless internal invariants are violated.
+    /// A valid append advances both the next sequence number and the record offset.
     pub fn can_apply_fragment(&self, fragment: &Fragment) -> bool {
         Some(fragment.seq_no) == self.next_fragment_seq_no()
-            && fragment.start.offset() < fragment.limit.offset()
+            && fragment.start == self.next_write_timestamp()
+            && fragment.start < fragment.limit
     }
 
     /// Modify the manifest to apply the fragment to it.
@@ -498,82 +546,42 @@ impl Manifest {
         }
     }
 
-    /// Scrub the manifest without doing I/O.
+    /// Check the root without I/O. Use [crate::LogReader::scrub] with
+    /// unlimited limits to verify the complete sequence through snapshots.
     pub fn scrub(&self) -> Result<ScrubSuccess, Box<ScrubError>> {
-        let mut calculated_setsum = Setsum::default();
-        let mut bytes_read = 0u64;
-        for snapshot in self.snapshots.iter() {
-            calculated_setsum += snapshot.setsum;
-            bytes_read += snapshot.num_bytes;
+        let first = self.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
+        if first == FragmentSeqNo::ZERO
+            || (first > FragmentSeqNo::BEGIN && self.initial_offset.is_none())
+        {
+            return Err(corrupt("manifest", "invalid initial fragment boundary"));
         }
-        for frag in self.fragments.iter() {
-            calculated_setsum += frag.setsum;
-            bytes_read += frag.num_bytes;
+        if !self.snapshots.is_empty() && self.fragments.is_empty() {
+            // next_fragment_seq_no relies on the last direct fragment.
+            return Err(corrupt(
+                "manifest",
+                "snapshot prefix without a fragment tail",
+            ));
         }
-        if self.setsum != calculated_setsum + self.collected {
-            return Err(ScrubError::CorruptManifest{
-                manifest: format!("{:?}", self),
-                what: format!(
-                "expected manifest setsum does not match observed contents: expected:{} != observed:{}+{}",
-                self.setsum.hexdigest(),
-                calculated_setsum.hexdigest(), self.collected.hexdigest(),
-            )}.into());
+        let result = scrub_layout(
+            "manifest",
+            &self.snapshots,
+            &self.fragments,
+            Some(self.initial_offset.unwrap_or(LogPosition::from_offset(1))),
+            Some(first),
+        )?;
+        if self.setsum != result.calculated_setsum + self.collected {
+            return Err(corrupt(
+                "manifest",
+                "manifest setsum does not match retained and collected records",
+            ));
         }
-        for (lhs, rhs) in std::iter::zip(self.snapshots.iter(), self.snapshots.iter().skip(1)) {
-            if lhs.limit != rhs.start {
-                return Err(ScrubError::CorruptManifest {
-                    manifest: format!("{:?}", self),
-                    what: format!(
-                        "expected snapshots to be sequential within the manifest: gap {:?} -> {:?}",
-                        lhs.limit, rhs.start,
-                    ),
-                }
-                .into());
-            }
+        if self.acc_bytes < result.bytes_read {
+            return Err(corrupt(
+                "manifest",
+                "retained bytes exceed accumulated bytes",
+            ));
         }
-        for (lhs, rhs) in std::iter::zip(self.fragments.iter(), self.fragments.iter().skip(1)) {
-            if lhs.limit != rhs.start {
-                return Err(ScrubError::CorruptManifest {
-                    manifest: format!("{:?}", self),
-                    what: format!(
-                        "expected fragments to be sequential within the manifest: gap {:?} -> {:?}",
-                        lhs.limit, rhs.start,
-                    ),
-                }
-                .into());
-            }
-        }
-        if let (Some(snap), Some(frag)) = (self.snapshots.last(), self.fragments.first()) {
-            if snap.limit != frag.start {
-                return Err(ScrubError::CorruptManifest {
-                    manifest: format!("{:?}", self),
-                    what: format!(
-                        "expected snapshots-fragments to be sequential within the manifest: gap {:?} -> {:?}",
-                        snap.limit, frag.start,
-                    ),
-                }
-                .into());
-            }
-        }
-        if let Some(initial_offset) = self.initial_offset {
-            let oldest_timestamp = self.oldest_timestamp();
-            if initial_offset != oldest_timestamp {
-                return Err(ScrubError::CorruptManifest {
-                    manifest: format!("{:?}", self),
-                    what: format!(
-                        "expected initial offset to be equal to oldest timestamp when present: gap {:?} != {:?}",
-                        initial_offset, oldest_timestamp,
-                    ),
-                }
-                .into());
-            }
-        }
-        // TODO(rescrv):  Check the sequence numbers for sequentiality.
-        Ok(ScrubSuccess {
-            calculated_setsum,
-            bytes_read,
-            short_read: false,
-        })
+        Ok(result)
     }
 
     /// The next sequence number to generate, or None if the log has exhausted them.

@@ -292,7 +292,10 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         short_read: &mut bool,
     ) -> Result<Vec<Fragment>, Error> {
         let log_position_range = if let Some(max_records) = limits.max_records {
-            (from, from + max_records)
+            (
+                from,
+                LogPosition::from_offset(from.offset().saturating_add(max_records)),
+            )
         } else {
             (from, LogPosition::MAX)
         };
@@ -317,6 +320,8 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
                     async move {
                         if let Some(cache) = cache {
                             if let Some(snapshot) = cache.get(s).await? {
+                                snapshot.validate_for(s)?;
+                                s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
                                 return Ok(Some(snapshot));
                             }
                             let snap = self.manifest_consumer.snapshot_load(s).await?;
@@ -357,6 +362,13 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         }
         fragments.retain(|f| f.limit > from);
         fragments.sort_by_key(|f| f.start.offset());
+        // Pointer metadata cannot prove adjacency across different leaves.
+        // Check the resolved window, anchored only at the retained boundary.
+        let first = fragments
+            .first()
+            .filter(|f| f.start == manifest.oldest_timestamp())
+            .map(|_| manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN));
+        crate::manifest::check_sequence(&fragments, first)?;
         Ok(post_process_fragments(fragments, from, limits, short_read))
     }
 
@@ -372,6 +384,15 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         // A stale writer can recreate a collected key at the same offset.
         // Its CRC verifies the object itself, but only the manifest setsum
         // ties it to the fragment selected by this reader.
+        if decoded.2 != fragment.num_bytes
+            || fragment.start.offset().checked_add(decoded.1.len() as u64)
+                != Some(fragment.limit.offset())
+        {
+            return Err(Error::CorruptFragment(format!(
+                "fragment {} does not match manifest size or range",
+                fragment.path
+            )));
+        }
         if decoded.0 != fragment.setsum {
             return Err(Error::CorruptFragment(format!(
                 "fragment {} does not match the manifest setsum",
@@ -428,6 +449,9 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             .await
     }
 
+    /// Verify the root and every selected snapshot and fragment.
+    /// A successful bounded scrub reports only the bytes and checksum it
+    /// actually verified. Check `short_read` before treating it as a full audit.
     #[tracing::instrument(skip(self), ret)]
     pub async fn scrub(&self, limits: Limits) -> Result<ScrubSuccess, Vec<Error>> {
         let Some((manifest, _)) = self
@@ -519,12 +543,12 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
                 }
             })
             .collect::<Vec<_>>();
-        if futures.is_empty() {
-            return Ok(ScrubSuccess {
-                calculated_setsum: manifest_scrub_success.calculated_setsum,
-                bytes_read: 0,
-                short_read: manifest_scrub_success.short_read,
-            });
+        // A record limit can exclude whole snapshots before file and byte
+        // limits run. Do not compare a partial checksum with the whole log.
+        if limits.max_records.is_some()
+            && fragments.last().map_or(from, |f| f.limit) < manifest.next_write_timestamp()
+        {
+            short_read = true;
         }
         let mut calculated_setsum = Setsum::default();
         let mut bytes_read = 0u64;
@@ -553,8 +577,8 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             )];
             ret.extend(errors);
             Err(ret)
-        } else if short_read {
-            Err(vec![Error::Success])
+        } else if !errors.is_empty() {
+            Err(errors)
         } else {
             Ok(observed_scrub_success)
         }

@@ -142,6 +142,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writer_matches_the_frozen_v2_fragment_byte_for_byte() {
+        let expected = include_bytes!(
+            "../tests/fixtures/v2/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
+        );
+        let upload_id = [
+            160, 42, 139, 111, 128, 187, 73, 88, 183, 83, 158, 110, 238, 93, 105, 89,
+        ];
+        let (encoded, sum) = encode_with_id(
+            LogPosition::from_offset(3),
+            &[&b""[..], &[0, 255, 1], b"wal"],
+            1_797_480_554_251_958,
+            upload_id,
+        )
+        .unwrap();
+        assert_eq!(&encoded, expected);
+        assert_eq!(
+            sum.hexdigest(),
+            "5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
+        );
+    }
+
+    #[test]
     fn checksum_is_stable_across_batch_boundaries_and_gc() {
         let start = LogPosition::from_offset(42);
         let messages = [b"one".to_vec(), vec![], b"three".to_vec()];

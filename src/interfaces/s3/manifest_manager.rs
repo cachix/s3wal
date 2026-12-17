@@ -90,8 +90,16 @@ impl Staging {
         let mut next_seq_no_to_apply = self.next_seq_no_to_apply;
         fragments.sort_by_key(|(fragment, _)| fragment.seq_no);
         for (fragment, tx) in fragments.into_iter() {
-            if fragment.seq_no == next_seq_no_to_apply && new_manifest.can_apply_fragment(&fragment)
-            {
+            if fragment.seq_no == next_seq_no_to_apply {
+                // A wrong offset at the expected slot cannot be fixed by
+                // waiting for an earlier submission.
+                if !new_manifest.can_apply_fragment(&fragment) {
+                    let _ = tx.send(Some(Error::CorruptManifest(format!(
+                        "invalid record range at fragment {}",
+                        fragment.seq_no
+                    ))));
+                    continue;
+                }
                 let Some(next) = next_seq_no_to_apply.successor() else {
                     tracing::error!(
                         "fragment sequence number exhausted at {:?}",
@@ -702,7 +710,12 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             path: path.to_string(),
             seq_no: *seq_no,
             start: *log_position,
-            limit: *log_position + num_records,
+            limit: LogPosition::from_offset(
+                log_position
+                    .offset()
+                    .checked_add(num_records)
+                    .ok_or_else(|| Error::CorruptManifest("fragment offset overflow".into()))?,
+            ),
             num_bytes,
             setsum,
         };
@@ -771,7 +784,9 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             let staging = self.staging.lock().unwrap();
             staging.stable.manifest.clone()
         };
-        Garbage::new(&stable, &*self.snapshot_cache, self, first_to_keep).await
+        // Route cache hits through snapshot_load so they get the same
+        // pointer and layout checks as objects fetched from storage.
+        Garbage::new(&stable, &(), self, first_to_keep).await
     }
 
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error> {
@@ -786,6 +801,10 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     }
 
     async fn snapshot_install(&self, snapshot: &Snapshot) -> Result<SnapshotPointer, Error> {
+        snapshot
+            .scrub()
+            .map_err(|e| Error::CorruptManifest(e.to_string()))?;
+        super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
         let exp_backoff = crate::backoff::ExponentialBackoff::new(
             self.throttle.throughput as f64,
             self.throttle.headroom as f64,

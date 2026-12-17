@@ -1003,21 +1003,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 .snapshot_load(&ptr)
                 .await?
                 .ok_or_else(|| Error::CorruptManifest("missing first retained snapshot".into()))?;
-            snapshot.scrub()?;
-            // Splitting a snapshot can reuse a shallower object with the
-            // same setsum. Depth must still decrease at every descent.
-            if snapshot.depth > ptr.depth
-                || snapshot.to_pointer()
-                    != (crate::SnapshotPointer {
-                        depth: snapshot.depth,
-                        ..ptr
-                    })
-                || (snapshot.snapshots.is_empty() && snapshot.fragments.is_empty())
-            {
-                return Err(Error::CorruptManifest(
-                    "invalid first retained snapshot".into(),
-                ));
-            }
+            snapshot.validate_for(&ptr)?;
             pointer = snapshot.snapshots.first().cloned();
             first = snapshot.fragments.first().cloned();
         }
