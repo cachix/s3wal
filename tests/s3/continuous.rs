@@ -1,7 +1,11 @@
 //! Independent keyed producers with a concurrent replay and collection loop.
 mod profile;
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
 
 use futures::TryStreamExt;
 use s3wal::{
@@ -13,6 +17,7 @@ use tokio::{
 };
 
 use crate::gc_recovery::{open_with_profile, PREFIX, SMALL_SNAPSHOTS};
+use crate::requests::Requests;
 
 const WRITERS: usize = 4;
 const KEYS_PER_ROUND: usize = 1 + 2 * WRITERS;
@@ -27,16 +32,23 @@ fn keys(round: usize, writer: usize) -> [usize; 3] {
     [shared, private, private + 1]
 }
 
+#[derive(Default)]
+struct ProducerStats {
+    retries: usize,
+    batches: Vec<Duration>,
+}
+
 async fn produce(
     log: S3LogWriter,
     writer: usize,
     rounds: usize,
     tx: mpsc::Sender<[LogPosition; 3]>,
-) -> usize {
-    let mut retries = 0;
+) -> ProducerStats {
+    let mut stats = ProducerStats::default();
     for round in 0..rounds {
         let ids = keys(round, writer);
         let mut attempt = 0;
+        let started = Instant::now();
         let positions = loop {
             let entries = ids.map(entry).into_iter().collect();
             match log.append_keyed(entries).await {
@@ -47,19 +59,20 @@ async fn produce(
                     | Error::LogContentionDurable,
                 ) if attempt < 16 => {
                     attempt += 1;
-                    retries += 1;
+                    stats.retries += 1;
                     tokio::task::yield_now().await;
                 }
                 Err(e) => panic!("writer {writer}, round {round}: {e:?}"),
             }
         };
+        stats.batches.push(started.elapsed());
         // Retry one member separately while the other producers advance.
         let (key, data) = entry(ids[2]);
         assert_eq!(log.append_once(&key, data).await.unwrap(), positions[2]);
         tx.send(positions.try_into().unwrap()).await.unwrap();
     }
     log.close().await.unwrap();
-    retries
+    stats
 }
 
 async fn collect(
@@ -94,16 +107,17 @@ async fn collect(
 
 async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) {
     let mut stats = profile::Profile::new();
+    let requests = Requests::default();
+    let endpoint = std::env::var("S3WAL_TEST_ENDPOINT").ok();
+    let rtt_ms = Requests::configured_rtt_ms(endpoint.is_some()).unwrap();
     let prefix = format!("test-{}", uuid::Uuid::new_v4());
     let memory = Arc::new(object_store::memory::InMemory::new());
     let client = || {
-        let disk = match std::env::var("S3WAL_TEST_ENDPOINT") {
-            Ok(endpoint) => crate::support::s3_store(
-                endpoint,
-                prefix.clone(),
-                object_store::client::ReqwestConnector::default(),
-            ),
-            Err(_) => memory.clone(),
+        let disk = match &endpoint {
+            Some(endpoint) => {
+                crate::support::s3_store(endpoint.clone(), prefix.clone(), requests.clone())
+            }
+            None => memory.clone(),
         };
         crate::receipt_gc::measured(disk)
     };
@@ -144,6 +158,9 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
     let mut next = 1;
     let mut gc_retries = 0;
     let mut advances = 0;
+    // Exclude setup and the final receipt audit from the HTTP and time samples.
+    requests.take();
+    requests.rtt_ms.store(rtt_ms.into(), Ordering::Relaxed);
     let started = Instant::now();
     start.wait().await;
     let mut oldest = 1;
@@ -185,8 +202,11 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
         advances += usize::from(current > oldest);
         oldest = current;
     }
-    let retries = producers.join_all().await;
+    let results = producers.join_all().await;
     let elapsed = started.elapsed();
+    requests.rtt_ms.store(0, Ordering::Relaxed);
+    let http = requests.take().iter().sum::<u64>();
+    let added_ms = requests.delay_ns.load(Ordering::Relaxed) as f64 / 1e6 / http.max(1) as f64;
     assert!(advances > 1, "collection only progressed at shutdown");
     assert_eq!(history.len(), rounds * KEYS_PER_ROUND);
     assert_eq!(reader.oldest_timestamp().await.unwrap().offset(), next);
@@ -217,7 +237,17 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
     } else {
         "default"
     });
-    let contention = retries.iter().sum::<usize>();
+    let contention = results.iter().map(|s| s.retries).sum::<usize>();
+    let mut batches: Vec<_> = results.into_iter().flat_map(|s| s.batches).collect();
+    assert_eq!(batches.len(), WRITERS * rounds);
+    batches.sort_unstable();
+    let percentile_ms =
+        |p: usize| batches[(batches.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    eprintln!(
+        "rtt_ms={rtt_ms} added_ms={added_ms:.2} http={http} keys_per_s={:.3} batches={} batch_p50_ms={:.2} batch_p95_ms={:.2}",
+        positions.len() as f64 / elapsed.as_secs_f64(),
+        batches.len(), percentile_ms(50), percentile_ms(95),
+    );
     eprintln!(
         "{WRITERS} writers, {rounds} rounds, {} keys, {} explicit single-key retries, \
          {advances} GC advances, {contention} batch retries on contention, \

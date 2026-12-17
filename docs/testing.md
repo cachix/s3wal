@@ -98,6 +98,24 @@ collector retires that prefix while producers continue. Once all
 fragments are gone, a fresh writer retries every key and checks that
 the original positions survive without changing the manifest.
 
+To simulate network delay, set `S3WAL_BENCH_RTT_MS` with an S3 endpoint.
+For example, run the [independent client comparison](../benchmarks/results.md#network-delay-during-collection)
+with 30 ms added to each HTTP attempt.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_independent_clients -- --nocapture
+```
+
+The timed loop starts when the writers are released and ends after the
+writers close and collection finishes. It excludes setup and the final
+audit. `http` counts all HTTP attempts in this interval, including retries.
+`added_ms` is the mean measured delay per attempt. `keys_per_s` counts
+distinct keys, including each shared key once. Batch p50 and p95 measure
+one three-key append through any contention retries. The separate
+single-key retry and time waiting for the collector are outside that
+batch sample but count toward the loop time.
+
 The [upload counts](../benchmarks/results.md#competing-snapshot-uploads)
 cover the whole run, including setup and audit. Subtract
 `snapshot_creates` from `snapshot_puts` to count unsuccessful attempts.

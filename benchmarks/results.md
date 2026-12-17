@@ -781,6 +781,48 @@ version uploaded snapshots. Manifest conflicts fell from 597 to 117,
 total PUTs from 3,180 to 2,389 and reads from 6,362 to 5,014. The loop
 took 13.8 seconds in total before the change and 15.9 seconds after it.
 
+### Network delay during collection
+
+Checking the ETag reduced manifest conflicts in every pair. It saved
+18–19% of HTTP requests at 0 and 5 ms, but less than 1% at 30 ms.
+Each version finished faster in two of four pairs at every delay.
+At 30 ms, three pairs had higher p95 batch latency with the check.
+These runs show no consistent throughput improvement.
+
+We repeated the [competing manifest writes](#competing-manifest-writes)
+workload with a fixed delay on each HTTP attempt. To reproduce a run,
+use the same test and benchmark files for both versions and switch only
+the library under `src/` between `a24a8b2` and `66bee1b`.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_independent_clients -- --nocapture
+```
+
+Four writers and one collector used separate clients on loopback
+RustFS 1.0.6. Each run verified 108 keys after collection. At each
+delay we ran four pairs across two fresh servers, with each version
+going first twice. The [individual runs](collection-rtt.csv) include
+the measured delay and retry counts.
+
+| Added RTT (ms) | Version | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Before | 1,021 | 49.63 | 19.85 | 337 | 834 |
+| 0 | ETag check | 327 | 40.60 | 19.65 | 337 | 791 |
+| 5 | Before | 685 | 35.60 | 10.42 | 595 | 1,002 |
+| 5 | ETag check | 104 | 28.89 | 11.27 | 514 | 1,145 |
+| 30 | Before | 471 | 28.13 | 3.41 | 1,194 | 4,367 |
+| 30 | ETag check | 62 | 27.92 | 3.47 | 1,772 | 4,604 |
+
+Conflicts are rejected manifest writes summed over four runs. HTTP
+attempts per key and keys/s use the combined write, replay and
+collection loops, excluding setup and audit. Each latency column is
+the median of four per-run percentiles. Each run timed 48 three-key
+batches, including contention retries. The simulated delay adds to
+the local service time. The measured mean additions were 5.32 and
+30.51 ms. These tests do not model remote service times, bandwidth
+limits or variable network delay.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a
