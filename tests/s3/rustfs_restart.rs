@@ -20,6 +20,7 @@ use crate::common::assert_numbered_replay;
 
 mod collection;
 mod concurrent;
+mod receipts;
 
 const ACCESS: &str = "s3wal-local";
 const BUCKET: &str = "s3wal-tests";
@@ -161,9 +162,20 @@ enum Cut {
     StoredManifest,
 }
 
-// Forward a signed PUT up to a reproducible boundary, withholding its response.
-async fn intercept(client: &mut BufReader<TcpStream>, server: &mut TcpStream, cut: Cut) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Boundary {
+    HalfBody,
+    Accepted,
+}
+
+// Forward signed headers, leaving the final blank line and body for the relay.
+async fn read_put(
+    client: &mut BufReader<TcpStream>,
+    server: &mut TcpStream,
+) -> (Vec<u8>, Option<String>) {
     let mut length = None;
+    let mut if_match = None;
+    let mut create = false;
     loop {
         let mut line = String::new();
         assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
@@ -173,15 +185,29 @@ async fn intercept(client: &mut BufReader<TcpStream>, server: &mut TcpStream, cu
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = Some(value.trim().parse::<usize>().unwrap());
+            } else if name.eq_ignore_ascii_case("if-match") {
+                if_match = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("if-none-match") {
+                assert_eq!(value.trim(), "*");
+                create = true;
             }
         }
         server.write_all(line.as_bytes()).await.unwrap();
     }
+    assert_ne!(
+        create,
+        if_match.is_some(),
+        "expected one conditional header"
+    );
     let mut body = vec![0; length.expect("PUT must specify a length")];
     client.read_exact(&mut body).await.unwrap();
-    let mut server = BufReader::new(server);
+    (body, if_match)
+}
+
+// Stop at the chosen boundary without delivering the response to the client.
+async fn forward_put(server: &mut BufReader<TcpStream>, body: &[u8], boundary: Boundary) -> String {
     let mut response = String::new();
-    if matches!(cut, Cut::DuringFragment | Cut::DuringManifest) {
+    if boundary == Boundary::HalfBody {
         // Get a handshake from RustFS before sending only half the body.
         server
             .write_all(b"Expect: 100-continue\r\n\r\n")
@@ -192,10 +218,11 @@ async fn intercept(client: &mut BufReader<TcpStream>, server: &mut TcpStream, cu
         server.write_all(&body[..body.len() / 2]).await.unwrap();
     } else {
         server.write_all(b"\r\n").await.unwrap();
-        server.write_all(&body).await.unwrap();
+        server.write_all(body).await.unwrap();
         server.read_line(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     }
+    response
 }
 
 async fn exercise(server: &mut RustFs, cut: Cut) {
@@ -257,7 +284,13 @@ async fn exercise(server: &mut RustFs, cut: Cut) {
             continue;
         }
 
-        intercept(&mut client, &mut upstream, cut).await;
+        let (body, _) = read_put(&mut client, &mut upstream).await;
+        let boundary = match cut {
+            Cut::DuringFragment | Cut::DuringManifest => Boundary::HalfBody,
+            _ => Boundary::Accepted,
+        };
+        let mut upstream = BufReader::new(upstream);
+        forward_put(&mut upstream, &body, boundary).await;
         server.kill();
         interrupted = true;
         if cut == Cut::UnavailableReadback {

@@ -1,3 +1,5 @@
+pub(crate) mod keyed;
+
 use std::{env, process, time::Duration};
 
 use futures::future::try_join_all;
@@ -70,12 +72,16 @@ impl HttpService for CrashClient {
     }
 }
 
-async fn worker(endpoint: String, prefix: String, point: Point) -> ! {
+fn start_watchdog() {
     // A stuck writer should fail the test, never look like the intended exit.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
         process::exit(124);
     });
+}
+
+async fn worker(endpoint: String, prefix: String, point: Point) -> ! {
+    start_watchdog();
     let store = support::s3_store(endpoint, prefix, point);
     let log = open_with_profile(store, "orders", "child", Profile::Throughput)
         .await
@@ -97,14 +103,13 @@ async fn worker(endpoint: String, prefix: String, point: Point) -> ! {
 }
 
 fn crash_at(prefix: &str, point: Point) {
+    run_child("crash_recovery::writer_process_crash", prefix, point);
+}
+
+fn run_child(test: &str, prefix: &str, point: impl serde::Serialize + std::fmt::Debug) {
     let output = process::Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "crash_recovery::writer_process_crash",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(WORKER, serde_json::to_string(&(prefix, point)).unwrap())
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env(WORKER, serde_json::to_string(&(prefix, &point)).unwrap())
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(CRASH), "{point:?}: {output:?}");

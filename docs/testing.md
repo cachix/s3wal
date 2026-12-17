@@ -59,7 +59,7 @@ below cover process and server failure.
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
-`--aws-sigv4` support. This command includes all four crash tests and
+`--aws-sigv4` support. This command includes all six crash tests and
 discards the local bucket when it finishes.
 
 ```sh
@@ -71,6 +71,23 @@ shared bucket and stops a writer before and after fragment upload, after
 manifest publication, and after acknowledgement. It also interrupts
 orphan recovery on both sides of the conditional manifest write.
 
+To run just the keyed writer crash test, use
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --test s3 keyed_writer_process_crash -- --ignored --nocapture
+```
+
+The test stops a writer before its first PUT, after each successful PUT
+but before the client sees the response, and after the API returns.
+It covers single keys, atomic batches, groups with an existing key and
+a pending claim whose slot was taken by an unrelated upload. Identical
+payloads make a wrong key-to-position mapping visible in the assertions.
+
+Before reopening, the parent checks the stored receipts, fragment and
+manifest. Two fresh writers then race on the same conditional receipt
+write. A third writer verifies retries, conflicts, replay and the next
+append after another reopen.
+
 Each server crash test starts a private loopback RustFS process with
 temporary credentials and storage. These tests ignore `S3WAL_TEST_ENDPOINT`.
 
@@ -80,6 +97,20 @@ One outage lasts through the writer's readback,
 which must report `Indeterminate`. The test restarts RustFS on the same
 data directory and checks replay and the next append without resubmitting
 the record. This exercises process failure while the host stays running.
+
+The receipt test stops RustFS halfway through a receipt PUT and again in a
+separate run after RustFS reports success but before the writer sees it.
+It covers claims, changes to a batch member's index, moving a claim to a
+new slot and completing a receipt. A partial write must leave the previous
+bytes and ETag intact, or leave the key absent on creation. An accepted
+write must survive byte for byte. Two writers then retry against the
+restarted server and check the returned positions against replay.
+
+To run just these 24 cases, put `rustfs` and `curl` on PATH and run
+
+```sh
+cargo test --locked --test s3 receipt_writes_survive_restarts -- --ignored --nocapture
+```
 
 The concurrent test runs four independent `MultiWriter` clients against one
 log. In each of four rounds they race for the same position. The test
@@ -99,7 +130,7 @@ collector to recover an unpublished fragment and append new records.
 The test verifies replay, the retention boundary and physical deletion
 after each round and one final restart.
 
-To run all three server crash tests, put `rustfs` and `curl` on PATH and run
+To run all four server crash tests, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 rustfs_restart -- --ignored
