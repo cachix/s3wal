@@ -56,6 +56,18 @@ recovery with stale manifests, and retries after a key leaves the local
 history. The simulation controls request ordering in memory. The RustFS tests
 below cover process and server failure.
 
+## Race keyed retries against garbage collection
+
+```sh
+cargo test --locked --test s3 receipt_gc::
+bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_gc::
+```
+
+These tests pause a retry while it reads a receipt, snapshot or fragment.
+A second writer can complete or move the claim before collection. The
+tests check the original retry and a fresh writer against the retained
+records. They also verify that damage to a live object still surfaces.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with

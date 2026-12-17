@@ -1,0 +1,384 @@
+//! Hold an actual retry across collection, on either InMemory or RustFS.
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
+
+use futures::stream::BoxStream;
+use object_store::{path::Path, *};
+use s3wal::{prefixed_fragment_path, FragmentSeqNo, LogPosition, S3LogWriter, Storage};
+use tokio::sync::Notify;
+
+use crate::gc_recovery::{open, replay, PREFIX};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum At {
+    Claimed,
+    Updated,
+    Published,
+    ReceiptRead,
+    BeforeSnapshot,
+    BeforeFragment,
+    FragmentRead,
+}
+
+#[derive(Debug)]
+struct Gate {
+    disk: Arc<dyn ObjectStore>,
+    at: Mutex<Option<At>>,
+    paused: Notify,
+    resume: Notify,
+}
+
+impl Gate {
+    // Drop the returned future to simulate a crash, or resume and await
+    // it after the collector has changed the manifest.
+    async fn hold<F: Future>(&self, at: At, operation: F) -> Pin<Box<F>>
+    where
+        F::Output: std::fmt::Debug,
+    {
+        assert!(self.at.lock().unwrap().replace(at).is_none());
+        let mut operation = Box::pin(operation);
+        tokio::select! {
+            result = &mut operation => panic!("missed {at:?}: {result:?}"),
+            _ = self.paused.notified() => operation,
+        }
+    }
+
+    async fn pause(&self, at: At) {
+        let hit = self
+            .at
+            .lock()
+            .unwrap()
+            .take_if(|point| *point == at)
+            .is_some();
+        if hit {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+impl std::fmt::Display for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("receipt race")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Gate {
+    async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let create = matches!(opts.mode, PutMode::Create);
+        let result = self.disk.put_opts(path, data, opts).await?;
+        if path.as_ref().contains("/idempotency/") {
+            self.pause(if create { At::Claimed } else { At::Updated })
+                .await;
+        }
+        if path.as_ref().ends_with("/MANIFEST") {
+            self.pause(At::Published).await;
+        }
+        Ok(result)
+    }
+
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        let key = path.as_ref();
+        if key.contains("/snapshot/") {
+            self.pause(At::BeforeSnapshot).await;
+        } else if key.ends_with(".s3wal") {
+            self.pause(At::BeforeFragment).await;
+        }
+        let result = self.disk.get_opts(path, opts).await?;
+        if key.contains("/idempotency/") {
+            self.pause(At::ReceiptRead).await;
+        } else if key.ends_with(".s3wal") {
+            self.pause(At::FragmentRead).await;
+        }
+        Ok(result)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.disk.put_multipart_opts(path, opts).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.disk.delete_stream(paths)
+    }
+    fn list(&self, path: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.disk.list(path)
+    }
+    async fn list_with_delimiter(&self, path: Option<&Path>) -> Result<ListResult> {
+        self.disk.list_with_delimiter(path).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+        self.disk.copy_opts(from, to, opts).await
+    }
+}
+
+fn pos(n: u64) -> LogPosition {
+    LogPosition::from_offset(n)
+}
+
+async fn advance_cursor(log: &S3LogWriter, cutoff: u64) {
+    log.reader(Default::default())
+        .await
+        .unwrap()
+        .update_intrinsic_cursor(pos(cutoff), 1, "collector", false)
+        .await
+        .unwrap();
+}
+
+async fn collect(log: &S3LogWriter, cutoff: u64) {
+    advance_cursor(log, cutoff).await;
+    log.garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+}
+
+fn network() -> (Arc<Gate>, Arc<Storage>) {
+    let gate = Arc::new(Gate {
+        disk: crate::support::store(),
+        at: Mutex::new(None),
+        paused: Notify::new(),
+        resume: Notify::new(),
+    });
+    let store = Arc::new(Storage::new(gate.clone()));
+    (gate, store)
+}
+
+// Fragment 1 contains the prefix. Fragment 2 holds two identical records
+// with distinct pending keys, at 2 and 3. Appending 4 puts 1 and 2 under
+// one snapshot so a collector can either split or retire it.
+async fn setup() -> (Arc<Gate>, Arc<Storage>, S3LogWriter) {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    assert_eq!(writer.append(vec![1]).await.unwrap(), pos(1));
+    drop(
+        gate.hold(
+            At::Published,
+            writer.append_keyed(vec![("a", vec![7]), ("b", vec![7])]),
+        )
+        .await,
+    );
+    drop(writer);
+    let peer = open(&store, "peer").await;
+    assert_eq!(peer.append(vec![4]).await.unwrap(), pos(4));
+    let manifest = peer.manifest_and_witness().await.unwrap().manifest;
+    assert_eq!(manifest.snapshots.len(), 1);
+    (gate, store, peer)
+}
+
+async fn race(at: At, complete: bool, cutoff: u64) {
+    let (gate, store, peer) = setup().await;
+    let client = open(&store, "retry").await;
+    let retry = gate.hold(at, client.append_once("b", vec![7])).await;
+    if complete {
+        assert_eq!(peer.append_once("b", vec![7]).await.unwrap(), pos(3));
+    }
+    collect(&peer, cutoff).await;
+    let retired = cutoff == 4;
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
+    if retired {
+        assert!(matches!(
+            store.get(&path).await,
+            Err(Error::NotFound { .. })
+        ));
+    }
+    let before = store
+        .get_with_e_tag(&format!("{PREFIX}/manifest/MANIFEST"))
+        .await
+        .unwrap();
+    gate.resume.notify_one();
+    let result = retry.await;
+    let audit = open(&store, "audit").await;
+    let reopened = audit.append_once("b", vec![7]).await;
+    for result in [result, reopened] {
+        if retired && !complete {
+            assert!(
+                matches!(result, Err(s3wal::Error::IdempotencyExpired)),
+                "{at:?} {result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), pos(3), "{at:?}");
+        }
+    }
+    assert!(matches!(
+        audit.append_once("b", vec![9]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(
+        store
+            .get_with_e_tag(&format!("{PREFIX}/manifest/MANIFEST"))
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(audit.append(vec![5]).await.unwrap(), pos(5));
+    if retired {
+        assert_eq!(replay(&store, 4).await, [4, 5]);
+    } else {
+        assert_eq!(replay(&store, 2).await, [7, 7, 4, 5]);
+    }
+}
+
+#[tokio::test]
+async fn completed_while_retry_holds_pending_receipt() {
+    race(At::ReceiptRead, true, 4).await;
+}
+
+#[tokio::test]
+async fn collection_between_manifest_and_fragment_read() {
+    for complete in [false, true] {
+        race(At::BeforeFragment, complete, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn collection_after_fragment_read() {
+    for complete in [false, true] {
+        race(At::FragmentRead, complete, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn collection_replaces_snapshot_but_retains_pending_batch() {
+    // The cursor is inside the batch. GC must keep the entire fragment.
+    race(At::BeforeSnapshot, false, 3).await;
+}
+
+#[tokio::test]
+async fn collection_retires_snapshot_under_retry() {
+    for complete in [false, true] {
+        race(At::BeforeSnapshot, complete, 4).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_retry_follows_an_atomic_claim_moved_before_collection() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    let batch = || vec![vec![7], vec![8]];
+    drop(
+        gate.hold(At::Claimed, writer.append_many_once("batch", batch()))
+            .await,
+    );
+    let retrying = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::ReceiptRead, retrying.append_many_once("batch", batch()))
+        .await;
+
+    // Another upload wins slot 1. Leave a new pending claim at slot 2.
+    let peer = open(&store, "peer").await;
+    assert_eq!(peer.append(vec![7]).await.unwrap(), pos(1));
+    drop(
+        gate.hold(At::Updated, peer.append_many_once("batch", batch()))
+            .await,
+    );
+    collect(&peer, 2).await;
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(2));
+    let audit = open(&store, "audit").await;
+    assert_eq!(
+        audit.append_many_once("batch", batch()).await.unwrap(),
+        pos(2)
+    );
+    assert_eq!(replay(&store, 2).await, [7, 8]);
+}
+
+#[tokio::test]
+async fn late_acknowledgement_can_finish_an_expired_pending_receipt() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    let append = gate
+        .hold(At::Published, writer.append_once("paid", vec![7]))
+        .await;
+    let peer = open(&store, "peer").await;
+    assert_eq!(peer.append(vec![8]).await.unwrap(), pos(2));
+    collect(&peer, 2).await;
+    assert!(matches!(
+        peer.append_once("paid", vec![7]).await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+    gate.resume.notify_one();
+    assert_eq!(append.await.unwrap(), pos(1));
+    assert_eq!(peer.append_once("paid", vec![7]).await.unwrap(), pos(1));
+    assert_eq!(replay(&store, 2).await, [8]);
+}
+
+#[tokio::test]
+async fn live_missing_or_damaged_objects_are_not_expired_claims() {
+    let (_, store, peer) = setup().await;
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
+    let manifest = peer.manifest_and_witness().await.unwrap().manifest;
+    store
+        .put_bytes(&path, vec![1], Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.append_once("b", vec![7]).await,
+        Err(s3wal::Error::CorruptFragment(_))
+    ));
+    store.delete(&path).await.unwrap();
+    assert!(
+        matches!(peer.append_once("b", vec![7]).await, Err(s3wal::Error::StorageError(e)) if matches!(e.as_ref(), Error::NotFound { .. }))
+    );
+    store
+        .delete(&format!(
+            "{PREFIX}/{}",
+            manifest.snapshots[0].path_to_snapshot
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.append_once("b", vec![7]).await,
+        Err(s3wal::Error::CorruptManifest(_))
+    ));
+    assert_eq!(
+        peer.manifest_and_witness().await.unwrap().manifest,
+        manifest
+    );
+}
+
+#[tokio::test]
+async fn published_retention_boundary_applies_before_physical_deletion() {
+    let (gate, store, peer) = setup().await;
+    let client = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::BeforeFragment, client.append_once("b", vec![7]))
+        .await;
+    let gc = Default::default();
+    advance_cursor(&peer, 4).await;
+    assert!(peer
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap());
+    // While only the plan exists, the first member can still be resolved.
+    assert_eq!(peer.append_once("a", vec![7]).await.unwrap(), pos(2));
+    peer.garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
+    store.get(&path).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(retry.await, Err(s3wal::Error::IdempotencyExpired)));
+    peer.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.get(&path).await,
+        Err(Error::NotFound { .. })
+    ));
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert!(matches!(
+        audit.append_once("b", vec![7]).await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+    assert_eq!(replay(&store, 4).await, [4]);
+}

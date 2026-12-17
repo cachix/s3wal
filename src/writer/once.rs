@@ -211,6 +211,11 @@ impl S3LogWriter {
             let position = receipt.position;
             if position < manifest.oldest_timestamp() {
                 self.observe_keyed_publication(view);
+                // The receipt was read before the manifest. A peer may have
+                // completed it or moved it to another slot before GC advanced.
+                if !storage.confirm_same(&path, &tag).await.map_err(Arc::new)? {
+                    continue;
+                }
                 return Err(Error::IdempotencyExpired);
             }
             let (bytes, sum) = crate::fragment::encode_with_id(
@@ -222,17 +227,20 @@ impl S3LogWriter {
             let published = if position < manifest.next_write_timestamp() {
                 let (matched, current) = match self.identify_slot(manifest, &receipt, &bytes).await
                 {
-                    // A mixed batch can correct a provisional index between
-                    // our receipt GET and publication. Only retry if the
-                    // stored receipt changed, otherwise fail closed.
-                    Err(Error::InvalidReceipt) if receipt.member.is_some() => {
-                        if Receipt::load(storage, &path)
-                            .await?
-                            .is_some_and(|(_, latest)| latest != tag)
-                        {
-                            continue;
-                        }
-                        return Err(Error::InvalidReceipt);
+                    // GC can split a snapshot while leaving this fragment
+                    // live. Only retry a bad snapshot if retention advanced.
+                    Err(Error::CorruptManifest(_))
+                        if self.stream_reader().oldest_timestamp().await?
+                            > manifest.oldest_timestamp() =>
+                    {
+                        continue;
+                    }
+                    // A peer may have corrected a batch index, moved the
+                    // claim, or committed it while we looked up the slot.
+                    Err(Error::InvalidReceipt | Error::IdempotencyExpired)
+                        if !storage.confirm_same(&path, &tag).await.map_err(Arc::new)? =>
+                    {
+                        continue;
                     }
                     result => result?,
                 };
@@ -342,21 +350,24 @@ impl S3LogWriter {
         if fragment.start != position || fragment.seq_no != slot {
             return Err(Error::InvalidReceipt);
         }
-        let actual = reader.read_bytes(fragment).await?;
-        let decoded = crate::fragment::decode(&actual, Some(position), true)?;
-        if decoded.setsum != fragment.setsum {
-            return Err(Error::CorruptFragment(
-                "receipt slot checksum mismatch".into(),
-            ));
-        }
-        // A stale PUT can recreate a retired key. Check retention
-        // *after* reading the bytes before trusting their upload ID.
+        // Collection can delete the object between the scan and GET.
+        // A stale PUT can also recreate the key with different bytes.
+        // Check retention after the GET before interpreting either result.
+        let actual = reader.read_bytes(fragment).await;
         let current = reader
             .manifest_and_witness()
             .await?
             .ok_or(Error::UninitializedLog)?;
         if position < current.manifest.oldest_timestamp() {
+            self.observe_keyed_publication(current);
             return Err(Error::IdempotencyExpired);
+        }
+        let actual = actual?;
+        let decoded = crate::fragment::decode(&actual, Some(position), true)?;
+        if decoded.setsum != fragment.setsum {
+            return Err(Error::CorruptFragment(
+                "receipt slot checksum mismatch".into(),
+            ));
         }
         let matched = if actual.as_slice() == bytes {
             Some(position)

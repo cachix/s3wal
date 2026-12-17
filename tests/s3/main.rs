@@ -6,6 +6,7 @@ mod common;
 mod crash_recovery;
 mod gc_recovery;
 mod mocks;
+mod receipt_gc;
 mod rustfs_restart;
 mod s3_00_empty_and_initialize;
 mod s3_01_empty_and_open;

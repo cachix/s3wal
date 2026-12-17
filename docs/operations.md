@@ -143,12 +143,22 @@ takes one GET. After reopening or eviction, a retry
 usually tries to create the receipt first, then reads it on conflict.
 See the [request counts](../benchmarks/results.md#idempotent-writes).
 
-Completed receipts live until the log is destroyed. Even if GC has removed
-the record, a retry returns its original position. If GC overtakes a
-pending receipt, `Error::IdempotencyExpired` means the outcome can no
-longer be verified. This can happen on a first attempt if the cached tail
-has already been collected. Reconcile with application state before
-proceeding. Keep data long enough to finish outstanding retries. Exclude receipts
+### When collection overtakes a retry
+
+A completed receipt returns the original position even after garbage
+collection removes the record. A pending receipt needs the fragment to
+verify which upload won. Once the manifest retires that fragment, retries
+can no longer use it, even if the object is still in the bucket. The writer
+checks whether another writer completed the receipt or moved the claim
+before returning `Error::IdempotencyExpired`.
+
+**An expired key does not prove that the write failed.** A delayed writer
+can still finish the receipt if it knows publication succeeded. Retry with
+the same key and bytes to check for that completion. Reconcile with
+application state before issuing a replacement operation under a new key.
+
+Keep records long enough to finish outstanding retries. A stale writer
+can claim a collected slot even on a first attempt. Exclude receipts
 from bucket expiration rules and keep them intact when restoring a log.
 Copying records to a different prefix starts a new key namespace.
 
@@ -194,9 +204,10 @@ For an active, uncontended writer, one batch key takes four PUTs. With
 fragment and its manifest, then completes each receipt. That takes
 `2n + 2` PUTs. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
 
-Upgrade all writers before using `append_keyed`. A pending receipt can
-refer to a shared upload and a record index. Older writers reject these
-receipts. Completed receipts and the fragment format are unchanged.
+Each pending key in a shared fragment identifies the upload and its
+record index. Two identical records can therefore have different keys
+and positions. Collection can leave one key completed and another
+expired even when they shared the same fragment.
 
 ## Append outcomes
 
