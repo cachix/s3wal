@@ -820,35 +820,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             .scrub()
             .map_err(|e| Error::CorruptManifest(e.to_string()))?;
         super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+        let path = format!("{}/{}", self.prefix, snapshot.path);
+        let payload = bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
+            Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
+        })?);
         let exp_backoff = crate::backoff::ExponentialBackoff::new(
             self.throttle.throughput as f64,
             self.throttle.headroom as f64,
         );
         let mut retry_count = 0;
         loop {
-            let path = format!("{}/{}", self.prefix, snapshot.path);
-            let payload = serde_json::to_string(&snapshot)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
-                })?
-                .into_bytes();
-            let options = PutOptions::from(PutMode::Create);
-            tracing::trace!(name: "snapshot_put", "writing snapshot");
-            match self.storage.put_bytes(&path, payload, options).await {
-                Ok(_) => {
-                    return Ok(snapshot.to_pointer());
-                }
-                Err(StorageError::AlreadyExists { path: _, source: _ })
-                | Err(StorageError::Precondition { path: _, source: _ }) => {
-                    // NOTE(rescrv):  This is something of a lie.  We know that someone put the
-                    // file before us, and we know the setsum of the file is embedded in the path.
-                    // Because the setsum is only calculable if you have the file and we assume
-                    // non-malicious code, anyone who puts the same setsum as us has, in all
-                    // likelihood, put something referencing the same content as us.
-                    return Ok(snapshot.to_pointer());
-                }
+            match self.storage.create_snapshot(&path, payload.clone()).await {
+                Ok(()) => return Ok(snapshot.to_pointer()),
                 Err(e) => {
-                    tracing::error!("error uploading manifest: {e:?}");
+                    tracing::error!("error uploading snapshot: {e:?}");
                     let backoff = exp_backoff.next();
                     if backoff > Duration::from_secs(60) || retry_count >= 3 {
                         return Err(Arc::new(e).into());

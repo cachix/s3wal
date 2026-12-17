@@ -716,6 +716,35 @@ created 217 snapshots in total before the change and 218 afterwards.
 Writers can race to create the same object. The single-writer savings
 did not carry over to that workload.
 
+### Competing snapshot uploads
+
+When another writer helps publish a fragment, both writers may try to
+create the same snapshot. Writers using the same `Arc<dyn ObjectStore>`
+now share an overlapping PUT for the same full object key. Each writer
+still checks the manifest ETag on publication. Separate clients and
+processes can still race. A later upload always goes back to storage
+because collection may have deleted the object.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_writes_with_collection -- --nocapture
+```
+
+Four writers shared one client while a collector advanced retention.
+Each run verified 108 keys and retried them after collection. Both
+rollover thresholds were two. We ran four pairs on loopback RustFS
+1.0.6, with each version going first twice. Totals include setup and
+the final audit. Reads count GET and HEAD calls at the store boundary.
+
+| Version | Snapshot PUTs | Created | Duplicate attempts | Manifest PUTs | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before (`276df93`) | 1,335 | 428 | 907 | 1,428 | 13,983 |
+| Shared uploads | 610 | 440 | 170 | 1,525 | 14,216 |
+
+Duplicate attempts fell 81%. Sharing adds no read before a PUT, but
+the timing of races changes. These runs made 97 more manifest PUTs
+and 233 more reads. The counts measure requests under forced rollover
+and do not establish an overall speedup.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

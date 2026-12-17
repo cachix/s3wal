@@ -94,7 +94,7 @@ async fn collect(
 
 async fn workload(rounds: usize, snapshots: SnapshotOptions) {
     let mut stats = profile::Profile::new();
-    let storage = Arc::new(crate::support::storage());
+    let (gate, storage) = crate::receipt_gc::network();
     let mut producers = JoinSet::new();
     let start = Arc::new(Barrier::new(WRITERS + 1));
     let mut reports = Vec::new();
@@ -190,6 +190,7 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions) {
     assert_eq!(stable, audit.manifest_and_witness().await.unwrap());
     assert_eq!(audit.append(vec![42]).await.unwrap().offset(), next);
     audit.close().await.unwrap();
+    gate.report();
     stats.report(if snapshots == SMALL_SNAPSHOTS {
         "small"
     } else {
