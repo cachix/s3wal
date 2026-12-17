@@ -823,6 +823,42 @@ the local service time. The measured mean additions were 5.32 and
 30.51 ms. These tests do not model remote service times, bandwidth
 limits or variable network delay.
 
+### Waiting before the ETag check
+
+Skipping the wait increased manifest conflicts in all 12 pairs.
+At 5 ms, checking immediately lowered p95 batch latency in all four
+pairs but used 12% more HTTP requests. One slow delayed run accounted
+for 4.8 of the 5.3 seconds saved across those four pairs.
+
+At 30 ms, the immediate check cut median batch latency sharply, but
+p95 rose in three pairs. Individual run medians ranged from 324 ms
+to 2.3 seconds across the two builds. These results support keeping
+the current wait when limiting conflicts is a priority.
+
+Both builds used `12a8803` and the [same independent-client workload](#network-delay-during-collection).
+The delayed build waits twice the failed create duration, capped at
+50 ms. The immediate build computed the same delay and skipped only
+`tokio::time::sleep(delay).await` in `src/writer/once.rs`. Both still
+check the manifest ETag and use the same conditional write to recover
+an unpublished fragment.
+
+| Added RTT (ms) | ETag check | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Delayed | 321 | 39.73 | 20.14 | 333 | 699 |
+| 0 | Immediate | 799 | 47.82 | 19.29 | 402 | 754 |
+| 5 | Delayed | 141 | 29.62 | 10.39 | 562 | 1,126 |
+| 5 | Immediate | 548 | 33.26 | 11.89 | 570 | 994 |
+| 30 | Delayed | 83 | 27.66 | 3.33 | 1,658 | 4,175 |
+| 30 | Immediate | 292 | 27.26 | 3.40 | 335 | 4,506 |
+
+We ran four pairs at each added round-trip time across two fresh
+RustFS 1.0.6 servers. Each build went first twice. Conflicts are totals
+over four runs. HTTP attempts per key and throughput cover the timed
+loop across 432 keys per row. Batch latencies are medians of the four
+per-run percentiles, each based on 48 batches including contention
+retries. See the [individual runs](etag-wait.csv) for the measured
+delays, request counts and retry counts.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a
