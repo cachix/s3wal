@@ -694,7 +694,12 @@ pub async fn upload_fragment(
     let (buffer, setsum) = crate::fragment::encode(log_position, &messages, epoch_micros)?;
     let size = buffer.len();
     storage
-        .create_fragment(&path, buffer, fragment_attributes)
+        .create_fragment(
+            &path,
+            buffer,
+            fragment_attributes,
+            crate::storage::FragmentConflict::VerifyUpload,
+        )
         .await?;
     Ok((unprefixed_path, setsum, size))
 }

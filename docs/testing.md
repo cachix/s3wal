@@ -80,13 +80,17 @@ cargo test --locked --test s3 continuous_keyed -- --test-threads=1 --nocapture
 S3WAL_STRESS_ROUNDS=64 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed -- --test-threads=1 --nocapture
 ```
 
-Four independent `MultiWriter` handles share one object store client.
-In each round they compete for one shared key, add two private keys
-each and retry one record individually. Run the two cases sequentially
-so each has the server to itself. One uses default snapshots. The other
-sets both rollover thresholds to two to exercise frequent rollover.
-Each runs six rounds by default. Set `S3WAL_STRESS_ROUNDS` to three or
-more to change the duration.
+Four `MultiWriter` handles compete for one shared key, add two private
+keys each and retry one record individually in every round. The default
+snapshot test and `continuous_keyed_writes_with_collection` share one
+object store client. `continuous_keyed_independent_clients` opens a
+separate RustFS client per writer and another for collection and replay.
+In memory, separate wrappers share one backing store.
+
+The two frequent rollover tests set both thresholds to two. Run the
+three cases sequentially so each has the server to itself. Each runs
+six rounds by default. Set `S3WAL_STRESS_ROUNDS` to three or more to
+change the duration.
 
 A reader compares replay with acknowledged positions and advances its
 cursor only through records all writers have progressed past. The
@@ -97,7 +101,8 @@ the original positions survive without changing the manifest.
 The [upload counts](../benchmarks/results.md#competing-snapshot-uploads)
 cover the whole run, including setup and audit. Subtract
 `snapshot_creates` from `snapshot_puts` to count unsuccessful attempts.
-The other counters track manifest PUTs and all GET and HEAD requests.
+The other counters track total PUTs, manifest PUTs, manifest conflicts
+and total GET and HEAD requests across all clients.
 
 The [collection profile](../benchmarks/results.md#collection-contention)
 separates successful calls from calls the workload retries. It counts

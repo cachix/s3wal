@@ -92,15 +92,36 @@ async fn collect(
     panic!("collection stalled at {limit}");
 }
 
-async fn workload(rounds: usize, snapshots: SnapshotOptions) {
+async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) {
     let mut stats = profile::Profile::new();
-    let (gate, storage) = crate::receipt_gc::network();
+    let prefix = format!("test-{}", uuid::Uuid::new_v4());
+    let memory = Arc::new(object_store::memory::InMemory::new());
+    let client = || {
+        let disk = match std::env::var("S3WAL_TEST_ENDPOINT") {
+            Ok(endpoint) => crate::support::s3_store(
+                endpoint,
+                prefix.clone(),
+                object_store::client::ReqwestConnector::default(),
+            ),
+            Err(_) => memory.clone(),
+        };
+        crate::receipt_gc::measured(disk)
+    };
+    let (gate, storage) = client();
+    let mut clients = vec![gate];
     let mut producers = JoinSet::new();
     let start = Arc::new(Barrier::new(WRITERS + 1));
     let mut reports = Vec::new();
     for writer in 0..WRITERS {
+        let producer = if independent {
+            let (gate, store) = client();
+            clients.push(gate);
+            store
+        } else {
+            storage.clone()
+        };
         let log = open_with_profile(
-            &storage,
+            &producer,
             &format!("writer-{writer}"),
             Profile::MultiWriter,
             snapshots,
@@ -190,7 +211,7 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions) {
     assert_eq!(stable, audit.manifest_and_witness().await.unwrap());
     assert_eq!(audit.append(vec![42]).await.unwrap().offset(), next);
     audit.close().await.unwrap();
-    gate.report();
+    crate::receipt_gc::Gate::report(&clients);
     stats.report(if snapshots == SMALL_SNAPSHOTS {
         "small"
     } else {
@@ -208,20 +229,25 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_writes_with_collection() {
-    run(SMALL_SNAPSHOTS).await;
+    run(SMALL_SNAPSHOTS, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_keyed_independent_clients() {
+    run(SMALL_SNAPSHOTS, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_default_snapshots() {
-    run(SnapshotOptions::default()).await;
+    run(SnapshotOptions::default(), false).await;
 }
 
-async fn run(snapshots: SnapshotOptions) {
+async fn run(snapshots: SnapshotOptions, independent: bool) {
     let rounds = std::env::var("S3WAL_STRESS_ROUNDS").map_or(6, |n| n.parse().unwrap());
     assert!(rounds >= 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(30 * rounds as u64),
-        workload(rounds, snapshots),
+        workload(rounds, snapshots, independent),
     )
     .await
     .expect("continuous workload stalled");

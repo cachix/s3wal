@@ -375,6 +375,11 @@ impl ManifestManager {
         staging.stable.clone()
     }
 
+    pub(crate) async fn manifest_unchanged(&self) -> Result<bool, Error> {
+        let witness = self.staging.lock().unwrap().stable.witness.clone();
+        self.manifest_head(&witness).await
+    }
+
     fn push_work(&self, fragment: Fragment, tx: tokio::sync::oneshot::Sender<Option<Error>>) {
         // SAFETY(rescrv):  Mutex poisoning.
         let mut staging = self.staging.lock().unwrap();

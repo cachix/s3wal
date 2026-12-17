@@ -4,13 +4,14 @@
 mod batch;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{digest, Context, SHA256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::interfaces::{ManifestManagerFactory, ManifestPublisher};
-use crate::storage::{ETag, PutMode, Storage, StorageError};
+use crate::storage::{ETag, FragmentConflict, PutMode, Storage, StorageError};
 use crate::{
     now_micros, prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
@@ -407,12 +408,31 @@ impl S3LogWriter {
         let position = receipt.position;
         let len = bytes.len() as u64;
         let fragment = prefixed_fragment_path(&factory.prefix, slot);
+        let started = (self.options.profile == crate::Profile::MultiWriter).then(Instant::now);
+        let conflict = if started.is_some() {
+            FragmentConflict::ReconcileReceipt
+        } else {
+            FragmentConflict::VerifyUpload
+        };
         match storage
-            .create_fragment(&fragment, bytes, self.fragment_attributes.clone())
+            .create_fragment(&fragment, bytes, self.fragment_attributes.clone(), conflict)
             .await
         {
             Ok(()) => (),
             Err(Error::LogContentionRetry) => {
+                if let Some(started) = started {
+                    // The owner may still need to write a snapshot and the
+                    // manifest. Allow two observed PUT times, but bound the
+                    // delay if the owner crashed or the store is slow.
+                    let delay = (started.elapsed() * 2).min(Duration::from_millis(50));
+                    tokio::time::sleep(delay).await;
+                    // A change can also be GC. Reconcile from the receipt
+                    // without inferring which upload won. Recovery still
+                    // uses a conditional write if the ETag matches.
+                    if !publisher.manifest_unchanged().await? {
+                        return Ok(None);
+                    }
+                }
                 // Help publish an orphan before deciding who owns this slot.
                 match publisher.recover().await {
                     Ok(()) | Err(Error::LogContentionRetry) => return Ok(None),

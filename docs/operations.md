@@ -136,6 +136,14 @@ it reads a fresh manifest before claiming a key. Choose `MultiWriter`
 for independent writers sharing a log. This profile always refreshes
 the manifest before a claim, at the cost of one additional GET.
 
+If another upload occupies the same slot, `MultiWriter` gives the owner
+time to publish a snapshot and manifest. It waits twice the duration of
+the failed create, capped at 50 ms per conflict, then checks the manifest
+ETag with HEAD. A change sends the writer back to the receipt. If the
+ETag still matches, the writer tries to publish the fragment with a
+conditional write. This can [reduce redundant requests](../benchmarks/results.md#competing-manifest-writes)
+at the cost of a delay when the other writer has stopped.
+
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
 The stored receipt always determines the result. A recent completed key

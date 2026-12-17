@@ -35,6 +35,8 @@ enum At {
 pub(super) struct Gate {
     disk: Arc<dyn ObjectStore>,
     at: Mutex<Option<At>>,
+    puts: AtomicUsize,
+    manifest_conflicts: AtomicUsize,
     reads: AtomicUsize,
     manifest_puts: AtomicUsize,
     maintenance_reads: AtomicUsize,
@@ -46,13 +48,18 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn report(&self) {
+    pub(super) fn report(clients: &[Arc<Gate>]) {
+        let total = |counter: fn(&Gate) -> &AtomicUsize| {
+            clients
+                .iter()
+                .map(|g| counter(g).load(Ordering::Relaxed))
+                .sum::<usize>()
+        };
         eprintln!(
-            "snapshot_puts={} snapshot_creates={} manifest_puts={} reads={}",
-            self.snapshot_puts.load(Ordering::Relaxed),
-            self.snapshot_creates.load(Ordering::Relaxed),
-            self.manifest_puts.load(Ordering::Relaxed),
-            self.reads.load(Ordering::Relaxed)
+            "clients={} snapshot_puts={} snapshot_creates={} manifest_puts={} manifest_conflicts={} puts={} reads={}",
+            clients.len(), total(|g| &g.snapshot_puts), total(|g| &g.snapshot_creates),
+            total(|g| &g.manifest_puts), total(|g| &g.manifest_conflicts),
+            total(|g| &g.puts), total(|g| &g.reads)
         );
     }
 
@@ -93,6 +100,7 @@ impl std::fmt::Display for Gate {
 #[async_trait::async_trait]
 impl ObjectStore for Gate {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         if path.as_ref().ends_with("/MANIFEST") {
             self.manifest_puts.fetch_add(1, Ordering::Relaxed);
             self.pause(At::BeforeManifest).await;
@@ -111,7 +119,16 @@ impl ObjectStore for Gate {
             self.snapshot_creates.fetch_add(1, Ordering::Relaxed);
             return Ok(result);
         }
-        let result = self.disk.put_opts(path, data, opts).await?;
+        let result = self.disk.put_opts(path, data, opts).await;
+        if path.as_ref().ends_with("/MANIFEST")
+            && matches!(
+                &result,
+                Err(Error::Precondition { .. } | Error::AlreadyExists { .. })
+            )
+        {
+            self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = result?;
         if path.as_ref().contains("/idempotency/") {
             self.pause(if create { At::Claimed } else { At::Updated })
                 .await;
@@ -186,10 +203,16 @@ async fn collect(log: &S3LogWriter, cutoff: u64) {
         .unwrap();
 }
 
-pub(super) fn network() -> (Arc<Gate>, Arc<Storage>) {
+fn network() -> (Arc<Gate>, Arc<Storage>) {
+    measured(crate::support::store())
+}
+
+pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
-        disk: crate::support::store(),
+        disk,
         at: Mutex::new(None),
+        puts: AtomicUsize::new(0),
+        manifest_conflicts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
         manifest_puts: AtomicUsize::new(0),
         maintenance_reads: AtomicUsize::new(0),
@@ -638,4 +661,64 @@ async fn snapshot_uploads_are_isolated_by_client_and_prefix() {
             .unwrap();
     }
     drop(blocked);
+}
+
+async fn competing_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store) = network();
+    let owner = open(&store, "owner").await;
+    let peer = crate::gc_recovery::open_with_profile(
+        &store,
+        "peer",
+        s3wal::Profile::MultiWriter,
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+    )
+    .await;
+    (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn published_slot_skips_stale_recovery_write() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let delayed = gate
+        .hold(At::Claimed, peer.append_once("peer", vec![2]))
+        .await;
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(delayed.await.unwrap(), pos(2));
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
+    assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
+            .await,
+    );
+    drop(owner);
+    assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(peer.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn publication_after_etag_check_still_fences_recovery() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let original = gate
+        .hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
+        .await;
+    // The failed create is followed by a matching HEAD. Stop the helper
+    // as it reads the unpublished fragment and let the owner win.
+    let helper = gate
+        .hold(At::BeforeFragment, peer.append_once("peer", vec![2]))
+        .await;
+    gate.resume.notify_one();
+    assert_eq!(original.await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    assert_eq!(helper.await.unwrap(), pos(2));
+    assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 1);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
 }

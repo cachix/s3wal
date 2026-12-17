@@ -745,6 +745,42 @@ the timing of races changes. These runs made 97 more manifest PUTs
 and 233 more reads. The counts measure requests under forced rollover
 and do not establish an overall speedup.
 
+### Competing manifest writes
+
+A writer that loses a keyed fragment create can race to publish the
+same fragment as the winner. `MultiWriter` now waits up to 50 ms and
+checks the manifest ETag before helping. On a conditional conflict this
+HEAD replaces an immediate fragment GET. The writer still checks the
+receipt and verifies which upload won before moving a pending claim.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_independent_clients -- --nocapture
+```
+
+Four writers and one collector used five separate RustFS clients for
+one log. Each run checked 108 keys, including retries after collection.
+Both rollover thresholds were two. We ran four pairs on loopback RustFS
+1.0.6 with each version going first twice. Counts include setup and
+audit. Reads count GET and HEAD requests. Conflicts count rejected
+conditional manifest PUTs, including those from collection.
+
+| Version | Manifest PUTs | Conflicts | Snapshot PUTs | All PUTs | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before (`a24a8b2`) | 1,468 | 1,005 | 1,375 | 7,370 | 14,754 |
+| Check ETag after a conflict | 795 | 339 | 779 | 5,921 | 12,718 |
+
+Manifest conflicts fell 66%. The workload finished faster in two pairs
+and slower in two. Total time for the write and collection loop rose
+from 26.4 to 30.4 seconds. Batch retries rose from 18 to 20 and collection
+retries fell from 15 to 5. The extra wait can cost latency even when
+there are fewer requests.
+
+As a control we ran two more 12-round pairs with
+`continuous_keyed_default_snapshots`, which shares one client. Neither
+version uploaded snapshots. Manifest conflicts fell from 597 to 117,
+total PUTs from 3,180 to 2,389 and reads from 6,362 to 5,014. The loop
+took 13.8 seconds in total before the change and 15.9 seconds after it.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a
