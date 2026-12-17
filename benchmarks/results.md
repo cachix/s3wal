@@ -859,6 +859,39 @@ per-run percentiles, each based on 48 batches including contention
 retries. See the [individual runs](etag-wait.csv) for the measured
 delays, request counts and retry counts.
 
+### Halving the wait before the ETag check
+
+The shorter wait lowered p95 batch latency in all four pairs at 5 ms
+but raised it in three of four pairs at both 0 and 30 ms. At 30 ms,
+the shorter wait lowered median latency by 18% while more than
+doubling manifest conflicts. We kept the current delay.
+
+Two slow runs with the current wait accounted for 31 of the 35 seconds
+saved at 5 ms. With no added delay, the short wait finished faster in
+three pairs but took 10.4 seconds longer in the fourth. That one run
+brought aggregate throughput down by 11%.
+
+Both builds used `b072512` and the [same workload](#network-delay-during-collection).
+The current policy waits twice as long as the failed fragment PUT,
+up to 50 ms. The short policy waits for one PUT duration, up to 25 ms.
+Only the delay expression in `src/writer/once.rs` changed. Both builds
+check the ETag before recovery.
+
+| Added RTT (ms) | Wait | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Current | 434 | 43.99 | 6.86 | 929 | 2,115 |
+| 0 | Short | 658 | 46.76 | 6.09 | 929 | 2,948 |
+| 5 | Current | 362 | 36.76 | 3.97 | 1,028 | 5,081 |
+| 5 | Short | 472 | 35.67 | 5.83 | 899 | 1,942 |
+| 30 | Current | 129 | 27.24 | 2.62 | 2,199 | 4,763 |
+| 30 | Short | 287 | 28.47 | 2.72 | 1,814 | 6,450 |
+
+Each row combines four runs of 108 keys. Conflicts are totals, and
+latencies are medians of four per-run percentiles. Each build ran
+first twice across two fresh RustFS 1.0.6 servers. Host load varied.
+At 5 ms the [measured delay per HTTP attempt](etag-short-wait.csv)
+ranged from 5.37 to 8.44 ms, so the size of the gain is uncertain.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a
