@@ -3,7 +3,10 @@ mod profile;
 
 use std::{
     collections::BTreeMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -32,8 +35,17 @@ fn keys(round: usize, writer: usize) -> [usize; 3] {
     [shared, private, private + 1]
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Workload {
+    Shared,
+    Independent,
+    Unpaced,
+}
+
 #[derive(Default)]
 struct ProducerStats {
+    writer: usize,
+    max_peer_batches: usize,
     retries: usize,
     batches: Vec<Duration>,
 }
@@ -42,12 +54,19 @@ async fn produce(
     log: S3LogWriter,
     writer: usize,
     rounds: usize,
+    completed: &AtomicUsize,
     tx: mpsc::Sender<[LogPosition; 3]>,
 ) -> ProducerStats {
-    let mut stats = ProducerStats::default();
+    let mut stats = ProducerStats {
+        writer,
+        ..Default::default()
+    };
     for round in 0..rounds {
         let ids = keys(round, writer);
         let mut attempt = 0;
+        // Each producer has at most one batch in flight. Any completions
+        // since this load belong to peers, even across caller retries.
+        let prior = completed.load(Ordering::SeqCst);
         let started = Instant::now();
         let positions = loop {
             let entries = ids.map(entry).into_iter().collect();
@@ -65,7 +84,9 @@ async fn produce(
                 Err(e) => panic!("writer {writer}, round {round}: {e:?}"),
             }
         };
+        let peers = completed.fetch_add(1, Ordering::SeqCst) - prior;
         stats.batches.push(started.elapsed());
+        stats.max_peer_batches = stats.max_peer_batches.max(peers);
         // Retry one member separately while the other producers advance.
         let (key, data) = entry(ids[2]);
         assert_eq!(log.append_once(&key, data).await.unwrap(), positions[2]);
@@ -105,7 +126,7 @@ async fn collect(
     panic!("collection stalled at {limit}");
 }
 
-async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) {
+async fn workload(rounds: usize, snapshots: SnapshotOptions, mode: Workload) {
     let mut stats = profile::Profile::new();
     let requests = Requests::default();
     let endpoint = std::env::var("S3WAL_TEST_ENDPOINT").ok();
@@ -125,9 +146,10 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
     let mut clients = vec![gate];
     let mut producers = JoinSet::new();
     let start = Arc::new(Barrier::new(WRITERS + 1));
+    let completed = Arc::new(AtomicUsize::new(0));
     let mut reports = Vec::new();
     for writer in 0..WRITERS {
-        let producer = if independent {
+        let producer = if mode != Workload::Shared {
             let (gate, store) = client();
             clients.push(gate);
             store
@@ -141,13 +163,15 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
             snapshots,
         )
         .await;
-        // Bound the lead of faster writers while allowing each to start
-        // another batch before the collector finishes the previous one.
-        let (tx, rx) = mpsc::channel(1);
+        // Normally bound the lead of faster writers during collection.
+        // In the control, even the fastest writer can finish independently.
+        let capacity = if mode == Workload::Unpaced { rounds } else { 1 };
+        let (tx, rx) = mpsc::channel(capacity);
+        let completed = completed.clone();
         let ready = start.clone();
         producers.spawn(async move {
             ready.wait().await;
-            produce(log, writer, rounds, tx).await
+            produce(log, writer, rounds, &completed, tx).await
         });
         reports.push(rx);
     }
@@ -187,6 +211,8 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
         if round + 1 == rounds {
             limit = (rounds * KEYS_PER_ROUND) as u64 + 1;
             assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), limit);
+        } else if mode == Workload::Unpaced {
+            continue;
         }
         assert!(limit > next);
         let mut replay = reader.replay_from(LogPosition::from_offset(next));
@@ -207,7 +233,9 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
     requests.rtt_ms.store(0, Ordering::Relaxed);
     let http = requests.take().iter().sum::<u64>();
     let added_ms = requests.delay_ns.load(Ordering::Relaxed) as f64 / 1e6 / http.max(1) as f64;
-    assert!(advances > 1, "collection only progressed at shutdown");
+    if mode != Workload::Unpaced {
+        assert!(advances > 1, "collection only progressed at shutdown");
+    }
     assert_eq!(history.len(), rounds * KEYS_PER_ROUND);
     assert_eq!(reader.oldest_timestamp().await.unwrap().offset(), next);
     reader.scrub(Limits::UNLIMITED).await.unwrap();
@@ -237,6 +265,16 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
     } else {
         "default"
     });
+    for producer in &results {
+        eprintln!(
+            "writer={} active_ms={:.2} max_ms={:.2} max_peer_batches={} retries={}",
+            producer.writer,
+            producer.batches.iter().sum::<Duration>().as_secs_f64() * 1000.0,
+            producer.batches.iter().max().unwrap().as_secs_f64() * 1000.0,
+            producer.max_peer_batches,
+            producer.retries,
+        );
+    }
     let contention = results.iter().map(|s| s.retries).sum::<usize>();
     let mut batches: Vec<_> = results.into_iter().flat_map(|s| s.batches).collect();
     assert_eq!(batches.len(), WRITERS * rounds);
@@ -259,25 +297,30 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, independent: bool) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_writes_with_collection() {
-    run(SMALL_SNAPSHOTS, false).await;
+    run(SMALL_SNAPSHOTS, Workload::Shared).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_independent_clients() {
-    run(SMALL_SNAPSHOTS, true).await;
+    run(SMALL_SNAPSHOTS, Workload::Independent).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_default_snapshots() {
-    run(SnapshotOptions::default(), false).await;
+    run(SnapshotOptions::default(), Workload::Shared).await;
 }
 
-async fn run(snapshots: SnapshotOptions, independent: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_keyed_unpaced() {
+    run(SMALL_SNAPSHOTS, Workload::Unpaced).await;
+}
+
+async fn run(snapshots: SnapshotOptions, mode: Workload) {
     let rounds = std::env::var("S3WAL_STRESS_ROUNDS").map_or(6, |n| n.parse().unwrap());
     assert!(rounds >= 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(30 * rounds as u64),
-        workload(rounds, snapshots, independent),
+        workload(rounds, snapshots, mode),
     )
     .await
     .expect("continuous workload stalled");

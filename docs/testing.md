@@ -87,10 +87,15 @@ object store client. `continuous_keyed_independent_clients` opens a
 separate RustFS client per writer and another for collection and replay.
 In memory, separate wrappers share one backing store.
 
-The two frequent rollover tests set both thresholds to two. Run the
-three cases sequentially so each has the server to itself. Each runs
-six rounds by default. Set `S3WAL_STRESS_ROUNDS` to three or more to
-change the duration.
+`continuous_keyed_unpaced` uses the same independent clients but lets
+each producer finish all its rounds without waiting for the others.
+Replay and collection run once at the end. Use this control to see
+whether a fast writer pulls ahead when the collector stops pacing it.
+
+All cases except the default snapshot test set both rollover thresholds
+to two. Run them sequentially so each has the server to itself. Each
+runs six rounds by default. Set `S3WAL_STRESS_ROUNDS` to three or more
+to change the duration.
 
 A reader compares replay with acknowledged positions and advances its
 cursor only through records all writers have progressed past. The
@@ -115,6 +120,13 @@ distinct keys, including each shared key once. Batch p50 and p95 measure
 one three-key append through any contention retries. The separate
 single-key retry and time waiting for the collector are outside that
 batch sample but count toward the loop time.
+
+Each writer reports its total time inside those batches (`active_ms`),
+its longest batch (`max_ms`) and caller retries. `max_peer_batches` counts
+the most batches that other writers finished during any one of this
+writer's batches, including retries. The longest wait and the highest
+peer count can occur on different batches. Compare writers within a run
+because host load and collection pacing can change between runs.
 
 The [upload counts](../benchmarks/results.md#competing-snapshot-uploads)
 cover the whole run, including setup and audit. Subtract
