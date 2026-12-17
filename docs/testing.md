@@ -91,10 +91,12 @@ the original positions survive without changing the manifest.
 
 The [collection profile](../benchmarks/results.md#collection-contention)
 separates successful calls from calls the workload retries. It counts
-conditional manifest conflicts, saved plans resumed or discarded, and
-snapshot GET and PUT attempts during planning. Phase times are totals
-across calls in each group. They exclude opening the collector, cursor
-updates and recovery outside the three phases.
+manifest refreshes, conditional write conflicts, failed plan
+preconditions, saved plans resumed or discarded, and snapshot GET and
+PUT attempts during planning. Phase times are totals across calls in
+each group. The object deletion and plan reset times are included in
+the delete phase. Timings exclude opening the collector, cursor updates
+and recovery outside the three phases.
 
 ## Run the S3 suite on RustFS
 

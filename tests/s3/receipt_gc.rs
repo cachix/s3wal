@@ -2,7 +2,10 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use futures::stream::BoxStream;
@@ -19,6 +22,7 @@ enum At {
     Published,
     ReceiptRead,
     BeforeSnapshot,
+    BeforeManifest,
     BeforeFragment,
     FragmentRead,
 }
@@ -27,6 +31,7 @@ enum At {
 struct Gate {
     disk: Arc<dyn ObjectStore>,
     at: Mutex<Option<At>>,
+    maintenance_reads: AtomicUsize,
     paused: Notify,
     resume: Notify,
 }
@@ -69,6 +74,9 @@ impl std::fmt::Display for Gate {
 #[async_trait::async_trait]
 impl ObjectStore for Gate {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if path.as_ref().ends_with("/MANIFEST") {
+            self.pause(At::BeforeManifest).await;
+        }
         let create = matches!(opts.mode, PutMode::Create);
         let result = self.disk.put_opts(path, data, opts).await?;
         if path.as_ref().contains("/idempotency/") {
@@ -83,6 +91,9 @@ impl ObjectStore for Gate {
 
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         let key = path.as_ref();
+        if key.ends_with("/gc/GARBAGE") || key.ends_with("/manifest/MANIFEST") {
+            self.maintenance_reads.fetch_add(1, Ordering::Relaxed);
+        }
         if key.contains("/snapshot/") {
             self.pause(At::BeforeSnapshot).await;
         } else if key.ends_with(".s3wal") {
@@ -145,6 +156,7 @@ fn network() -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
         disk: crate::support::store(),
         at: Mutex::new(None),
+        maintenance_reads: AtomicUsize::new(0),
         paused: Notify::new(),
         resume: Notify::new(),
     });
@@ -381,4 +393,59 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
         Err(s3wal::Error::IdempotencyExpired)
     ));
     assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn refreshed_collection_still_requires_a_conditional_write() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 3).await;
+    let collector = open(&store, "collector").await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            collector.garbage_collect(&gc, Some(pos(2))),
+        )
+        .await;
+    writer.append(vec![4]).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionDurable)
+    ));
+    assert_eq!(crate::gc_recovery::replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn delayed_cleanup_cannot_reset_a_successors_plan() {
+    use crate::gc_recovery::{replay, seed};
+    let (gate, store) = network();
+    let writer = seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    // Hold the acknowledgement of the first collector's manifest PUT.
+    let pending = gate
+        .hold(At::Published, writer.garbage_collect(&gc, Some(pos(3))))
+        .await;
+    let next = open(&store, "next").await;
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert!(next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    let before = gate.maintenance_reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    // The original collector has both the committed plan and the
+    // manifest that acknowledged it. It must not reload either one.
+    assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), before);
+    assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
+    next.garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(replay(&store, 6).await, [6, 7, 8]);
 }

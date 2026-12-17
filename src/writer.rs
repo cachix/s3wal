@@ -5,10 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::Attributes;
 use opentelemetry::trace::TraceContextExt;
-use tracing::{Instrument, Level};
+use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::interfaces::s3::fragment_uploader::S3FragmentUploader;
@@ -16,6 +16,7 @@ use crate::interfaces::{
     FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,
     ManifestPublisher,
 };
+use crate::storage::ETag;
 use crate::{
     classify_append_result, AppendOptions, AppendOutcome, AppendWork, BatchManager, CursorStore,
     CursorStoreOptions, Error, ExponentialBackoff, Fragment, FragmentPin, FragmentSeqNo, Garbage,
@@ -411,6 +412,7 @@ impl<
                 async move {
                     log.garbage_collect_phase2_update_manifest(&options, None)
                         .await
+                        .map(|_| ())
                 }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
@@ -425,7 +427,10 @@ impl<
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
                 let log = Arc::clone(log);
-                async move { log.garbage_collect_phase3_delete_garbage(&options).await }
+                async move {
+                    log.garbage_collect_phase3_delete_garbage(&options, None)
+                        .await
+                }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
             .await
@@ -1145,6 +1150,20 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
     }
 
+    async fn pending_garbage(&self) -> Result<Option<(Garbage, ETag)>, Error> {
+        let Some((garbage, tag)) =
+            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
+        else {
+            return Ok(None);
+        };
+        if garbage.is_empty() {
+            return Ok(None);
+        }
+        let tag =
+            tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
+        Ok(Some((garbage, tag)))
+    }
+
     /// Perform phase 2 of garbage collection.
     ///
     /// Pre-conditions:
@@ -1158,26 +1177,25 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         &self,
         _options: &GarbageCollectionOptions,
         prepared_bound: Option<LogPosition>,
-    ) -> Result<(), Error> {
-        let Some((garbage, _)) =
-            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
-        else {
-            return Ok(());
+    ) -> Result<Option<(Garbage, ETag)>, Error> {
+        let Some((garbage, tag)) = self.pending_garbage().await? else {
+            return Ok(None);
         };
-        if !garbage.is_empty() {
-            // Another collector may have replaced our plan between phases.
-            if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
-                return Err(Error::GarbageCollectionPrecondition(
-                    garbage.fragments_to_drop_limit.into(),
-                ));
-            }
-            self.manifest_manager.apply_garbage(garbage.clone()).await.inspect_err(|err| {
-                if let Error::GarbageCollectionPrecondition(err) = err {
-                    tracing::event!(Level::ERROR, name = "garbage collection precondition failed", error =? err, garbage =? garbage);
+        // Another collector may have replaced our plan between phases.
+        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
+            return Err(Error::GarbageCollectionPrecondition(
+                garbage.fragments_to_drop_limit.into(),
+            ));
+        }
+        self.manifest_manager
+            .apply_garbage(garbage.clone())
+            .await
+            .inspect_err(|err| {
+                if let Error::GarbageCollectionPrecondition(reason) = err {
+                    tracing::debug!(?reason, "garbage collection plan no longer applies");
                 }
             })?;
-        }
-        Ok(())
+        Ok(Some((garbage, tag)))
     }
 
     /// Perform phase 3 of garbage collection.
@@ -1188,61 +1206,39 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     /// - manifest/MANIFEST does not reference any part of gc/GARBAGE
     ///
     /// Post-condition:
-    /// - gc/GARBAGE and the files it references get deleted.
-    #[tracing::instrument(skip(self, options))]
+    /// - Retired files are deleted. The saved plan is cleared only if
+    ///   its ETag still matches.
+    #[tracing::instrument(skip_all)]
     pub(crate) async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        applied: Option<(Garbage, ETag)>,
     ) -> Result<(), Error> {
-        async fn delete_paths_in_batches<I, F, Fut>(
-            paths: I,
-            exp_backoff: ExponentialBackoff,
-            delete_batch: F,
-        ) -> Result<(), Error>
-        where
-            I: IntoIterator<Item = String>,
-            F: Fn(Vec<String>, ExponentialBackoff) -> Fut,
-            Fut: Future<Output = Result<(), Error>>,
-        {
-            let mut batch = vec![];
-            for path in paths {
-                batch.push(path);
-                if batch.len() == DELETE_BATCH_SIZE {
-                    let batch = std::mem::take(&mut batch);
-                    delete_batch(batch, exp_backoff.clone()).await?;
-                }
-            }
-            if !batch.is_empty() {
-                delete_batch(batch, exp_backoff).await?;
-            }
-            Ok(())
-        }
-
         let exp_backoff: ExponentialBackoff = options.throttle.into();
         let start = Instant::now();
-        let Some((garbage, e_tag)) =
-            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
-        else {
-            return Ok(());
+        let (garbage, e_tag, manifest) = if let Some((garbage, tag)) = applied {
+            // Phase 2 acknowledged this exact plan. A published retention
+            // boundary never retreats, so the stable view can prove the
+            // deletion safe even if another writer has since advanced it.
+            let manifest = self.manifest_and_witness().await?.manifest;
+            manifest.scrub()?;
+            (garbage, tag, manifest)
+        } else {
+            // On restart a successor may have staged an unpublished plan.
+            // Check the persisted bounds for the exact deletion list we read.
+            let Some((garbage, tag)) = self.pending_garbage().await? else {
+                return Ok(());
+            };
+            (garbage, tag, self.checked_manifest().await?)
         };
-        if garbage.is_empty() {
-            return Ok(());
-        }
-        // Another collector may have finished our plan and staged a new
-        // one since phase 2. Check the persisted bounds for this exact
-        // deletion list. A conditional reset alone is too late to protect it.
-        if !self.garbage_already_applied(&garbage).await? {
+        if !manifest.garbage_applied(&garbage) {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
             ));
         }
-        let Some(e_tag) = e_tag.as_ref() else {
-            return Err(Error::GarbageCollection(
-                "loaded garbage without e_tag".to_string(),
-            ));
-        };
         let storage = self.batch_manager.storage();
-        let delete_batch = |batch: Vec<String>, exp_backoff: ExponentialBackoff| {
+        let delete_batch = |batch: Vec<String>| {
+            let exp_backoff = exp_backoff.clone();
             let storage = storage.clone();
             async move {
                 loop {
@@ -1268,14 +1264,17 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             }
         };
         let prefix = self.batch_manager.prefix();
-        delete_paths_in_batches(
-            garbage.prefixed_paths_to_delete(prefix),
-            exp_backoff.clone(),
-            &delete_batch,
-        )
-        .await?;
+        // A failed or cancelled batch leaves the plan for recovery.
+        // Never reset it until every batch has acknowledged deletion.
+        futures::stream::iter(garbage.prefixed_paths_to_delete(prefix))
+            .chunks(DELETE_BATCH_SIZE)
+            .map(Ok)
+            .try_for_each(delete_batch)
+            .instrument(tracing::debug_span!("gc_delete_objects"))
+            .await?;
         self.batch_manager
-            .reset_garbage(&self.options.throttle_manifest, e_tag)
+            .reset_garbage(&self.options.throttle_manifest, &e_tag)
+            .instrument(tracing::debug_span!("gc_reset"))
             .await?;
         Ok(())
     }
@@ -1289,9 +1288,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let Some(bound) = self.prepare_garbage(options, keep_at_least).await? else {
             return Ok(());
         };
-        self.garbage_collect_phase2_update_manifest(options, Some(bound))
-            .await?;
-        self.garbage_collect_phase3_delete_garbage(options).await?;
+        if let Some(plan) = self
+            .garbage_collect_phase2_update_manifest(options, Some(bound))
+            .await?
+        {
+            self.garbage_collect_phase3_delete_garbage(options, Some(plan))
+                .await?;
+        }
         Ok(())
     }
 

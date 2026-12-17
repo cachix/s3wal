@@ -686,6 +686,52 @@ varied, and these small local samples do not establish a speedup.
 
 ## Collection contention
 
+### Refresh before publishing a snapshot plan
+
+The collector now conditionally reads the manifest before publishing a
+plan that removes or rewrites snapshots. If an append has advanced the
+log, an idle collector checks the plan against that newer manifest and
+still uses a conditional write. Plans covering only direct fragments skip
+the extra read.
+
+In four pairs of 12-round runs with frequent rollover on loopback RustFS
+1.0.6, refresh reduced retries from 27 to 4. Both variants used the same
+deletion path. Each went first twice. Times are totals for the four runs.
+
+| Refresh | Successful calls | Retries | Rejected manifest writes | Workload time |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 48 | 27 | 27 | 55.3 s |
+| On | 48 | 4 | 1 | 60.0 s |
+
+Three retries with refresh happened before a conditional write. The
+additional read reduced conflicts. These runs showed no overall speedup.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_writes_with_collection -- --nocapture
+```
+
+### Deletion costs
+
+An uninterrupted collection reuses the plan, ETag and committed manifest
+from the update. That saves two GETs before deletion. A collector resuming
+deletion separately reloads both objects and checks the retention bounds.
+
+In two pairs of eight-round runs covering both snapshot settings, object
+removal took 11.47 of 12.46 seconds in the delete phase with bulk requests.
+Individual deletes took 11.15 of 12.24 seconds and required a request per
+key. These measurements used the original path with both GETs.
+
+We also timed the standalone deletion phase for 1,993 retired objects
+on fresh RustFS prefixes. We prepared a log of 1,002 single-record
+fragments with both rollover thresholds set to two, retained the last
+fragment and copied the objects and published plan to RustFS before
+starting the timer. The two bulk requests took 27.38 and 15.49 seconds
+when issued serially, and 27.28 and 21.05 seconds when overlapped. We
+reversed the order for the second pair. Host performance varied. We kept
+serial bulk requests because overlapping them showed no consistent gain.
+
+### Original contention measurements
+
 Frequent rollover produced 60 collection retries across four runs,
 compared with 4 at the default thresholds. Every retry followed a
 rejected conditional manifest write. Of the 60 retries, 53 resumed

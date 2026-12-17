@@ -266,11 +266,18 @@ needs. The collector uses the lowest cursor and the optional `keep_at_least`
 bound, and only removes complete fragments. Advance cursors monotonically.
 A new cursor cannot restore records already removed from the manifest.
 
-After interruption, run collection again. It can finish an already published
-plan or recompute an unpublished one under a stricter retention bound. Before
-physical deletion, the collector checks the plan against a fresh manifest.
-If a competing collector has staged a newer plan, the old collector can
-return `GarbageCollectionPrecondition`. Retry collection from the beginning.
+For plans that remove or rewrite snapshots, the S3 collector refreshes
+the manifest before the conditional write. A concurrent append can leave
+the plan valid. If rollover invalidates it, retry collection from the
+beginning on `GarbageCollectionPrecondition`.
+
+Before deleting files, the collector checks the plan against the
+committed retention boundary. An uninterrupted call uses the plan and
+manifest it just committed. After interruption, run collection again.
+Recovery reads the saved plan and published manifest from storage. It can
+finish a committed plan or recompute an unpublished one under a stricter
+retention bound. The collector clears the plan only if its ETag still
+matches, so delayed cleanup cannot erase a successor's plan.
 
 A writer that outlives collection can recreate a retired key. When it detects
 this race, it tries to delete that key and returns `Indeterminate` regardless

@@ -20,10 +20,14 @@ struct Totals {
     prepare: Duration,
     update: Duration,
     delete: Duration,
+    objects: Duration,
+    reset: Duration,
     reads: usize,
     writes: usize,
     replans: usize,
     conflicts: usize,
+    refreshes: usize,
+    preconditions: usize,
 }
 
 // Shared callsites can first fire on a producer thread. Register the
@@ -45,6 +49,9 @@ impl Layer<Registry> for Phases {
             PREPARE
                 | UPDATE
                 | DELETE
+                | "gc_delete_objects"
+                | "gc_reset"
+                | "gc_refresh"
                 | "snapshot_get"
                 | "snapshot_put"
                 | "gc_reuse"
@@ -67,6 +74,9 @@ impl Layer<Registry> for Phases {
             PREPARE => a.prepare += elapsed,
             UPDATE => a.update += elapsed,
             DELETE => a.delete += elapsed,
+            "gc_delete_objects" => a.objects += elapsed,
+            "gc_reset" => a.reset += elapsed,
+            "gc_refresh" => a.refreshes += 1,
             _ => unreachable!(),
         });
     }
@@ -118,9 +128,16 @@ impl Profile {
             &mut self.retry
         };
         total.calls += 1;
+        total.refreshes += attempt.refreshes;
+        total.preconditions += usize::from(matches!(
+            result,
+            Err(Error::GarbageCollectionPrecondition(_))
+        ));
         total.prepare += attempt.prepare;
         total.update += attempt.update;
         total.delete += attempt.delete;
+        total.objects += attempt.objects;
+        total.reset += attempt.reset;
         total.reads += attempt.reads;
         total.writes += attempt.writes;
         total.replans += attempt.replans;
@@ -134,10 +151,12 @@ impl Profile {
         for (outcome, t) in [("ok", &self.success), ("retry", &self.retry)] {
             eprintln!(
                 "gc snapshots={layout} outcome={outcome} calls={} manifest_conflicts={} \
-                 reused={} replans={} snapshot_gets={} snapshot_puts={} \
-                 prepare_ms={:.2} update_ms={:.2} delete_ms={:.2}",
+                 refreshes={} preconditions={} reused={} replans={} snapshot_gets={} snapshot_puts={} \
+                 prepare_ms={:.2} update_ms={:.2} delete_ms={:.2} objects_ms={:.2} reset_ms={:.2}",
                 t.calls,
                 t.conflicts,
+                t.refreshes,
+                t.preconditions,
                 t.reused,
                 t.replans,
                 t.reads,
@@ -145,13 +164,15 @@ impl Profile {
                 ms(t.prepare),
                 ms(t.update),
                 ms(t.delete),
+                ms(t.objects),
+                ms(t.reset),
             );
         }
     }
 }
 
 #[tokio::test]
-async fn stale_collector_counts_conflict_then_replan() {
+async fn refresh_rejects_an_invalidated_split_before_publication() {
     use crate::gc_recovery::{open, replay, seed};
     let storage = std::sync::Arc::new(crate::support::storage());
     let mut profile = Profile::new();
@@ -163,9 +184,11 @@ async fn stale_collector_counts_conflict_then_replan() {
     let cutoff = LogPosition::from_offset(4);
     assert!(matches!(
         profile.collect(&stale, cutoff).await,
-        Err(Error::LogContentionDurable)
+        Err(Error::GarbageCollectionPrecondition(_))
     ));
-    assert_eq!(profile.retry.conflicts, 1);
+    assert_eq!(profile.retry.conflicts, 0);
+    assert_eq!(profile.retry.preconditions, 1);
+    assert_eq!(profile.retry.refreshes, 1);
     assert_eq!(profile.retry.reads, 2);
     assert_eq!(profile.retry.writes, 1);
     assert_eq!(profile.retry.delete, Duration::ZERO);
@@ -195,4 +218,40 @@ async fn resumed_plan_skips_snapshot_work() {
     assert_eq!(profile.success.replans, 0);
     assert_eq!(profile.success.reads, 0);
     assert_eq!(profile.success.writes, 0);
+}
+
+#[tokio::test]
+async fn refreshed_split_preserves_a_concurrent_append() {
+    use crate::gc_recovery::{open, replay, seed};
+    let storage = std::sync::Arc::new(crate::support::storage());
+    let mut profile = Profile::new();
+    let writer = seed(&storage, 3).await;
+    let stale = open(&storage, "stale").await;
+    // The fourth append leaves the first snapshot intact.
+    writer.append(vec![4]).await.unwrap();
+    profile
+        .collect(&stale, LogPosition::from_offset(2))
+        .await
+        .unwrap();
+    assert_eq!(profile.success.conflicts, 0);
+    assert_eq!(profile.success.writes, 1);
+    assert_eq!(replay(&storage, 2).await, [2, 3, 4]);
+    assert_eq!(stale.append(vec![5]).await.unwrap().offset(), 5);
+}
+
+#[tokio::test]
+async fn fragment_only_plan_still_counts_conflicts() {
+    use crate::gc_recovery::{open, seed};
+    let storage = std::sync::Arc::new(crate::support::storage());
+    let mut profile = Profile::new();
+    let writer = seed(&storage, 2).await;
+    let stale = open(&storage, "stale").await;
+    writer.append(vec![3]).await.unwrap();
+    assert!(matches!(
+        profile.collect(&stale, LogPosition::from_offset(2)).await,
+        Err(Error::LogContentionDurable)
+    ));
+    assert_eq!(profile.retry.conflicts, 1);
+    assert_eq!(profile.retry.refreshes, 0);
+    assert_eq!(profile.retry.delete, Duration::ZERO);
 }

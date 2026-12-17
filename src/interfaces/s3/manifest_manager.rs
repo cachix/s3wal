@@ -348,9 +348,9 @@ impl ManifestManager {
         Err(Error::LogContentionRetry)
     }
 
-    // A keyed append publishes with a separate manager. Keep subsequent
-    // regular appends and GC on this handle current, but never move an
-    // assigned slot, replace queued work, or interfere with an active PUT.
+    // A keyed append or GC refresh can observe a newer manifest.
+    // Never move an assigned slot, replace queued work or interfere
+    // with an active PUT.
     pub(crate) fn observe_publication(&self, view: ManifestAndWitness) {
         let Ok(_guard) = self.do_work_mutex.try_lock() else {
             return;
@@ -746,6 +746,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     // Given garbage that has already been written to S3, apply the garbage collection to this
     // manifest.
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
+        // Snapshot traversal can outlive several appends. Refresh only
+        // these plans and only adopt a newer view on an idle manager.
+        // pull_work still checks the plan and install still uses If-Match.
+        if !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty() {
+            let witness = self.staging.lock().unwrap().stable.witness.clone();
+            match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
+                .instrument(tracing::debug_span!("gc_refresh"))
+                .await?
+            {
+                ManifestRefresh::Changed(latest) => self.observe_publication(*latest),
+                ManifestRefresh::Unchanged => {}
+                ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+            }
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {

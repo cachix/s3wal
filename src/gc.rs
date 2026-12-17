@@ -540,7 +540,7 @@ impl<
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
         self.log
-            .garbage_collect_phase3_delete_garbage(options)
+            .garbage_collect_phase3_delete_garbage(options, None)
             .await
     }
 }
