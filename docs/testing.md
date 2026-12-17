@@ -68,6 +68,25 @@ A second writer can complete or move the claim before collection. The
 tests check the original retry and a fresh writer against the retained
 records. They also verify that damage to a live object still surfaces.
 
+## Keep writers and collection running together
+
+```sh
+cargo test --locked --test s3 continuous_keyed -- --nocapture
+S3WAL_STRESS_ROUNDS=64 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed -- --nocapture
+```
+
+Four independent `MultiWriter` clients start together. In each round
+they compete for one shared key, add two private keys each and retry
+one record individually. The test uses small snapshots to exercise
+rollover while the collector is active. It runs six rounds by default.
+Set `S3WAL_STRESS_ROUNDS` to three or more for a different duration.
+
+A reader compares replay with acknowledged positions and advances its
+cursor only through records all writers have progressed past. The
+collector retires that prefix while producers continue. Once all
+fragments are gone, a fresh writer retries every key and checks that
+the original positions survive without changing the manifest.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with

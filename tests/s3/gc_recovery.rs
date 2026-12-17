@@ -2,7 +2,7 @@
 use s3wal::{
     create_s3_factories, AppendContention, AppendOutcome, Cursor, CursorName, CursorStore, Error,
     FragmentSeqNo, GarbageCollectionOptions, Limits, LogPosition, LogWriter, LogWriterOptions,
-    ManifestManagerFactory, S3LogWriter, SnapshotOptions, Storage,
+    ManifestManagerFactory, Profile, S3LogWriter, SnapshotOptions, Storage,
 };
 use std::sync::Arc;
 
@@ -12,7 +12,15 @@ fn pos(n: u64) -> LogPosition {
 }
 
 pub(super) async fn open(storage: &Arc<Storage>, name: &str) -> S3LogWriter {
-    let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
+    open_with_profile(storage, name, Profile::Latency).await
+}
+
+pub(super) async fn open_with_profile(
+    storage: &Arc<Storage>,
+    name: &str,
+    profile: Profile,
+) -> S3LogWriter {
+    let options = LogWriterOptions::from(profile).test_snapshots(SnapshotOptions {
         snapshot_rollover_threshold: 2,
         fragment_rollover_threshold: 2,
     });

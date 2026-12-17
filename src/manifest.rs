@@ -336,46 +336,37 @@ impl Manifest {
         writer: &str,
     ) -> Option<Snapshot> {
         let writer = writer.to_string();
-        let mut snapshot_depth = self.snapshots.iter().map(|s| s.depth).max().unwrap_or(0);
-        while snapshot_depth > 0 {
-            let mut snapshots = vec![];
+        // Collection and concurrent rollovers can leave shallower pointers
+        // after a full run. Never skip intervening pointers to reach fanout.
+        // A single child would have the same object path as its parent.
+        let fanout = snapshot_options.snapshot_rollover_threshold.max(2);
+        let run = self
+            .snapshots
+            .chunk_by(|a, b| a.depth == b.depth)
+            .filter(|run| run.len() >= fanout && run[0].depth < u8::MAX)
+            .max_by_key(|run| run[0].depth);
+        if let Some(run) = run {
+            let depth = run[0].depth;
+            let mut snapshots = run[run.len() - fanout..].to_vec();
+            // Include a shallower leading pointer from a previous GC split.
+            let first = &self.snapshots[0];
+            if first.depth < depth && first.limit == snapshots[0].start {
+                snapshots.insert(0, first.clone());
+            }
             let mut setsum = Setsum::default();
-            for snapshot in self.snapshots.iter().rev() {
-                if snapshot.depth < snapshot_depth {
-                    continue;
-                } else if snapshot.depth == snapshot_depth
-                    && snapshots.len() < snapshot_options.snapshot_rollover_threshold
-                {
-                    snapshots.push(snapshot.clone());
-                    setsum += snapshot.setsum;
-                } else {
-                    break;
-                }
+            for pointer in &snapshots {
+                setsum += pointer.setsum;
             }
-            snapshots.reverse();
-            if snapshots.len() >= snapshot_options.snapshot_rollover_threshold {
-                if let Some(snap) = snapshots.iter().min_by_key(|s| s.start) {
-                    if !self.snapshots.is_empty()
-                        && self.snapshots[0].limit == snap.start
-                        && self.snapshots[0].depth < snapshot_depth
-                    {
-                        let to_insert = &self.snapshots[0];
-                        setsum += to_insert.setsum;
-                        snapshots.insert(0, to_insert.clone());
-                    }
-                }
-                let path = unprefixed_snapshot_path(setsum);
-                tracing::info!("generating snapshot {path}");
-                return Some(Snapshot {
-                    path,
-                    depth: snapshot_depth.checked_add(1)?,
-                    setsum,
-                    writer,
-                    snapshots,
-                    fragments: vec![],
-                });
-            }
-            snapshot_depth -= 1;
+            let path = unprefixed_snapshot_path(setsum);
+            tracing::info!("generating snapshot {path}");
+            return Some(Snapshot {
+                path,
+                depth: depth + 1,
+                setsum,
+                writer,
+                snapshots,
+                fragments: vec![],
+            });
         }
         if self.fragments.len() >= snapshot_options.fragment_rollover_threshold {
             let mut setsum = Setsum::default();
@@ -423,21 +414,29 @@ impl Manifest {
     pub fn apply_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         self.scrub()?;
         snapshot.scrub()?;
-        // A new leaf replaces the oldest direct fragments. An internal
-        // snapshot replaces the newest pointers. Check the exact entries
-        // before mutating, including paths and ranges not covered by Setsum.
-        if !self.fragments.starts_with(&snapshot.fragments)
-            || snapshot.fragments.len() >= self.fragments.len()
-            || !self.snapshots.ends_with(&snapshot.snapshots)
-        {
-            return Err(Error::CorruptManifest(
-                "snapshot must replace adjacent entries and leave a fragment tail".into(),
-            ));
+        // Match every entry before mutating, including paths and byte
+        // counts that the setsum does not cover.
+        if let Some(first) = snapshot.snapshots.first() {
+            let start = self.snapshots.partition_point(|p| p.start < first.start);
+            if !self.snapshots[start..].starts_with(&snapshot.snapshots) {
+                return Err(Error::CorruptManifest(
+                    "snapshot must replace adjacent pointers".into(),
+                ));
+            }
+            let end = start + snapshot.snapshots.len();
+            self.snapshots.splice(start..end, [snapshot.to_pointer()]);
+        } else {
+            // A new leaf replaces a prefix and must preserve the direct tail.
+            if snapshot.fragments.len() >= self.fragments.len()
+                || !self.fragments.starts_with(&snapshot.fragments)
+            {
+                return Err(Error::CorruptManifest(
+                    "snapshot must replace a fragment prefix and leave a tail".into(),
+                ));
+            }
+            self.fragments.drain(..snapshot.fragments.len());
+            self.snapshots.push(snapshot.to_pointer());
         }
-        self.snapshots
-            .truncate(self.snapshots.len() - snapshot.snapshots.len());
-        self.fragments.drain(..snapshot.fragments.len());
-        self.snapshots.push(snapshot.to_pointer());
         self.scrub()?;
         Ok(())
     }
@@ -732,6 +731,64 @@ mod tests {
     use crate::storage::ETag;
 
     use super::*;
+
+    #[test]
+    fn rollover_keeps_pointers_on_both_sides_of_the_run() {
+        let options = SnapshotOptions {
+            snapshot_rollover_threshold: 2,
+            fragment_rollover_threshold: 2,
+        };
+        let mut root = Manifest::new_empty("test");
+        for (i, depth) in [3, 2, 2, 1].into_iter().enumerate() {
+            let start = LogPosition::from_offset(i as u64 + 1);
+            let mut setsum = Setsum::default();
+            setsum.insert(&[i as u8]);
+            root.setsum += setsum;
+            root.acc_bytes += 1;
+            root.snapshots.push(SnapshotPointer {
+                path_to_snapshot: unprefixed_snapshot_path(setsum),
+                depth,
+                setsum,
+                start,
+                limit: start + 1usize,
+                num_bytes: 1,
+            });
+        }
+        let seq_no = FragmentSeqNo::from_u64(5);
+        root.apply_fragment(Fragment {
+            path: crate::unprefixed_fragment_path(seq_no),
+            seq_no,
+            start: LogPosition::from_offset(5),
+            limit: LogPosition::from_offset(6),
+            num_bytes: 1,
+            setsum: Setsum::default(),
+        });
+        let original = root.clone();
+        let snapshot = root.generate_snapshot(options, "test").unwrap();
+        assert_eq!(snapshot.snapshots, original.snapshots[1..3]);
+        let mut changed = snapshot.clone();
+        changed.snapshots[0].num_bytes += 1;
+        assert!(root.apply_snapshot(&changed).is_err());
+        assert_eq!(root, original);
+        root.apply_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            root.snapshots,
+            [
+                original.snapshots[0].clone(),
+                snapshot.to_pointer(),
+                original.snapshots[3].clone(),
+            ]
+        );
+        assert_eq!(root.fragments, original.fragments);
+        root.scrub().unwrap();
+
+        // Equal depths separated by a shallower pointer are not a run.
+        let mut separated = original;
+        for (pointer, depth) in separated.snapshots.iter_mut().zip([2, 1, 2, 1]) {
+            pointer.depth = depth;
+        }
+        assert!(separated.generate_snapshot(options, "test").is_none());
+    }
 
     #[test]
     fn paths() {

@@ -3,6 +3,7 @@
 mod ambiguity;
 mod application;
 mod common;
+mod continuous;
 mod crash_recovery;
 mod gc_recovery;
 mod mocks;
