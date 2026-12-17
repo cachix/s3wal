@@ -576,6 +576,7 @@ impl ManifestManager {
                 }
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
+                    tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
                     // NOTE(rescrv):  This is "durable" because it's a manifest failure.  See the
                     // comment in the Error enum for why this makes sense.
                     return Err(Error::LogContentionDurable);
@@ -818,6 +819,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
                 })?
                 .into_bytes();
             let options = PutOptions::from(PutMode::Create);
+            tracing::trace!(name: "snapshot_put", "writing snapshot");
             match self.storage.put_bytes(&path, payload, options).await {
                 Ok(_) => {
                     return Ok(snapshot.to_pointer());

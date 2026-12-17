@@ -206,6 +206,7 @@ async fn uncached_snapshot_load(
     let mut retries = 0;
     let path = format!("{}/{}", prefix, pointer.path_to_snapshot);
     loop {
+        tracing::trace!(name: "snapshot_get", "reading snapshot");
         match storage.get_with_e_tag(&path).await.map_err(Arc::new) {
             Ok((ref snapshot, _)) => {
                 let snapshot: Snapshot = serde_json::from_slice(snapshot).map_err(|e| {

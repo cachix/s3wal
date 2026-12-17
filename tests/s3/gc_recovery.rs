@@ -12,18 +12,21 @@ fn pos(n: u64) -> LogPosition {
 }
 
 pub(super) async fn open(storage: &Arc<Storage>, name: &str) -> S3LogWriter {
-    open_with_profile(storage, name, Profile::Latency).await
+    open_with_profile(storage, name, Profile::Latency, SMALL_SNAPSHOTS).await
 }
+
+pub(super) const SMALL_SNAPSHOTS: SnapshotOptions = SnapshotOptions {
+    snapshot_rollover_threshold: 2,
+    fragment_rollover_threshold: 2,
+};
 
 pub(super) async fn open_with_profile(
     storage: &Arc<Storage>,
     name: &str,
     profile: Profile,
+    snapshots: SnapshotOptions,
 ) -> S3LogWriter {
-    let options = LogWriterOptions::from(profile).test_snapshots(SnapshotOptions {
-        snapshot_rollover_threshold: 2,
-        fragment_rollover_threshold: 2,
-    });
+    let options = LogWriterOptions::from(profile).test_snapshots(snapshots);
     // Opening can recover an orphan and race yet another publication.
     // Retry only explicit pre-append contention, with a finite budget.
     let mut retries = 0;

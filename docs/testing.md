@@ -71,21 +71,30 @@ records. They also verify that damage to a live object still surfaces.
 ## Keep writers and collection running together
 
 ```sh
-cargo test --locked --test s3 continuous_keyed -- --nocapture
-S3WAL_STRESS_ROUNDS=64 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed -- --nocapture
+cargo test --locked --test s3 continuous_keyed -- --test-threads=1 --nocapture
+S3WAL_STRESS_ROUNDS=64 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed -- --test-threads=1 --nocapture
 ```
 
 Four independent `MultiWriter` clients start together. In each round
 they compete for one shared key, add two private keys each and retry
-one record individually. The test uses small snapshots to exercise
-rollover while the collector is active. It runs six rounds by default.
-Set `S3WAL_STRESS_ROUNDS` to three or more for a different duration.
+one record individually. Run the two cases sequentially so they each
+have the server to themselves. One uses default snapshots. The other
+sets both rollover thresholds to two to exercise frequent rollover.
+Each runs six rounds by default. Set `S3WAL_STRESS_ROUNDS` to three or
+more to change the duration.
 
 A reader compares replay with acknowledged positions and advances its
 cursor only through records all writers have progressed past. The
 collector retires that prefix while producers continue. Once all
 fragments are gone, a fresh writer retries every key and checks that
 the original positions survive without changing the manifest.
+
+The [collection profile](../benchmarks/results.md#collection-contention)
+separates successful calls from calls the workload retries. It counts
+conditional manifest conflicts, saved plans resumed or discarded, and
+snapshot GET and PUT attempts during planning. Phase times are totals
+across calls in each group. They exclude opening the collector, cursor
+updates and recovery outside the three phases.
 
 ## Run the S3 suite on RustFS
 

@@ -1071,6 +1071,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     }
 
     /// Return the actual retention boundary of the plan we agreed to publish.
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn prepare_garbage(
         &self,
         options: &GarbageCollectionOptions,
@@ -1103,12 +1104,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                                 .await?
                         };
                         if reusable {
+                            tracing::debug!(name: "gc_reuse", "resuming saved GC plan");
                             return Ok(Some(garbage.first_to_keep));
                         }
                         let tag = tag.ok_or_else(|| {
                             Error::GarbageCollection("non-empty garbage without ETag".into())
                         })?;
-                        tracing::info!("recomputing garbage after a snapshot or retention change");
+                        tracing::info!(name: "gc_replan", "recomputing stale GC plan");
                         self.batch_manager
                             .reset_garbage(&self.options.throttle_manifest, &tag)
                             .await?;

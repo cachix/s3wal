@@ -1,14 +1,18 @@
 //! Independent keyed producers with a concurrent replay and collection loop.
+mod profile;
+
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use futures::TryStreamExt;
-use s3wal::{Error, Limits, LogPosition, LogReader, Profile, S3LogWriter, Storage};
+use s3wal::{
+    Error, Limits, LogPosition, LogReader, Profile, S3LogWriter, SnapshotOptions, Storage,
+};
 use tokio::{
     sync::{mpsc, Barrier},
     task::JoinSet,
 };
 
-use crate::gc_recovery::{open, open_with_profile, PREFIX};
+use crate::gc_recovery::{open_with_profile, PREFIX, SMALL_SNAPSHOTS};
 
 const WRITERS: usize = 4;
 const KEYS_PER_ROUND: usize = 1 + 2 * WRITERS;
@@ -58,17 +62,21 @@ async fn produce(
     retries
 }
 
-async fn collect(storage: &Arc<Storage>, reader: &LogReader, limit: u64) -> usize {
+async fn collect(
+    storage: &Arc<Storage>,
+    reader: &LogReader,
+    limit: u64,
+    snapshots: SnapshotOptions,
+    stats: &mut profile::Profile,
+) -> usize {
     let cutoff = LogPosition::from_offset(limit);
     reader
         .update_intrinsic_cursor(cutoff, limit, "replay", false)
         .await
         .unwrap();
     for attempt in 0..16 {
-        let collector = open(storage, "collector").await;
-        let result = collector
-            .garbage_collect(&Default::default(), Some(cutoff))
-            .await;
+        let collector = open_with_profile(storage, "collector", Profile::Latency, snapshots).await;
+        let result = stats.collect(&collector, cutoff).await;
         collector.close().await.unwrap();
         match result {
             Ok(()) => return attempt,
@@ -84,14 +92,20 @@ async fn collect(storage: &Arc<Storage>, reader: &LogReader, limit: u64) -> usiz
     panic!("collection stalled at {limit}");
 }
 
-async fn workload(rounds: usize) {
+async fn workload(rounds: usize, snapshots: SnapshotOptions) {
+    let mut stats = profile::Profile::new();
     let storage = Arc::new(crate::support::storage());
     let mut producers = JoinSet::new();
     let start = Arc::new(Barrier::new(WRITERS + 1));
     let mut reports = Vec::new();
     for writer in 0..WRITERS {
-        let log =
-            open_with_profile(&storage, &format!("writer-{writer}"), Profile::MultiWriter).await;
+        let log = open_with_profile(
+            &storage,
+            &format!("writer-{writer}"),
+            Profile::MultiWriter,
+            snapshots,
+        )
+        .await;
         // Bound the lead of faster writers while allowing each to start
         // another batch before the collector finishes the previous one.
         let (tx, rx) = mpsc::channel(1);
@@ -144,7 +158,7 @@ async fn workload(rounds: usize) {
             assert_eq!(record.data, entry(history[&next]).1, "wrong key at {next}");
             next += 1;
         }
-        gc_retries += collect(&storage, &reader, limit).await;
+        gc_retries += collect(&storage, &reader, limit, snapshots, &mut stats).await;
         let current = reader.oldest_timestamp().await.unwrap().offset();
         assert!((oldest..=limit).contains(&current));
         advances += usize::from(current > oldest);
@@ -164,7 +178,7 @@ async fn workload(rounds: usize) {
 
     // All fragments are retired. Receipts alone must reproduce the exact
     // positions, without publishing any more records.
-    let audit = open(&storage, "audit").await;
+    let audit = open_with_profile(&storage, "audit", Profile::Latency, snapshots).await;
     let stable = audit.manifest_and_witness().await.unwrap();
     let (positions, entries): (Vec<_>, Vec<_>) = history
         .into_iter()
@@ -176,6 +190,11 @@ async fn workload(rounds: usize) {
     assert_eq!(stable, audit.manifest_and_witness().await.unwrap());
     assert_eq!(audit.append(vec![42]).await.unwrap().offset(), next);
     audit.close().await.unwrap();
+    stats.report(if snapshots == SMALL_SNAPSHOTS {
+        "small"
+    } else {
+        "default"
+    });
     let contention = retries.iter().sum::<usize>();
     eprintln!(
         "{WRITERS} writers, {rounds} rounds, {} keys, {} explicit single-key retries, \
@@ -188,11 +207,20 @@ async fn workload(rounds: usize) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_keyed_writes_with_collection() {
+    run(SMALL_SNAPSHOTS).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuous_keyed_default_snapshots() {
+    run(SnapshotOptions::default()).await;
+}
+
+async fn run(snapshots: SnapshotOptions) {
     let rounds = std::env::var("S3WAL_STRESS_ROUNDS").map_or(6, |n| n.parse().unwrap());
     assert!(rounds >= 3);
     tokio::time::timeout(
         std::time::Duration::from_secs(30 * rounds as u64),
-        workload(rounds),
+        workload(rounds, snapshots),
     )
     .await
     .expect("continuous workload stalled");
