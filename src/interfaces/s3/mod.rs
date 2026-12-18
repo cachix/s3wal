@@ -235,6 +235,8 @@ async fn uncached_snapshot_load(
 enum StoredManifest<T> {
     #[serde(rename = "s3wal-v2")]
     V2(T),
+    #[serde(rename = "s3wal-v3")]
+    V3(T),
 }
 
 // Paths and sequence numbers are not covered by the logical record checksum.
@@ -260,6 +262,15 @@ pub(crate) fn validate_paths(
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
+    if manifest
+        .receipt_archive
+        .as_deref()
+        .is_some_and(|s| !crate::writer::valid_hash(s))
+    {
+        return Err(Error::CorruptManifest(
+            "invalid receipt archive digest".into(),
+        ));
+    }
     manifest
         .scrub()
         .map_err(|e| Error::CorruptManifest(e.to_string()))?;
@@ -268,15 +279,29 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
 
 pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
     validate_manifest(manifest)?;
-    serde_json::to_vec(&StoredManifest::V2(manifest))
+    let root = if manifest.receipt_archive.is_some() {
+        StoredManifest::V3(manifest)
+    } else {
+        StoredManifest::V2(manifest)
+    };
+    serde_json::to_vec(&root)
         .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e}")))
 }
 
 /// Decode a versioned manifest object as stored in the bucket.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
-    let StoredManifest::V2(manifest) = serde_json::from_slice(bytes).map_err(|e| {
+    let root: StoredManifest<Manifest> = serde_json::from_slice(bytes).map_err(|e| {
         Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
     })?;
+    let manifest = match root {
+        StoredManifest::V2(m) if m.receipt_archive.is_none() => m,
+        StoredManifest::V3(m) if m.receipt_archive.is_some() => m,
+        _ => {
+            return Err(Error::CorruptManifest(
+                "inconsistent receipt archive version".into(),
+            ))
+        }
+    };
     validate_manifest(&manifest)?;
     Ok(manifest)
 }

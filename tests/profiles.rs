@@ -107,3 +107,136 @@ async fn cancelling_during_coalescing_still_wakes_the_flusher() {
     );
     log.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn throughput_coalesces_concurrent_keys_and_isolates_conflicts() {
+    let store = Arc::new(InMemory::new());
+    let log = open_with_profile(store.clone(), "orders", "writer", Profile::Throughput)
+        .await
+        .unwrap();
+    let keys: Vec<_> = (0..16).map(|id| format!("key-{id}")).collect();
+    let at = try_join_all(
+        keys.iter()
+            .zip(0..)
+            .map(|(key, id)| log.append_once(key, vec![id])),
+    )
+    .await
+    .unwrap();
+    let reader = log.reader(Default::default()).await.unwrap();
+    assert_eq!(
+        reader
+            .scan(LogPosition::from_offset(1), Limits::UNLIMITED)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let (a, b, c) = tokio::join!(
+        log.append_once(&keys[0], vec![99]),
+        log.append_once("other", vec![42]),
+        log.append_once("other", vec![42])
+    );
+    assert!(matches!(a, Err(s3wal::Error::IdempotencyConflict)));
+    assert_eq!(b.unwrap(), c.unwrap());
+    log.close().await.unwrap();
+    let audit = open_or_initialize(store, "orders", "audit").await.unwrap();
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(audit.append_once(key, vec![i as u8]).await.unwrap(), at[i]);
+    }
+    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), 18);
+}
+
+#[tokio::test]
+async fn bounded_queue_handles_large_records_and_cancelled_waiters() {
+    let log = open_with_profile(
+        Arc::new(InMemory::new()),
+        "orders",
+        "writer",
+        Profile::Throughput,
+    )
+    .await
+    .unwrap();
+    let mut leader = Box::pin(log.append_once("cancelled", vec![0]));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut waiters = Box::pin(try_join_all((1..=64u8).map(|id| {
+        let log = &log;
+        async move { log.append_once(&format!("{id}"), vec![id]).await }
+    })));
+    assert!(futures::poll!(&mut waiters).is_pending());
+    drop(leader);
+    let mut positions = tokio::time::timeout(Duration::from_secs(5), waiters)
+        .await
+        .unwrap()
+        .unwrap();
+    positions.sort_unstable();
+    positions.dedup();
+    assert_eq!(positions.len(), 64);
+    assert_eq!(
+        log.append_once("big", vec![1; 1024 * 1024 + 1])
+            .await
+            .unwrap()
+            .offset(),
+        65
+    );
+    log.close().await.unwrap();
+}
+
+fn rss_kib() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/status").ok()?;
+    stat.lines()
+        .find(|line| line.starts_with("VmRSS:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "process residency sample, run alone with --nocapture"]
+async fn resource_plateau() {
+    let store = Arc::new(InMemory::new());
+    let mut logs = Vec::new();
+    eprintln!("idle logs=0 rss_kib={:?}", rss_kib());
+    for id in 1..=2048 {
+        logs.push(
+            open_or_initialize(store.clone(), &format!("log-{id}"), "idle")
+                .await
+                .unwrap(),
+        );
+        if id % 512 == 0 {
+            eprintln!("idle logs={id} rss_kib={:?}", rss_kib());
+        }
+    }
+    for log in logs {
+        log.close().await.unwrap();
+    }
+    let log = open_with_profile(store, "stream", "ingest", Profile::Throughput)
+        .await
+        .unwrap();
+    let reader = log.reader(Default::default()).await.unwrap();
+    for round in 1..=64u64 {
+        let writes = try_join_all((0..32u8).map(|id| log.append(vec![id; 32768])));
+        let keys = try_join_all((0..32u8).map(|id| {
+            let log = &log;
+            async move {
+                log.append_once(&format!("{round}-{id}"), vec![id; 32768])
+                    .await
+            }
+        }));
+        writes.await.unwrap();
+        keys.await.unwrap();
+        let next = reader.next_write_timestamp().await.unwrap();
+        assert_eq!(next.offset(), 1 + round * 64);
+        reader
+            .update_intrinsic_cursor(next, round, "consumer", false)
+            .await
+            .unwrap();
+        log.garbage_collect(&Default::default(), None)
+            .await
+            .unwrap();
+        if round % 8 == 0 {
+            eprintln!("ingested_mib={} rss_kib={:?}", round * 2, rss_kib());
+        }
+    }
+    log.close().await.unwrap();
+}

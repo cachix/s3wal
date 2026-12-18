@@ -1,6 +1,7 @@
 //! Claims fix the candidate slot before upload. A delayed request can
 //! only compete for that slot until a different published fragment wins.
 
+pub(super) mod archive;
 mod batch;
 
 use std::collections::hash_map::RandomState;
@@ -18,6 +19,31 @@ use crate::{
     now_micros, prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
+
+#[derive(Clone, Default)]
+pub(super) struct Admission {
+    after: Option<Instant>,
+    delay: Duration,
+}
+
+impl Admission {
+    // A winner yields only before its *next* claim. Time spent committing
+    // receipts, serving retries or doing application work counts toward it.
+    fn finish(&mut self, elapsed: Duration, displaced: bool) {
+        self.delay = if displaced {
+            (elapsed / 2).min(Duration::from_secs(2))
+        } else {
+            self.delay / 2
+        };
+        self.after = Some(Instant::now() + self.delay);
+    }
+}
+
+enum Publication {
+    Published(ManifestAndWitness),
+    Occupied(ManifestAndWitness),
+    Retry,
+}
 
 const CLAIM_ATTEMPTS: usize = 16;
 
@@ -112,16 +138,17 @@ impl Receipt {
         })
     }
 
+    fn decode(data: &[u8]) -> Result<Self, Error> {
+        let (body, crc) = data.split_last_chunk::<4>().ok_or(Error::InvalidReceipt)?;
+        if crc32fast::hash(body) != u32::from_be_bytes(*crc) {
+            return Err(Error::InvalidReceipt);
+        }
+        serde_json::from_slice(body).map_err(|_| Error::InvalidReceipt)
+    }
+
     async fn load(storage: &Storage, path: &str) -> Result<Option<(Self, ETag)>, Error> {
         match storage.get_with_e_tag(path).await {
-            Ok((data, Some(tag))) => {
-                let (body, crc) = data.split_last_chunk::<4>().ok_or(Error::InvalidReceipt)?;
-                if crc32fast::hash(body) != u32::from_be_bytes(*crc) {
-                    return Err(Error::InvalidReceipt);
-                }
-                let receipt = serde_json::from_slice(body).map_err(|_| Error::InvalidReceipt)?;
-                Ok(Some((receipt, tag)))
-            }
+            Ok((data, Some(tag))) => Ok(Some((Self::decode(&data)?, tag))),
             Ok((_, None)) => Err(Error::InvalidReceipt),
             Err(StorageError::NotFound { .. }) => Ok(None),
             Err(e) => Err(Arc::new(e).into()),
@@ -165,14 +192,15 @@ impl S3LogWriter {
     /// and bytes returns the original position, even across writers and restarts.
     /// Different bytes return [Error::IdempotencyConflict].
     ///
-    /// Each key uses one persistent receipt and its own fragment. GC retains
+    /// Each key uses one persistent receipt. Throughput can coalesce
+    /// concurrent calls on this writer into one fragment. GC retains
     /// completed receipts. A writer that falls behind collection can claim
     /// an expired slot, even on first use of a key. [Error::IdempotencyExpired]
     /// prevents an unsafe retry. Use [crate::Profile::MultiWriter] to refresh
     /// the tail before claiming a key on a shared log. After an I/O or
     /// contention error retry with the **same key and bytes**.
     pub async fn append_once(&self, key: &str, data: Vec<u8>) -> Result<LogPosition, Error> {
-        self.append_many_once(key, vec![data]).await
+        self.coalesce(key, data).await
     }
 
     /// Append a nonempty ordered batch atomically under one idempotency key.
@@ -180,6 +208,15 @@ impl S3LogWriter {
     /// A one-record batch is interchangeable with [Self::append_once].
     /// Use [Self::append_keyed] if records need independent retries.
     pub async fn append_many_once(
+        &self,
+        key: &str,
+        records: Vec<Vec<u8>>,
+    ) -> Result<LogPosition, Error> {
+        let _guard = self.keyed.gate.lock().await;
+        self.append_many_once_inner(key, records).await
+    }
+
+    pub(super) async fn append_many_once_inner(
         &self,
         key: &str,
         records: Vec<Vec<u8>>,
@@ -192,12 +229,16 @@ impl S3LogWriter {
         let key_hash = hash(key.as_bytes());
         let path = format!("{}/idempotency/v1/{key_hash}", factory.prefix);
         let payload = payload_hash(&records)?;
+        if let Some(position) = self.archived(&key_hash, &payload).await? {
+            return Ok(position);
+        }
 
         // A recent retry can go straight to GET. The hint never authorizes
         // a write or a successful result, even if the receipt is damaged.
         let read_first = self.inner.lock().unwrap().touch_recent(&key_hash);
 
         let mut claim = None;
+        let started = Instant::now();
         let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
@@ -212,7 +253,7 @@ impl S3LogWriter {
         // Fragment creation and manifest CAS fence a stale tail. After a
         // conflict, reload the receipt and reconcile with a fresh manifest.
         for _ in 0..CLAIM_ATTEMPTS {
-            let (publisher, mut receipt, tag) = if let Some(new) = claim.take() {
+            let (mut publisher, mut receipt, tag) = if let Some(new) = claim.take() {
                 new
             } else {
                 let (receipt, tag) = Receipt::load(storage, &path)
@@ -289,15 +330,25 @@ impl S3LogWriter {
                 {
                     return Err(Error::InvalidReceipt);
                 }
-                let Some(view) = self
-                    .publish_once(publisher, &receipt, bytes, sum, records.len(), moves)
+                match self
+                    .publish_once(&mut publisher, &receipt, bytes, sum, records.len(), moves)
                     .await?
-                else {
-                    continue;
-                };
-                view
+                {
+                    Publication::Published(view) => view,
+                    Publication::Occupied(view)
+                        if position < view.manifest.next_write_timestamp() =>
+                    {
+                        // This slot is already published. Reuse the witness
+                        // and our original claim. Both moving and completing
+                        // it still require a matching receipt ETag.
+                        claim = Some((publisher.fork_at(view)?, receipt, tag));
+                        continue;
+                    }
+                    Publication::Occupied(_) | Publication::Retry => continue,
+                }
             };
             self.observe_keyed_publication(published);
+            self.finish_claim(started, moves);
             receipt.member = None;
             receipt.committed = true;
             if receipt.save(storage, &path, tag.update()).await?.is_some() {
@@ -306,6 +357,23 @@ impl S3LogWriter {
             }
         }
         Err(Error::LogContentionFailure)
+    }
+
+    fn finish_claim(&self, started: Instant, moves: usize) {
+        if self.options.profile == crate::Profile::MultiWriter {
+            self.inner
+                .lock()
+                .unwrap()
+                .admission
+                .finish(started.elapsed(), moves > 0);
+        }
+    }
+
+    async fn admit_claim(&self) {
+        let after = self.inner.lock().unwrap().admission.after;
+        if let Some(after) = after.filter(|t| *t > Instant::now()) {
+            tokio::time::sleep_until(after.into()).await;
+        }
     }
 
     async fn claim_manager(&self) -> Result<ManifestManager, Error> {
@@ -330,6 +398,7 @@ impl S3LogWriter {
         count: usize,
     ) -> Result<Option<(ManifestManager, Receipt, ETag)>, Error> {
         let factory = &self.new_manifest_publisher;
+        self.admit_claim().await;
         let manager = self.claim_manager().await?;
         let receipt = Receipt::pending(payload.to_owned(), &manager.latest().manifest, count)?;
         let tag = receipt
@@ -442,13 +511,13 @@ impl S3LogWriter {
 
     async fn publish_once(
         &self,
-        mut publisher: ManifestManager,
+        publisher: &mut ManifestManager,
         receipt: &Receipt,
         bytes: Vec<u8>,
         sum: Setsum,
         count: usize,
         moves: usize,
-    ) -> Result<Option<ManifestAndWitness>, Error> {
+    ) -> Result<Publication, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
         let slot = receipt.slot;
@@ -477,22 +546,30 @@ impl S3LogWriter {
                     // A change can also be GC. Reconcile from the receipt
                     // without inferring which upload won. Recovery still
                     // uses a conditional write if the ETag matches.
-                    if !publisher.manifest_unchanged().await? {
-                        // Only stagger repeat contenders. Wait before the
-                        // fresh lookup, never while holding the next tail.
-                        if moves > 0 {
-                            let sample = RandomState::new().hash_one(started);
-                            let pause = slot_backoff(put, moves, sample);
-                            if !pause.is_zero() {
-                                tokio::time::sleep(pause).await;
+                    match self
+                        .stream_reader()
+                        .refresh_manifest(&publisher.latest())
+                        .await?
+                    {
+                        crate::ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+                        crate::ManifestRefresh::Unchanged => (),
+                        crate::ManifestRefresh::Changed(view) => {
+                            // Only stagger repeat contenders. Wait before the
+                            // fresh lookup, never while holding the next tail.
+                            if moves > 0 {
+                                let sample = RandomState::new().hash_one(started);
+                                let pause = slot_backoff(put, moves, sample);
+                                if !pause.is_zero() {
+                                    tokio::time::sleep(pause).await;
+                                }
                             }
+                            return Ok(Publication::Occupied(*view));
                         }
-                        return Ok(None);
                     }
                 }
                 // Help publish an orphan before deciding who owns this slot.
                 match publisher.recover().await {
-                    Ok(()) | Err(Error::LogContentionRetry) => return Ok(None),
+                    Ok(()) | Err(Error::LogContentionRetry) => return Ok(Publication::Retry),
                     Err(e) => return Err(e),
                 }
             }
@@ -515,16 +592,29 @@ impl S3LogWriter {
                 Error::LogContentionRetry
                 | Error::LogContentionDurable
                 | Error::LogContentionFailure,
-            ) => return Ok(None),
+            ) => return Ok(Publication::Retry),
             Err(e) => return Err(e),
         }
-        Ok(Some(publisher.latest()))
+        Ok(Publication::Published(publisher.latest()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_displaced_winner_builds_an_admission_delay() {
+        let mut admission = Admission::default();
+        admission.finish(Duration::from_secs(8), false);
+        assert!(admission.delay.is_zero());
+        admission.finish(Duration::from_millis(100), true);
+        assert_eq!(admission.delay, Duration::from_millis(50));
+        admission.finish(Duration::from_secs(8), true);
+        assert_eq!(admission.delay, Duration::from_secs(2));
+        admission.finish(Duration::from_secs(8), false);
+        assert_eq!(admission.delay, Duration::from_secs(1));
+    }
 
     #[test]
     fn slot_backoff_scales_with_moves_and_caps_before_sampling() {
@@ -537,5 +627,60 @@ mod tests {
         assert_eq!(slot_backoff(ms(50), 4, u64::MAX), ms(250));
         assert_eq!(slot_backoff(ms(50), 4, u64::MAX / 2), ms(125));
         assert_eq!(slot_backoff(ms(50), 4, 0), Duration::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod decoder_fuzz {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn mutate(seed: &[u8], offset: usize, noise: &[u8], truncate: bool, crc: bool) -> Vec<u8> {
+        let mut bytes = seed[..seed.len() - if crc { 4 } else { 0 }].to_vec();
+        let start = offset % bytes.len();
+        if truncate {
+            bytes.truncate(start)
+        }
+        for (byte, mask) in bytes[start..].iter_mut().zip(noise) {
+            *byte ^= mask;
+        }
+        if crc {
+            bytes.extend_from_slice(&crc32fast::hash(&bytes).to_be_bytes());
+        }
+        bytes
+    }
+
+    proptest! {
+        // Recompute the trailer to exercise parsers behind the CRC check.
+        #[test]
+        fn durable_decoders(
+            offset in any::<usize>(),
+            noise in prop::collection::vec(any::<u8>(), 1..64),
+            truncate in any::<bool>(),
+        ) {
+            let fragment = include_bytes!(
+                "../../tests/fixtures/v2/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
+            );
+            let receipt = include_bytes!(
+                "../../tests/fixtures/v2/idempotency/v1/27042f4e6eca7d0b2a7ee4026df2ecfa51d3339e6d122aa099118ecd8563bad9"
+            );
+            let manifest = include_bytes!("../../tests/fixtures/v2/manifest/MANIFEST");
+            let snapshot = include_bytes!(
+                "../../tests/fixtures/v2/snapshot/SNAPSHOT.5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
+            );
+            let change = |bytes: &[u8], crc| mutate(bytes, offset, &noise, truncate, crc);
+            let input = change(fragment, true);
+            let strict = crate::fragment::decode(&input, None, true);
+            let fast = crate::fragment::decode(&input, None, false);
+            prop_assert_eq!(strict.is_ok(), fast.is_ok());
+            if let (Ok(a), Ok(b)) = (strict, fast) {
+                prop_assert_eq!(a.records, b.records);
+            }
+            let _ = Receipt::decode(&change(receipt, true));
+            let _ = crate::interfaces::s3::decode_manifest(&change(manifest, false));
+            if let Ok(s) = serde_json::from_slice::<crate::Snapshot>(&change(snapshot, false)) {
+                let _ = s.scrub();
+            }
+        }
     }
 }

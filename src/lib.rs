@@ -46,7 +46,7 @@ pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use replay::{Record, RecordStream};
 pub use snapshot_cache::SnapshotCache;
 pub use storage::{ETag, Storage, StorageError};
-pub use writer::{now_micros, LogWriter, MarkDirty};
+pub use writer::{compact_receipts, now_micros, LogWriter, MarkDirty};
 
 /// A writer backed by one S3-compatible bucket.
 pub type S3LogWriter =
@@ -797,13 +797,21 @@ impl Fragment {
 
 /////////////////////////////////////////////// util ///////////////////////////////////////////////
 
+// The setsum parser indexes pairs of bytes. Reject multibyte input
+// before passing it a string that may not have those UTF-8 boundaries.
+fn parse_setsum(s: &str) -> Option<Setsum> {
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Setsum::from_hexdigest(s)
+}
+
 fn deserialize_setsum<'de, D>(deserializer: D) -> Result<Setsum, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    Setsum::from_hexdigest(&s)
-        .ok_or_else(|| serde::de::Error::custom(format!("invalid setsum: {}", s)))
+    parse_setsum(&s).ok_or_else(|| serde::de::Error::custom(format!("invalid setsum: {}", s)))
 }
 
 fn serialize_setsum<S>(setsum: &Setsum, serializer: S) -> Result<S::Ok, S::Error>

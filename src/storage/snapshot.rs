@@ -29,7 +29,10 @@ impl Storage {
         let location = object_path(path)?;
         // Opening a writer wraps the same client in a fresh Storage. The
         // borrowed Arc keeps the client address unique throughout the PUT.
-        let key = (Arc::as_ptr(&self.0).cast::<()>() as usize, path.to_owned());
+        let key = (
+            Arc::as_ptr(&self.client).cast::<()>() as usize,
+            path.to_owned(),
+        );
         let (done, pending) = loop {
             let mut other = {
                 let mut uploads = PENDING.lock().unwrap();
@@ -48,8 +51,9 @@ impl Storage {
             }
         };
         tracing::trace!(name: "snapshot_put", "writing snapshot");
+        let _permit = self.operations.acquire().await.unwrap();
         let result = self
-            .0
+            .client
             .put_opts(&location, data.into(), PutMode::Create.into())
             .await;
         // Forget the attempt before waking waiters. GC can delete snapshots,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use futures::future::try_join_all;
 use uuid::Uuid;
 
-use super::{hash, Member, Receipt};
+use super::{hash, Member, Publication, Receipt};
 use crate::storage::{ETag, PutMode, Storage};
 use crate::{Error, LogPosition, ManifestManager, Profile, S3LogWriter};
 
@@ -104,6 +104,14 @@ impl S3LogWriter {
         &self,
         entries: Vec<(K, Vec<u8>)>,
     ) -> Result<Vec<LogPosition>, Error> {
+        let _guard = self.keyed.gate.lock().await;
+        self.append_keyed_inner(entries).await
+    }
+
+    pub(in crate::writer) async fn append_keyed_inner<K: AsRef<str>>(
+        &self,
+        entries: Vec<(K, Vec<u8>)>,
+    ) -> Result<Vec<LogPosition>, Error> {
         if entries.is_empty() {
             return Err(Error::EmptyBatch);
         }
@@ -138,7 +146,10 @@ impl S3LogWriter {
         let mut resolved = Vec::with_capacity(unique.len());
         for ((key, data), &index) in entries.into_iter().zip(&order) {
             if index == resolved.len() {
-                resolved.push(self.append_once(key.as_ref(), data).await?);
+                resolved.push(
+                    self.append_many_once_inner(key.as_ref(), vec![data])
+                        .await?,
+                );
             }
         }
         Ok(order.into_iter().map(|i| resolved[i]).collect())
@@ -162,12 +173,22 @@ impl S3LogWriter {
                 payload: hash(data),
             });
         }
+        let mut positions = vec![None; entries.len()];
+        if self.receipt_index().await?.is_some() {
+            // Touch each immutable page at most once per batch. Restore
+            // input order before assigning any new positions.
+            keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
+            for key in &keys {
+                positions[key.input] = self.archived(&key.key_hash, &key.payload).await?;
+            }
+            keys.retain(|key| positions[key.input].is_none());
+            keys.sort_unstable_by_key(|key| key.input);
+        }
         let (recent, candidates): (Vec<_>, Vec<_>) = {
             let mut inner = self.inner.lock().unwrap();
             keys.into_iter()
                 .partition(|key| inner.touch_recent(&key.key_hash))
         };
-        let mut positions = vec![None; entries.len()];
         // The local history is a hint. Verify every payload against storage
         // before removing a recent key from the proposed fragment.
         if !resolve_completed(storage, &recent, &mut positions).await? {
@@ -177,7 +198,10 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
+        self.admit_claim().await;
+        let started = std::time::Instant::now();
         let mut manager = self.claim_manager().await?;
+        let mut stale = false;
         let mut group =
             Receipt::pending(String::new(), &manager.latest().manifest, candidates.len())?;
         let mut claims = Vec::with_capacity(candidates.len());
@@ -214,10 +238,19 @@ impl S3LogWriter {
                     for key in existing {
                         if positions[key.input].is_none() {
                             let (name, data) = entries[key.input];
-                            positions[key.input] =
-                                Some(self.append_once(name, data.to_vec()).await?);
+                            positions[key.input] = Some(
+                                self.append_many_once_inner(name, vec![data.to_vec()])
+                                    .await?,
+                            );
                         }
                     }
+                }
+                // A completed peer at or beyond this slot fences the proposed
+                // upload. Moving the group will also correct every index.
+                stale |= self.options.profile == Profile::MultiWriter
+                    && positions.iter().flatten().any(|at| *at >= group.position);
+                if stale {
+                    continue;
                 }
                 // Never upload a compacted fragment until all shifted
                 // receipts durably point to the correct record.
@@ -240,18 +273,25 @@ impl S3LogWriter {
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
         let mut attempts = 0;
         let view = loop {
-            let (bytes, sum) = crate::fragment::encode_with_id(
-                group.position,
-                &records,
-                group.timestamp,
-                group.upload_id,
-            )?;
-            if let Some(view) = self
-                .publish_once(manager, &group, bytes, sum, claims.len(), attempts)
-                .await?
-            {
-                break view;
-            }
+            let conflict = if stale {
+                stale = false;
+                None
+            } else {
+                let (bytes, sum) = crate::fragment::encode_with_id(
+                    group.position,
+                    &records,
+                    group.timestamp,
+                    group.upload_id,
+                )?;
+                match self
+                    .publish_once(&mut manager, &group, bytes, sum, claims.len(), attempts)
+                    .await?
+                {
+                    Publication::Published(view) => break view,
+                    Publication::Occupied(view) => Some(view),
+                    Publication::Retry => None,
+                }
+            };
             // Bound the extra work before falling back to individual keys.
             attempts += 1;
             if self.options.profile != Profile::MultiWriter
@@ -260,12 +300,16 @@ impl S3LogWriter {
             {
                 return Ok(None);
             }
-            let Some(moved) = self.move_group(&group, &mut claims).await? else {
+            let Some(moved) = self
+                .move_group(&manager, conflict, &group, &mut claims)
+                .await?
+            else {
                 return Ok(None);
             };
             (manager, group) = moved;
         };
         self.observe_keyed_publication(view);
+        self.finish_claim(started, attempts);
 
         for (index, claim) in claims.iter_mut().enumerate() {
             let at = group.position + index;
@@ -291,11 +335,15 @@ impl S3LogWriter {
 
     async fn move_group(
         &self,
+        manager: &ManifestManager,
+        conflict: Option<crate::ManifestAndWitness>,
         group: &Receipt,
         claims: &mut [Claim],
     ) -> Result<Option<(ManifestManager, Receipt)>, Error> {
-        let manager = self.claim_manager().await?;
-        let latest = manager.latest();
+        let latest = match conflict {
+            Some(view) => view,
+            None => self.claim_manager().await?.latest(),
+        };
         if group.position < latest.manifest.oldest_timestamp()
             || group.position >= latest.manifest.next_write_timestamp()
         {

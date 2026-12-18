@@ -39,7 +39,11 @@ enum Request {
 
 #[derive(Debug, Default)]
 struct Network {
-    disk: InMemory,
+    disk: Arc<InMemory>,
+    offline_reads: AtomicBool,
+    offline_writes: AtomicBool,
+    hold_gets: AtomicBool,
+    held: std::sync::atomic::AtomicUsize,
     requests: Mutex<Vec<Request>>,
     cut: Mutex<Option<Cut>>,
     paused: Notify,
@@ -63,6 +67,9 @@ impl ObjectStore for Network {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
+        if self.offline_writes.load(Ordering::Relaxed) {
+            return Err(disconnected());
+        }
         let write = if path.as_ref().contains("/idempotency/") {
             if matches!(opts.mode, PutMode::Create) {
                 Write::Claim
@@ -105,6 +112,13 @@ impl ObjectStore for Network {
     }
 
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        if self.offline_reads.load(Ordering::Relaxed) {
+            return Err(disconnected());
+        }
+        if self.hold_gets.load(Ordering::Relaxed) && path.as_ref().ends_with(".s3wal") {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            self.resume.notified().await;
+        }
         self.requests.lock().unwrap().push(Request::Get);
         let result = self.disk.get_opts(path, opts).await?;
         if path.as_ref().contains("/idempotency/")
@@ -136,6 +150,13 @@ impl ObjectStore for Network {
     }
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
         self.disk.copy_opts(from, to, opts).await
+    }
+}
+
+fn disconnected() -> Error {
+    Error::Generic {
+        store: "partitioned client",
+        source: std::io::Error::from(std::io::ErrorKind::NotConnected).into(),
     }
 }
 
@@ -251,6 +272,12 @@ async fn simulate(seed: u64) {
             model[first - 1..],
             "seed={seed} step={step} {cut:?}"
         );
+        recovered.close().await.unwrap();
+        if rng.gen_bool(0.35) {
+            s3wal::compact_receipts(&s3wal::Storage::new(store.clone()), "log")
+                .await
+                .unwrap();
+        }
     }
 }
 
@@ -258,8 +285,11 @@ async fn simulate(seed: u64) {
 async fn seeded_recovery() {
     let seeds = match std::env::var("S3WAL_SEED") {
         Ok(value) => vec![value.parse().expect("S3WAL_SEED must be a u64")],
-        Err(_) => (0..16).collect(),
+        Err(_) => {
+            (0..std::env::var("S3WAL_SEEDS").map_or(16, |v| v.parse::<u64>().unwrap())).collect()
+        }
     };
+    assert!(!seeds.is_empty());
     for seed in seeds {
         eprintln!("S3WAL_SEED={seed}");
         simulate(seed).await;
@@ -852,4 +882,230 @@ async fn frequent_retries_stay_recent_as_new_keys_arrive() {
         assert_eq!(positions[0], pos(1));
         assert_eq!(store.requests.lock().unwrap().len(), 19, "batch {i}");
     }
+}
+
+#[tokio::test]
+async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
+    for after in [false, true] {
+        let network = Arc::new(Network::default());
+        let store = s3wal::Storage::new(network.clone());
+        let log = open(network.clone(), "log").await.unwrap();
+        log.append_once("a", vec![1]).await.unwrap();
+        log.close().await.unwrap();
+        *network.cut.lock().unwrap() = Some(Cut {
+            write: Write::Manifest,
+            after,
+            timeout: true,
+        });
+        let mut merge = Box::pin(s3wal::compact_receipts(&store, "log"));
+        tokio::select! {
+            result=&mut merge=>panic!("missed manifest write {result:?}"),
+            _=network.paused.notified()=>{}
+        }
+        network.resume.notify_one();
+        assert!(merge.await.is_err());
+        assert_eq!(
+            store.list_prefix("log/idempotency/v1").await.unwrap().len(),
+            1
+        );
+        let audit = open(network.clone(), "log").await.unwrap();
+        assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
+        assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
+        audit.close().await.unwrap();
+        assert_eq!(s3wal::compact_receipts(&store, "log").await.unwrap(), 2);
+        assert_eq!(s3wal::compact_receipts(&store, "log").await.unwrap(), 0);
+        let audit = open(network.clone(), "log").await.unwrap();
+        assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
+        assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
+        audit.close().await.unwrap();
+        for key in store.list_prefix("log/idempotency/archive").await.unwrap() {
+            let path = Path::from(key);
+            let original = network
+                .disk
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            network.disk.put(&path, "corrupt".into()).await.unwrap();
+            let log = open(network.clone(), "log").await.unwrap();
+            assert!(matches!(
+                log.append_once("a", vec![1]).await,
+                Err(s3wal::Error::InvalidReceipt)
+            ));
+            assert_eq!(
+                log.reader(Default::default())
+                    .await
+                    .unwrap()
+                    .next_write_timestamp()
+                    .await
+                    .unwrap(),
+                pos(3)
+            );
+            network.disk.put(&path, original.into()).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn archive_merges_multiple_pages_and_retains_pending_claims() {
+    let network = Arc::new(Network::default());
+    let storage = s3wal::Storage::new(network.clone());
+    for (from, to) in [(0, 4100usize), (4100, 4150)] {
+        let log = open(network.clone(), "log").await.unwrap();
+        let entries = (from..to)
+            .map(|i| (i.to_string(), i.to_be_bytes().to_vec()))
+            .collect();
+        log.append_keyed(entries).await.unwrap();
+        if from != 0 {
+            *network.cut.lock().unwrap() = Some(Cut {
+                write: Write::Fragment,
+                after: false,
+                timeout: false,
+            });
+            let mut pending = Box::pin(log.append_once("pending", vec![1]));
+            tokio::select! {
+                result=&mut pending=>panic!("missed pending {result:?}"),
+                _=network.paused.notified()=>{}
+            }
+        }
+        log.close().await.unwrap();
+        assert_eq!(
+            s3wal::compact_receipts(&storage, "log").await.unwrap(),
+            to - from
+        );
+    }
+    assert_eq!(
+        storage
+            .list_prefix("log/idempotency/v1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_prefix("log/idempotency/archive")
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let audit = open(network, "log").await.unwrap();
+    assert_eq!(
+        audit.append_once("pending", vec![1]).await.unwrap(),
+        pos(4151)
+    );
+    for i in (0..4150usize).step_by(23) {
+        assert_eq!(
+            audit
+                .append_once(&i.to_string(), i.to_be_bytes().to_vec())
+                .await
+                .unwrap(),
+            pos(i + 1)
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_replay_bounds_prefetch_and_releases_capacity_on_drop() {
+    let network = Arc::new(Network::default());
+    let log = open(network.clone(), "log").await.unwrap();
+    for i in 0..12u8 {
+        log.append(vec![i]).await.unwrap();
+    }
+    network.hold_gets.store(true, Ordering::Relaxed);
+    let mut streams = Vec::new();
+    for i in 1..=24 {
+        let mut stream = log.replay_from(pos(1));
+        assert!(futures::poll!(stream.try_next()).is_pending());
+        assert_eq!(network.held.load(Ordering::Relaxed), (i * 4).min(64));
+        streams.push(stream);
+    }
+    drop(streams);
+    network.hold_gets.store(false, Ordering::Relaxed);
+    let rows = log
+        .replay_from(pos(4))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 9);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.data, [i as u8 + 3]);
+    }
+}
+
+#[tokio::test]
+async fn asymmetric_partition_keeps_one_durable_history() {
+    let isolated = Arc::new(Network::default());
+    let log = open(isolated.clone(), "log").await.unwrap();
+    let peer = open(isolated.disk.clone(), "log").await.unwrap();
+    isolated.offline_writes.store(true, Ordering::Relaxed);
+    assert!(log.append_once("shared", vec![1]).await.is_err());
+    assert_eq!(peer.append_once("shared", vec![1]).await.unwrap(), pos(1));
+    isolated.offline_writes.store(false, Ordering::Relaxed);
+    isolated.offline_reads.store(true, Ordering::Relaxed);
+    assert!(log.append_once("shared", vec![1]).await.is_err());
+    assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    isolated.offline_reads.store(false, Ordering::Relaxed);
+    assert_eq!(log.append_once("shared", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(log.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(
+        log.replay_from(pos(1))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn retry_after_many_collection_generations_cannot_reissue_a_key() {
+    let network = Arc::new(Network::default());
+    let delayed = open(network.clone(), "log").await.unwrap();
+    *network.cut.lock().unwrap() = Some(Cut {
+        write: Write::Fragment,
+        after: false,
+        timeout: false,
+    });
+    let mut pending = Box::pin(delayed.append_once("late", vec![42]));
+    tokio::select! {
+        result=&mut pending=>panic!("missed delayed PUT {result:?}"),
+        _=network.paused.notified()=>{}
+    }
+    let peer = open(network.clone(), "log").await.unwrap();
+    for i in 1..=12 {
+        assert_eq!(
+            peer.append_once(&format!("peer-{i}"), vec![i as u8])
+                .await
+                .unwrap(),
+            pos(i)
+        );
+        collect(&peer, i + 1).await;
+    }
+    network.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+    peer.cleanup_retired_fragments().await.unwrap();
+    assert_eq!(peer.append(vec![13]).await.unwrap(), pos(13));
+    let audit = open(network, "log").await.unwrap();
+    assert!(matches!(
+        audit.append_once("late", vec![42]).await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+    assert_eq!(
+        audit
+            .replay_from(pos(13))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+        [Record {
+            position: pos(13),
+            data: vec![13]
+        }]
+    );
 }

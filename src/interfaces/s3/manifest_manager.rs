@@ -381,11 +381,6 @@ impl ManifestManager {
         staging.stable.clone()
     }
 
-    pub(crate) async fn manifest_unchanged(&self) -> Result<bool, Error> {
-        let witness = self.staging.lock().unwrap().stable.witness.clone();
-        self.manifest_head(&witness).await
-    }
-
     fn push_work(&self, fragment: Fragment, tx: tokio::sync::oneshot::Sender<Option<Error>>) {
         // SAFETY(rescrv):  Mutex poisoning.
         let mut staging = self.staging.lock().unwrap();
@@ -478,6 +473,7 @@ impl ManifestManager {
     ) -> Result<(), Error> {
         let writer = writer.to_string();
         let initial = Manifest {
+            receipt_archive: None,
             writer,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -987,6 +983,7 @@ mod tests {
         assert!(staging.fragments.is_empty());
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "init in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),
@@ -1000,6 +997,7 @@ mod tests {
         );
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "manager in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),

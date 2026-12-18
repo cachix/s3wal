@@ -837,8 +837,11 @@ async fn published_slot_skips_stale_recovery_write() {
         .await;
     assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
     let before = gate.manifest_puts.load(Ordering::Relaxed);
+    let reads = gate.reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(delayed.await.unwrap(), pos(2));
+    // Conditional manifest GET, winning fragment and retention check.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 3);
     assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
     assert_eq!(replay(&store, 1).await, [1, 2]);
@@ -887,7 +890,7 @@ async fn publication_after_etag_check_still_fences_recovery() {
     let original = gate
         .hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
         .await;
-    // The failed create is followed by a matching HEAD. Stop the helper
+    // The conditional GET finds an unchanged manifest. Stop the helper
     // as it reads the unpublished fragment and let the owner win.
     let helper = gate
         .hold(At::BeforeFragment, peer.append_once("peer", vec![2]))
@@ -898,4 +901,72 @@ async fn publication_after_etag_check_still_fences_recovery() {
     assert_eq!(helper.await.unwrap(), pos(2));
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 1);
     assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn cancelled_coalescing_leader_does_not_strand_its_followers() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::open_with_profile(
+        &store,
+        "shared",
+        s3wal::Profile::Throughput,
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+    )
+    .await;
+    let mut leader = Box::pin(writer.append_once("leader", vec![1]));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut follower = Box::pin(writer.append_once("follower", vec![2]));
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(gate.hold(At::BeforeCreate, leader).await);
+    let at = tokio::time::timeout(std::time::Duration::from_secs(10), follower)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(writer.append_once("follower", vec![2]).await.unwrap(), at);
+    let other = writer.append_once("leader", vec![1]).await.unwrap();
+    assert_ne!(other, at);
+    assert_eq!(
+        writer
+            .reader(Default::default())
+            .await
+            .unwrap()
+            .next_write_timestamp()
+            .await
+            .unwrap(),
+        pos(3)
+    );
+}
+
+#[tokio::test]
+async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
+    use futures::TryStreamExt;
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 12).await;
+    let mut stream = writer.replay_from(pos(1));
+    let blocked = gate.hold(At::BeforeFragment, stream.try_next()).await;
+    collect(&writer, 9).await;
+    gate.resume.notify_one();
+    assert!(blocked.await.is_err());
+    assert_eq!(replay(&store, 9).await, [9, 10, 11, 12]);
+}
+
+#[tokio::test]
+async fn scale_recovery_requests() {
+    for cut in [At::Claimed, At::BeforeManifest, At::Published, At::Updated] {
+        let requests = crate::requests::Requests::default();
+        let (gate, store) = measured(crate::support::store_with_connector(requests.clone()));
+        let log = open(&store, "writer").await;
+        requests.take();
+        drop(gate.hold(cut, log.append_once("key", vec![42])).await);
+        log.close().await.unwrap();
+        let interrupted = requests.take();
+        let peer = open(&store, "peer").await;
+        let reopen = requests.take();
+        assert_eq!(peer.append_once("key", vec![42]).await.unwrap(), pos(1));
+        eprintln!(
+            "recovery cut={cut:?} interrupted={interrupted:?} reopen={reopen:?} retry={:?}",
+            requests.take()
+        );
+        assert_eq!(replay(&store, 1).await, [42]);
+    }
 }

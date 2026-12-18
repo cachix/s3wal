@@ -50,12 +50,20 @@ pub(crate) enum FragmentConflict {
 
 /// A shared handle to a single bucket.
 #[derive(Clone, Debug)]
-pub struct Storage(Arc<dyn ObjectStore>);
+pub struct Storage {
+    client: Arc<dyn ObjectStore>,
+    operations: Arc<tokio::sync::Semaphore>,
+}
+
+const MAX_IN_FLIGHT: usize = 64;
 
 impl Storage {
     /// Wrap an S3 client or another store with the same conditional write semantics.
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self(store)
+        Self {
+            client: store,
+            operations: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT)),
+        }
     }
 
     /// Create an isolated, volatile store for tests and examples.
@@ -72,7 +80,8 @@ impl Storage {
     }
 
     async fn read(&self, key: &str, options: GetOptions) -> Result<(Arc<Vec<u8>>, Option<ETag>)> {
-        let response = self.0.get_opts(&object_path(key)?, options).await?;
+        let _permit = self.operations.acquire().await.unwrap();
+        let response = self.client.get_opts(&object_path(key)?, options).await?;
         let tag = response.meta.e_tag.clone().map(ETag);
         Ok((Arc::new(response.bytes().await?.to_vec()), tag))
     }
@@ -91,7 +100,8 @@ impl Storage {
     }
 
     pub async fn confirm_same(&self, key: &str, tag: &ETag) -> Result<bool> {
-        let meta = self.0.head(&object_path(key)?).await?;
+        let _permit = self.operations.acquire().await.unwrap();
+        let meta = self.client.head(&object_path(key)?).await?;
         Ok(meta.e_tag.as_ref() == Some(&tag.0))
     }
 
@@ -101,8 +111,9 @@ impl Storage {
         bytes: Vec<u8>,
         options: PutOptions,
     ) -> Result<Option<ETag>> {
+        let _permit = self.operations.acquire().await.unwrap();
         let result = self
-            .0
+            .client
             .put_opts(&object_path(key)?, bytes.into(), options)
             .await?;
         Ok(result.e_tag.map(ETag))
@@ -116,13 +127,14 @@ impl Storage {
         conflict: FragmentConflict,
     ) -> std::result::Result<(), crate::Error> {
         let path = object_path(key).map_err(Arc::new)?;
+        let _permit = self.operations.acquire().await.unwrap();
         let payload = bytes::Bytes::from(data);
         let mut options = PutOptions::from(PutMode::Create);
         options.attributes = attributes.unwrap_or_default();
         let mut retried = false;
         loop {
             let write_error = match self
-                .0
+                .client
                 .put_opts(&path, payload.clone().into(), options.clone())
                 .await
             {
@@ -141,7 +153,7 @@ impl Storage {
                 Err(err) => err,
             };
             // Compare the entire fragment, including its unique upload ID.
-            let current = async { self.0.get(&path).await?.bytes().await }.await;
+            let current = async { self.client.get(&path).await?.bytes().await }.await;
             match current {
                 Ok(bytes) if bytes == payload => return Ok(()),
                 Ok(_) => return Err(crate::Error::LogContentionRetry),
@@ -164,7 +176,8 @@ impl Storage {
 
     pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let path = object_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
-        self.0
+        let _permit = self.operations.acquire().await.unwrap();
+        self.client
             .list(Some(&path))
             .map_ok(|meta| meta.location.to_string())
             .try_collect()
@@ -188,7 +201,8 @@ impl Storage {
             // GC can leave arbitrarily large gaps. Discover existing buckets
             // instead of probing every historical bucket or assuming LIST order.
             let path = object_path(root.trim_end_matches('/'))?;
-            match self.0.list_with_delimiter(Some(&path)).await {
+            let _permit = self.operations.acquire().await.unwrap();
+            match self.client.list_with_delimiter(Some(&path)).await {
                 Ok(list) => list
                     .common_prefixes
                     .into_iter()
@@ -201,13 +215,21 @@ impl Storage {
                 Err(error) => return Err(error),
             }
         };
-        Ok(stream::iter(buckets)
-            .flat_map(move |bucket| self.0.list(Some(&bucket)))
-            .map_ok(|meta| meta.location.to_string()))
+        let keys = stream::iter(buckets)
+            .flat_map(move |bucket| self.client.list(Some(&bucket)))
+            .map_ok(|meta| meta.location.to_string());
+        // Release capacity before handing a key to a consumer that may
+        // itself need a permit to delete a batch.
+        Ok(stream::try_unfold(keys, move |mut keys| async move {
+            let _permit = self.operations.acquire().await.unwrap();
+            Ok(keys.try_next().await?.map(|key| (key, keys)))
+        })
+        .boxed())
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
-        self.0.delete(&object_path(key)?).await
+        let _permit = self.operations.acquire().await.unwrap();
+        self.client.delete(&object_path(key)?).await
     }
 
     pub(crate) async fn delete_many(&self, keys: &[String]) -> Result<()> {
@@ -215,8 +237,9 @@ impl Storage {
             .iter()
             .map(|key| object_path(key))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let _permit = self.operations.acquire().await.unwrap();
         let mut results = self
-            .0
+            .client
             .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
         while let Some(result) = results.next().await {
             match result {

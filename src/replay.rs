@@ -1,5 +1,5 @@
 //! Pull-based replay. Each stream owns its manifest witness and never spawns a task.
-use std::borrow::Borrow;
+use std::iter::Peekable;
 use std::time::Duration;
 use std::vec::IntoIter;
 
@@ -23,19 +23,23 @@ pub type RecordStream<'a> = stream::BoxStream<'a, Result<Record, Error>>;
 const MIN_POLL: Duration = Duration::from_millis(25);
 const MAX_POLL: Duration = Duration::from_secs(1);
 
-struct Replay<R> {
-    reader: R,
+const PREFETCH: usize = 4;
+const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+type Fetch = (Fragment, Result<Vec<(LogPosition, Vec<u8>)>, Error>);
+struct Replay {
+    reader: LogReader,
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
     previous: Option<crate::FragmentSeqNo>,
-    fragments: IntoIter<Fragment>,
+    fragments: Peekable<IntoIter<Fragment>>,
+    fetching: stream::BoxStream<'static, Fetch>,
     records: IntoIter<(LogPosition, Vec<u8>)>,
 }
 
-impl<R: Borrow<LogReader> + Send> Replay<R> {
+impl Replay {
     async fn advance(&mut self) -> Result<Option<Record>, Error> {
-        let reader = self.reader.borrow();
+        let reader = &self.reader;
         let mut delay = MIN_POLL;
         loop {
             for (position, data) in self.records.by_ref() {
@@ -49,7 +53,7 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 self.next += 1usize;
                 return Ok(Some(Record { position, data }));
             }
-            if let Some(fragment) = self.fragments.next() {
+            if let Some((fragment, rows)) = self.fetching.next().await {
                 if !(fragment.start <= self.next && self.next < fragment.limit) {
                     return Err(Error::CorruptManifest("gap in replay".into()));
                 }
@@ -62,9 +66,42 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                         "fragment sequence gap during replay".into(),
                     ));
                 }
-                let (_, rows, _, _) = reader.read_records(&fragment).await?;
+                let rows = rows?;
                 self.previous = Some(fragment.seq_no);
                 self.records = rows.into_iter();
+                continue;
+            }
+
+            // Start the next wave only after consuming the previous one.
+            // A large fragment gets a wave of its own. No spawned tasks
+            // survive cancellation or run ahead of a stopped consumer.
+            if self.fragments.len() != 0 {
+                let mut wave = Vec::with_capacity(PREFETCH);
+                let mut budget = WINDOW_BYTES;
+                while wave.len() < PREFETCH {
+                    let Some(next) = self.fragments.peek() else {
+                        break;
+                    };
+                    if !wave.is_empty() && next.num_bytes > budget {
+                        break;
+                    }
+                    budget = budget.saturating_sub(next.num_bytes);
+                    wave.push(self.fragments.next().unwrap());
+                }
+                let reader = reader.clone();
+                self.fetching = stream::iter(wave)
+                    .map(move |fragment| {
+                        let reader = reader.clone();
+                        async move {
+                            let rows = reader
+                                .read_records(&fragment)
+                                .await
+                                .map(|(_, rows, _, _)| rows);
+                            (fragment, rows)
+                        }
+                    })
+                    .buffered(PREFETCH)
+                    .boxed();
                 continue;
             }
 
@@ -91,7 +128,8 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 self.fragments = reader
                     .scan_with_cache(manifest, self.next, limits, &mut false)
                     .await?
-                    .into_iter();
+                    .into_iter()
+                    .peekable();
                 if self.fragments.len() == 0 {
                     return Err(Error::CorruptManifest("missing replay range".into()));
                 }
@@ -111,19 +149,20 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
     }
 }
 
-fn records<'a>(
-    reader: impl Borrow<LogReader> + Send + 'a,
+fn records(
+    reader: LogReader,
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
-) -> RecordStream<'a> {
+) -> RecordStream<'static> {
     let replay = Replay {
-        reader,
+        reader: reader.for_replay(),
         next,
         follow,
         view,
         previous: None,
-        fragments: IntoIter::default(),
+        fragments: IntoIter::default().peekable(),
+        fetching: stream::empty().boxed(),
         records: IntoIter::default(),
     };
     stream::try_unfold(replay, |mut state| async move {
@@ -135,12 +174,12 @@ fn records<'a>(
 impl LogReader {
     /// Replay from an inclusive position through the manifest seen on first poll.
     pub fn replay_from(&self, from: LogPosition) -> RecordStream<'_> {
-        records(self, from, false, None)
+        records(self.clone(), from, false, None)
     }
 
     /// Replay from an inclusive position, then follow new publications.
     pub fn tail_from(&self, from: LogPosition) -> RecordStream<'_> {
-        records(self, from, true, None)
+        records(self.clone(), from, true, None)
     }
 
     /// Capture the current end now and follow only subsequent records.
@@ -150,7 +189,7 @@ impl LogReader {
             .await?
             .ok_or(Error::UninitializedLog)?;
         Ok(records(
-            self,
+            self.clone(),
             view.manifest.next_write_timestamp(),
             true,
             Some(view),

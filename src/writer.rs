@@ -1,4 +1,7 @@
+mod coalesce;
 mod once;
+pub use once::archive::compact_receipts;
+pub(crate) use once::archive::valid_hash;
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -41,6 +44,7 @@ pub struct EpochWriter<
     // These hashes only decide whether to try GET or conditional PUT first.
     recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
+    admission: once::Admission,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
@@ -53,6 +57,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             epoch: 0,
             recent_keys: Default::default(),
             writer: None,
+            admission: Default::default(),
             pending: None,
         }
     }
@@ -85,6 +90,9 @@ pub struct LogWriter<
     new_manifest_publisher: MP,
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
+    archive: tokio::sync::OnceCell<Option<once::archive::Archive>>,
+    snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
+    keyed: coalesce::Keyed,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
 }
@@ -93,11 +101,13 @@ impl crate::S3LogWriter {
     // Both factories have already validated the prefix when opening this
     // writer. The stream can own a reader without borrowing the writer.
     pub(crate) fn stream_reader(&self) -> LogReader {
-        LogReader::new(
+        let mut reader = LogReader::new(
             self.new_manifest_publisher.read.clone(),
             self.new_fragment_publisher.build_fragment_puller(),
             self.new_manifest_publisher.build_manifest_reader(),
-        )
+        );
+        reader.replay_cache = self.snapshots.clone();
+        reader
     }
 }
 
@@ -132,6 +142,9 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
+            snapshots: Default::default(),
+            keyed: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -158,6 +171,9 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
+            snapshots: Default::default(),
+            keyed: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -361,11 +377,9 @@ impl<
     ) -> Option<LogReader<P, FP::Consumer, MP::Consumer>> {
         let fragment_consumer = self.new_fragment_publisher.make_consumer().await.ok()?;
         let manifest_consumer = self.new_manifest_publisher.make_consumer().await.ok()?;
-        Some(LogReader::new(
-            options,
-            fragment_consumer,
-            manifest_consumer,
-        ))
+        let mut reader = LogReader::new(options, fragment_consumer, manifest_consumer);
+        reader.replay_cache = self.snapshots.clone();
+        Some(reader)
     }
 
     pub async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error> {
