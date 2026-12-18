@@ -32,12 +32,25 @@ cargo test --locked --test simulation
 S3WAL_SEED=1 cargo test --locked --test simulation seeded_recovery -- --nocapture
 ```
 
+For broader coverage, run the following checks separately.
+
+```sh
+S3WAL_SEEDS=512 cargo test --locked --test simulation seeded_recovery
+PROPTEST_CASES=16384 cargo test --locked --lib durable_decoders
+cargo test --locked --test profiles resource_plateau -- --ignored --nocapture
+```
+
+The decoder test mutates the frozen fragment, receipt, snapshot and
+manifest fixtures, recomputing CRCs to reach the inner parsers. The
+residency sample opens 2,048 idle in-memory logs, closes them and samples
+Linux process RSS while ingesting and collecting 128 MiB. Run it alone.
+
 The default run exercises 16 seeds. Each seed pauses a writer before and
 after each of four writes, covering the key claim, fragment upload,
 manifest publication and receipt completion. A second writer intervenes
 while the first request is paused. The seed controls which key it uses,
 whether the first request resumes, times out or is cancelled, and when
-to collect records. After each restart, the test compares positions and
+to collect records and compact receipts. After each restart, the test compares positions and
 retained records with a reference log. Failures print the seed.
 
 A separate test covers both batch APIs at the same four writes, before
@@ -149,7 +162,8 @@ Use the [timed soak](../benchmarks/results.md#sustained-keyed-writers)
 to check whether a writer stalls while peers keep appending. It runs
 8, 16 and 32 independent `MultiWriter` clients in sequence, each group
 on a fresh log. Set `S3WAL_SOAK_SECONDS` to the duration per group.
-The default is one second for the smoke test in CI.
+The default is one second for the smoke test in CI. To repeat a single
+group set `S3WAL_SOAK_WRITERS` to 8, 16 or 32.
 
 ```sh
 S3WAL_SOAK_SECONDS=120 S3WAL_BENCH_RTT_MS=5 \
@@ -174,17 +188,27 @@ start another batch until the common deadline.
 The watchdog allows another three minutes per group for setup, draining
 and verification. Inspect the distribution even if all checks pass.
 
+For an overnight run, `bash benchmarks/soak.sh` repeats full audited rounds
+for at least eight hours, using a fresh local RustFS server each round.
+Pass a duration in seconds to shorten the run. The script always completes
+the last round and stops on the first failure.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
-`--aws-sigv4` support. This command includes all six crash tests and
+`--aws-sigv4` support. This command includes the process and server crash tests and
 discards the local bucket when it finishes.
 
 ```sh
 bash benchmarks/rustfs.sh cargo test --locked --test s3 -- --include-ignored
 ```
 
-Cargo skips the crash tests by default. The writer crash test uses a
+Cargo skips the crash tests by default. The compaction test terminates a
+child after each successful segment, index, manifest and deletion request,
+before the client receives its response. A fresh writer verifies positions
+before and after resuming maintenance.
+
+The writer crash test uses a
 shared bucket and stops a writer before and after fragment upload, after
 manifest publication, and after acknowledgement. It also interrupts
 orphan recovery on both sides of the conditional manifest write.

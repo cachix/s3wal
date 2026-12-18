@@ -1171,3 +1171,136 @@ retired keys, scanning that bucket took 4 LIST requests instead of the 11
 used by a full prefix scan. With 1,000 retired keys, increasing the batch
 size from 100 to 1,000 cut delete requests from ten to one. Total requests
 fell from 13 to 4 with 512 live fragments and from 17 to 8 with 10,000.
+
+## Receipt storage and recovery
+
+On RustFS 1.0.6 a merge of 4,096 completed keys reduced receipt storage
+from 968,011 bytes in 4,096 objects to 621,621 bytes in two objects.
+The segment and index retained all positions and payload digests, including
+after collection in the recovery tests. A cold retry used two GETs after
+opening, and the next retry on the same writer used none. New keys can
+also incur a segment read. The [offline merge](../docs/operations.md#compact-completed-receipts)
+took 50.7 seconds on a busy local server and 25.3 seconds in a second
+run, each with 4,097 GETs, six LISTs, three PUTs and five bulk deletes. Repeated merges also read the old archive.
+
+The following estimates use **illustrative inputs** of $5 per million
+PUTs or LISTs, $0.50 per million GETs, free deletes and $0.02 per decimal
+GB-month. Substitute your own rates. Exclude transfer, version history,
+minimum object charges, opening the log, conflicts and snapshot writes.
+
+| Work per million records | Request cost |
+| --- | ---: |
+| Ordinary append, one record per fragment | $10.00 |
+| One new key per record, one record per fragment | $20.00 |
+| One key per atomic batch of 16 | $1.25 |
+| Independent keys in groups of 16 | $10.63 |
+| First merge of one million receipts, extrapolated | $0.51 |
+
+For one million unique keys, extrapolating the small run gives about
+236 MB ($0.0047/month) before and 152 MB ($0.0030/month) after merging.
+These are receipt bytes only. At 1,000,000 new keys per day, 365 days
+of merged history would take 89,112 segments plus one index, assuming
+full segments except the last. History still grows with unique keys.
+Grouping operations under one key saves more when whole-batch retries
+fit the application.
+
+The recovery benchmark interrupts one fresh `append_once`, reopens the log
+and retries the same key. Counts include failed conditional requests.
+
+| Interrupted after | Original requests | Reopen | Retry | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Receipt claim | 1 | 2 | 6 | 9 |
+| Fragment upload | 2 | 5 | 6 | 13 |
+| Manifest publication | 3 | 2 | 6 | 11 |
+| Receipt completion | 4 | 2 | 2 | 8 |
+
+## Resource measurements
+
+The isolated Linux residency sample started at 5,880 KiB RSS and reached
+16,340 KiB with 2,048 open in-memory logs. After closing them, the test
+alternated batches of ordinary and independently keyed 32 KiB records,
+collecting every 2 MiB. All eight samples from 16 to 128 MiB ingested
+reported 17,816 KiB RSS. This bounds what we observed on one allocator
+and workload. The in-memory backend also retains receipts.
+
+A separate blocked-store test held 24 replay streams on one handle.
+Only 64 fragment operations reached the backend. Dropping the streams
+freed capacity for replay from a new checkpoint.
+
+## Replay and tailing
+
+With 256 fragments on RustFS, cold replay finished in 723 ms compared
+with 2,086 ms for a serial scan. Both issued 504 GETs. Prefetch reduced
+elapsed time by overlapping fragment reads. Warm replay saved another
+247 GETs by reusing snapshot metadata.
+
+| Fragments | Serial ms | Cold ms | Warm ms | Warm seek ms | Cold GETs | Warm GETs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 81 | 38 | 24 | 17 | 13 | 9 |
+| 64 | 549 | 196 | 141 | 78 | 122 | 65 |
+| 256 | 2,086 | 723 | 501 | 274 | 504 | 257 |
+
+The [scale test](README.md#replay-and-receipt-costs) used RustFS 1.0.6
+with 5 ms injected RTT during replay. Each fragment held 16 eight-byte
+records. Snapshot thresholds of two forced deep traversal. The serial
+control loaded all descriptors and verified each fragment in sequence.
+Cold replay used a fresh reader. Warm replay reused that reader, then
+the seek started three records past halfway. All reads checked every
+returned position and payload. At 256 fragments the first record arrived
+in 79 ms cold and 14 ms warm.
+
+In an earlier trial a 64-entry cache evicted small snapshots before
+the following pass could reuse them. Raising the cap to 512 kept the
+same 4 MiB memory budget. Larger histories can still evict metadata.
+We kept fragment reads uncached so each replay verifies the stored
+bytes. Eight-byte test records give little evidence for adding a
+compression format.
+
+With the injected delay turned off, an idle tail made six conditional
+requests in two seconds. Appending and observing the next record took
+598 ms including polling delay. Polling backs off to one second. These
+are single runs on a shared host. Expect variation between runs.
+
+## Admission under contention
+
+The first sweep used the same two-minute workload as the
+[earlier backoff tests](#backoff-after-repeated-slot-losses) with
+conditional manifest reads, stale upload avoidance and a short pause
+before a displaced winner claims new keys. HTTP requests per key fell
+in all six comparisons. At 16 writers with 30 ms of added RTT, that
+meant 32.9 requests per key compared with 47.2, and 446 completed
+batches compared with 406.
+
+Progress varied at high contention. In the first sweep, the worst
+32-writer gap grew from 61.2 to 80.2 seconds at 5 ms, and from 43.0 to
+55.3 seconds at 30 ms. The host was also running builds and tests.
+We repeated both 32-writer cases separately with the final code,
+which also reuses a single-key claim and witness after displacement.
+
+| Added RTT ms | Writers | Run | Batches | Fewest per writer | Longest gap s | Writers with 30 s gaps | HTTP/key |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | first | 730 | 81 | 11.4 | 0 | 25.2 |
+| 5 | 16 | first | 572 | 22 | 18.2 | 0 | 61.4 |
+| 5 | 32 | first | 300 | 4 | 80.2 | 18 | 152.8 |
+| 30 | 8 | first | 490 | 53 | 9.3 | 0 | 15.5 |
+| 30 | 16 | first | 446 | 22 | 25.9 | 0 | 32.9 |
+| 30 | 32 | first | 313 | 6 | 55.3 | 22 | 99.1 |
+| 5 | 32 | repeat | 468 | 9 | 45.4 | 9 | 125.4 |
+| 30 | 32 | repeat | 336 | 7 | 42.8 | 12 | 96.6 |
+
+In the isolated 5 ms run, 32 writers completed 468 batches, up from
+319 in the earlier backoff run. At 30 ms they completed 336, down from
+368. Worst gaps were 45.4 and 42.8 seconds. The variation across runs
+is large enough that these numbers should guide workload-specific tests.
+
+See the [per-writer results](keyed-admission.csv). Batches count only
+completions in the common window. Requests and distinct keys include
+the final drain. Reproduce a repeat with `S3WAL_SOAK_WRITERS=32` and
+the [timed soak](../docs/testing.md#soak-independent-writers).
+
+Use a shared writer or [partition by account](../examples/partitioned.rs)
+when possible. These results do not establish bounded wait times.
+Temporary writer ownership would require a durable fencing token checked
+by every publisher and recovery path. An expired lease alone cannot stop
+a delayed upload. We kept conditional creation and cooperative orphan
+recovery and left lease-based scheduling out of the protocol.

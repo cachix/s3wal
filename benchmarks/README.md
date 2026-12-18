@@ -11,8 +11,27 @@ Run these commands from the repository root.
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
 | [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
 | [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
+| [Admission under contention](results.md#admission-under-contention) | Requests, progress and stalls for competing writers |
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
+| [Replay and tailing](results.md#replay-and-tailing) | Serial, cold, warm and checkpoint replay, plus idle polling |
+| [Receipt storage and recovery](results.md#receipt-storage-and-recovery) | Compaction, crash recovery and estimated costs per million records |
+
+## Replay and receipt costs
+
+```sh
+S3WAL_SCALE_FRAGMENTS=256 S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 -- \
+  scale_costs scale_recovery_requests --include-ignored --nocapture --test-threads=1
+```
+
+The test seeds 16 independent keys per fragment and forces small snapshots.
+It compares a verified serial scan with cold, warm and mid-fragment replay.
+The injected delay applies during replay. It also measures idle tailing and
+[receipt storage and recovery](results.md#receipt-storage-and-recovery).
+Request arrays count GETs, LISTs, deletes and other requests in that order.
+Run the [residency sample](../docs/testing.md#reproduce-a-simulated-failure)
+separately. See [resource measurements](results.md#resource-measurements).
 
 ## Run the suite
 

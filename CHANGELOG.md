@@ -12,6 +12,8 @@ uses `object_store` and has no Chroma dependencies.
   restarts. Completed receipts survive garbage collection.
 - Retry an atomic batch with `append_many_once` or group independently
   retryable records with `append_keyed`.
+- Compact completed receipts offline into indexed segments. The first
+  merge upgrades the root to `s3wal-v3` while keeping the v2 fragment format.
 - Choose `Latency`, `Throughput` or `MultiWriter` scheduling when opening a writer.
 - Distinguish committed, durable, retryable and indeterminate outcomes.
   Reconcile indeterminate writes by operation ID before retrying.

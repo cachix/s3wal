@@ -153,7 +153,14 @@ async fn keyed_writer_soak() {
     let seconds = std::env::var("S3WAL_SOAK_SECONDS").map_or(1, |s| s.parse::<u64>().unwrap());
     assert!(seconds > 0);
     let duration = Duration::from_secs(seconds);
+    let selected = std::env::var("S3WAL_SOAK_WRITERS")
+        .ok()
+        .map(|n| n.parse::<usize>().unwrap());
+    assert!(matches!(selected, None | Some(8 | 16 | 32)));
     for writers in [8, 16, 32] {
+        if selected.is_some_and(|count| count != writers) {
+            continue;
+        }
         eprintln!("starting writers={writers} seconds={seconds}");
         tokio::time::timeout(duration + Duration::from_secs(180), soak(writers, duration))
             .await

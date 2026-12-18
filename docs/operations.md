@@ -96,6 +96,40 @@ acknowledgment. A batch counts as one fragment. Reopening resets the count.
 It can reduce long waits, but it does not guarantee fairness. It can cost
 more requests and reduce throughput for a lone writer.
 
+### Sharing and partitioning
+
+A writer serializes keyed publications. `Throughput` can combine concurrent
+`append_once` calls on that handle into groups of up to 16 keys and 1 MiB
+including key bytes. It admits 32 calls to the coalescing queue. Larger
+calls use the single-key path. If the task driving the upload disappears,
+waiting callers reconcile their own keys. Cancelling an operation can still
+leave a committed record.
+
+If you only need order within an account, give each shard a distinct prefix.
+The [partitioned example](../examples/partitioned.rs) routes accounts using
+SHA-256. Keep the mapping stable. A retry sent to a different prefix can
+duplicate a write. Save a separate checkpoint for each shard and coordinate
+a cutover before changing the mapping. There is no ordering across shards.
+
+### Resource limits
+
+- Each `Storage` and its clones share 64 concurrent store operations. Separate
+  calls to `open` create separate pools. The underlying SDK can retry or split
+  an operation into multiple requests.
+- A stalled ordinary writer applies `Error::Backoff` when its waiting queue
+  reaches 8,192 requests or the next request exceeds the 64 MiB buffer budget.
+  Existing pin reservations and a single large request in an empty queue
+  can exceed these bounds. Keep caller concurrency and individual record
+  sizes bounded. Waiting futures still own their inputs.
+- Replay fetches up to four fragments in order, budgeting 4 MiB of encoded
+  data per group. A larger fragment runs alone. Decoded rows and in-flight
+  buffers require additional memory. Dropping the stream stops prefetch.
+  Replay streams sharing a reader or writer reuse up to 512 snapshots
+  within an estimated 4 MiB per log handle. Scrub and receipt recovery
+  bypass the automatic replay cache. Fragments are verified on every read.
+  A reader does not pin data against collection. Advance the consumer cursor
+  only after saving a durable checkpoint.
+
 ### Low-level configuration
 
 For low-level factories, construct `LogWriterOptions::from(profile)` and
@@ -139,22 +173,30 @@ the manifest before a claim, at the cost of one additional GET.
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
 the failed create, capped at 50 ms per conflict, then checks the manifest
-ETag with HEAD. A change sends the writer back to the receipt. If the
-ETag still matches, the writer tries to publish the fragment with a
+ETag with a conditional GET. A displaced group reuses the returned
+manifest to locate the winning upload. If the ETag still matches, the
+writer helps publish the fragment with a
 conditional write. This can [reduce redundant requests](../benchmarks/results.md#competing-manifest-writes)
 at the cost of a delay when the other writer has stopped.
 
 If a keyed append has already moved to another slot and loses again,
 a changed manifest ETag triggers a [random pause](../benchmarks/results.md#backoff-after-repeated-slot-losses)
-before `MultiWriter` reads fresh state. The writer samples from zero to
+before `MultiWriter` reconciles the occupied slot. The writer samples from zero to
 twice the duration of the failed fragment PUT after one move. Each
 additional move doubles the window up to 16 times the PUT duration,
 with a ceiling of 250 ms per pause. The first conflict and recovery
 of an orphan with an unchanged ETag incur no extra delay.
 
+After publishing a displaced claim, `MultiWriter` gives peers half the
+time spent on that claim, capped at two seconds, before the next new claim.
+The interval halves after an uncontended publication. Time spent finishing
+receipts or serving recent retries counts toward it. A completed key that
+proves a proposed batch slot has already been published also saves a
+failed upload.
+
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
-The stored receipt always determines the result. A recent completed key
+Before compaction, the stored receipt always determines the result. A recent completed key
 takes one GET. After reopening or eviction, a retry
 usually tries to create the receipt first, then reads it on conflict.
 See the [request counts](../benchmarks/results.md#idempotent-writes).
@@ -232,6 +274,47 @@ Each pending key in a shared fragment identifies the upload and its
 record index. Two identical records can therefore have different keys
 and positions. Collection can leave one key completed and another
 expired even when they shared the same fragment.
+
+### Compact completed receipts
+
+Use `s3wal::compact_receipts` when the number of small receipt objects
+warrants downtime. This optional operation preserves keys indefinitely.
+It changes the root format to `s3wal-v3` on the first successful merge.
+Older binaries cannot open the result.
+
+1. Stop **all** clients and collectors. Drain outstanding storage requests,
+   take a consistent backup of the entire prefix and exclude other jobs.
+   The compactor assumes exclusive access. An old open handle can otherwise
+   miss the new index and issue a duplicate write.
+2. Run the merge with credentials that can list, read, conditionally write
+   and delete objects under the prefix.
+3. Reopen every client, including after a failure. Verify known keys and
+   the replay boundary. Repeat the merge offline to finish interrupted cleanup.
+
+```rust
+let storage = s3wal::Storage::new(store.clone());
+let retired = s3wal::compact_receipts(&storage, "orders").await?;
+```
+
+The merge sorts live receipt paths, retains pending claims, and writes
+immutable segments of up to 4,096 completed keys under `idempotency/archive/`.
+The manifest references a SHA-256 verified index of segment boundaries.
+Only after switching the manifest by ETag can cleanup remove individual
+receipts and obsolete segments. A crash can leave extra objects. Never
+delete those manually. GC leaves the index, segments and claims intact.
+
+Plan memory for the list of individual object names and the index. The
+merge reads the previous archive and each individual receipt. A writer
+loads the index on its first keyed call and caches one segment. A cold
+lookup may read a segment even for a new key. Grouping historical retries
+with `append_keyed` reads each relevant segment at most once during lookup.
+See [measured costs](../benchmarks/results.md#receipt-storage-and-recovery).
+
+Always restore the manifest, archive, individual receipts, cursors, fragments
+and snapshots from the same point in time. Restoring an older manifest
+alone can discard idempotency history. A record-only copy starts a fresh
+key namespace. Do not apply a TTL to receipts. Bounded retention would allow
+a late retry to create a second record.
 
 ## Append outcomes
 
@@ -358,7 +441,7 @@ the earlier experimental `s3wal-v1` manifests. The format version is
 independent of the crate version.
 
 A log uses one bucket. The JSON root at `manifest/MANIFEST` wraps its fields
-under `s3wal-v2`. Each immutable `.s3wal` fragment contains a version header,
+under `s3wal-v2` or, after receipt compaction, `s3wal-v3`. Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed
 records and a CRC32 trailer. The overhead is 48 bytes per fragment plus four
 bytes per record. Data is uncompressed, so large repetitive batches can use
