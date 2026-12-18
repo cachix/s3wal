@@ -144,6 +144,14 @@ ETag still matches, the writer tries to publish the fragment with a
 conditional write. This can [reduce redundant requests](../benchmarks/results.md#competing-manifest-writes)
 at the cost of a delay when the other writer has stopped.
 
+If a keyed append has already moved to another slot and loses again,
+a changed manifest ETag triggers a [random pause](../benchmarks/results.md#backoff-after-repeated-slot-losses)
+before `MultiWriter` reads fresh state. The writer samples from zero to
+twice the duration of the failed fragment PUT after one move. Each
+additional move doubles the window up to 16 times the PUT duration,
+with a ceiling of 250 ms per pause. The first conflict and recovery
+of an orphan with an unchanged ETag incur no extra delay.
+
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
 The stored receipt always determines the result. A recent completed key

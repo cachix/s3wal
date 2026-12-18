@@ -858,6 +858,30 @@ async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
 }
 
 #[tokio::test]
+async fn displaced_writer_still_recovers_an_orphan_at_the_next_slot() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![3]))
+            .await,
+    );
+    assert_eq!(owner.append_once("one", vec![1]).await.unwrap(), pos(1));
+
+    // The peer has moved to slot 2. Crash the owner between its fragment
+    // and manifest PUTs so the peer must recover it before moving again.
+    let moved = gate
+        .hold(At::BeforeCreate, peer.append_once("peer", vec![3]))
+        .await;
+    drop(
+        gate.hold(At::BeforeManifest, owner.append_once("two", vec![2]))
+            .await,
+    );
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(3));
+    assert_eq!(peer.append_once("two", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+#[tokio::test]
 async fn publication_after_etag_check_still_fences_recovery() {
     let (gate, store, owner, peer) = competing_writers().await;
     let original = gate

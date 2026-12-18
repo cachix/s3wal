@@ -247,7 +247,7 @@ impl S3LogWriter {
                 group.upload_id,
             )?;
             if let Some(view) = self
-                .publish_once(manager, &group, bytes, sum, claims.len())
+                .publish_once(manager, &group, bytes, sum, claims.len(), attempts)
                 .await?
             {
                 break view;

@@ -997,6 +997,46 @@ sweep. Each combination ran once on a shared machine, so these numbers
 cannot isolate the effect of network delay or establish a safe writer
 limit.
 
+### Backoff after repeated slot losses
+
+[Randomizing the next retry](../docs/operations.md#retry-a-write-safely)
+reduced requests per key in every comparison. The longest gap between
+completions fell in five of six cases. At 32 writers with 30 ms of
+added delay, 13 writers went at least 30 seconds without a completion,
+down from 30. The worst gap fell from 109.3 to 43.0 seconds.
+
+There was a tradeoff at 32 writers with 5 ms of added delay. Fewer
+writers stalled for 30 seconds, but throughput fell 10% and the longest
+gap grew from 58.1 to 61.2 seconds.
+
+| Added RTT (ms) | Writers | Policy | Batches | Writers with 30 s gaps | Longest gap (s) | Retries/batch | HTTP/key |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | Baseline | 894 | 0 | 16.3 | 0.26 | 35.9 |
+| 5 | 8 | Backoff | 915 | 0 | 7.4 | 0.03 | 29.8 |
+| 5 | 16 | Baseline | 537 | 0 | 27.5 | 1.17 | 83.5 |
+| 5 | 16 | Backoff | 569 | 0 | 20.3 | 0.55 | 70.6 |
+| 5 | 32 | Baseline | 354 | 22 | 58.1 | 4.12 | 203.2 |
+| 5 | 32 | Backoff | 319 | 17 | 61.2 | 2.81 | 168.5 |
+| 30 | 8 | Baseline | 355 | 3 | 42.8 | 0.14 | 30.9 |
+| 30 | 8 | Backoff | 483 | 0 | 13.3 | 0.01 | 21.2 |
+| 30 | 16 | Baseline | 346 | 6 | 39.8 | 0.69 | 63.8 |
+| 30 | 16 | Backoff | 406 | 0 | 25.1 | 0.28 | 47.2 |
+| 30 | 32 | Baseline | 254 | 30 | 109.3 | 2.77 | 139.4 |
+| 30 | 32 | Backoff | 368 | 13 | 43.0 | 1.40 | 102.3 |
+
+We used the [two-minute soak](../docs/testing.md#soak-independent-writers)
+on RustFS 1.0.6. Compare `1064c37` with the same test and backoff enabled
+in the library. Each row represents one run. We repeated the 5 ms
+baseline after the backoff runs because the original had much higher
+host load. The 30 ms baseline comes from the earlier sweep. Load still
+varied, so treat the differences as local observations.
+
+Batches and gaps cover the common two-minute window. Caller retries
+per batch and HTTP attempts per distinct key include the final
+in-flight work. Replay and post-collection checks passed for all
+6,632 keys with backoff and 6,025 baseline keys. See the
+[per-writer results](keyed-backoff.csv) for the distribution.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

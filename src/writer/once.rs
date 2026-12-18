@@ -3,6 +3,8 @@
 
 mod batch;
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,18 @@ use crate::{
 };
 
 const CLAIM_ATTEMPTS: usize = 16;
+
+// Scale the retry window with store latency and prior displacements.
+// Cap the window before sampling so slow clients stay spread out.
+fn slot_backoff(put: Duration, moves: usize, sample: u64) -> Duration {
+    if moves == 0 {
+        return Duration::ZERO;
+    }
+    let window = put
+        .saturating_mul(1 << moves.min(4))
+        .min(Duration::from_millis(250));
+    window.mul_f64(sample as f64 / u64::MAX as f64)
+}
 
 fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
@@ -184,6 +198,7 @@ impl S3LogWriter {
         let read_first = self.inner.lock().unwrap().touch_recent(&key_hash);
 
         let mut claim = None;
+        let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
             match self.try_claim(&path, &payload, records.len()).await {
@@ -262,6 +277,7 @@ impl S3LogWriter {
                         // Start at the tail verified by identify_slot, which
                         // may have advanced since the original lookup.
                         claim = Some((publisher.fork_at(current)?, moved, tag));
+                        moves += 1;
                     }
                     continue;
                 };
@@ -274,7 +290,7 @@ impl S3LogWriter {
                     return Err(Error::InvalidReceipt);
                 }
                 let Some(view) = self
-                    .publish_once(publisher, &receipt, bytes, sum, records.len())
+                    .publish_once(publisher, &receipt, bytes, sum, records.len(), moves)
                     .await?
                 else {
                     continue;
@@ -431,6 +447,7 @@ impl S3LogWriter {
         bytes: Vec<u8>,
         sum: Setsum,
         count: usize,
+        moves: usize,
     ) -> Result<Option<ManifestAndWitness>, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
@@ -454,12 +471,22 @@ impl S3LogWriter {
                     // The owner may still need to write a snapshot and the
                     // manifest. Allow two observed PUT times, but bound the
                     // delay if the owner crashed or the store is slow.
-                    let delay = (started.elapsed() * 2).min(Duration::from_millis(50));
+                    let put = started.elapsed();
+                    let delay = (put * 2).min(Duration::from_millis(50));
                     tokio::time::sleep(delay).await;
                     // A change can also be GC. Reconcile from the receipt
                     // without inferring which upload won. Recovery still
                     // uses a conditional write if the ETag matches.
                     if !publisher.manifest_unchanged().await? {
+                        // Only stagger repeat contenders. Wait before the
+                        // fresh lookup, never while holding the next tail.
+                        if moves > 0 {
+                            let sample = RandomState::new().hash_one(started);
+                            let pause = slot_backoff(put, moves, sample);
+                            if !pause.is_zero() {
+                                tokio::time::sleep(pause).await;
+                            }
+                        }
                         return Ok(None);
                     }
                 }
@@ -492,5 +519,23 @@ impl S3LogWriter {
             Err(e) => return Err(e),
         }
         Ok(Some(publisher.latest()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_backoff_scales_with_moves_and_caps_before_sampling() {
+        let ms = Duration::from_millis;
+        assert_eq!(slot_backoff(ms(10), 0, u64::MAX), Duration::ZERO);
+        assert_eq!(slot_backoff(ms(10), 1, u64::MAX), ms(20));
+        assert_eq!(slot_backoff(ms(10), 2, u64::MAX), ms(40));
+        assert_eq!(slot_backoff(ms(10), 4, u64::MAX), ms(160));
+        assert_eq!(slot_backoff(ms(10), 15, u64::MAX), ms(160));
+        assert_eq!(slot_backoff(ms(50), 4, u64::MAX), ms(250));
+        assert_eq!(slot_backoff(ms(50), 4, u64::MAX / 2), ms(125));
+        assert_eq!(slot_backoff(ms(50), 4, 0), Duration::ZERO);
     }
 }
