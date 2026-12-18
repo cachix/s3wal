@@ -134,15 +134,18 @@ pub(crate) fn post_process_fragments(
         fragments.pop();
         *short_read = true;
     }
-    while fragments.len() > 1
-        && fragments
-            .iter()
-            .map(|f| f.num_bytes)
-            .fold(0, u64::saturating_add)
-            > limits.max_bytes.unwrap_or(u64::MAX)
-    {
-        fragments.pop();
-        *short_read = true;
+    if let Some(max_bytes) = limits.max_bytes {
+        // Prefix sizes never decrease. Keep at least one fragment for
+        // progress, even when that fragment alone exceeds the budget.
+        let mut bytes = 0u64;
+        for (index, fragment) in fragments.iter().enumerate() {
+            bytes = bytes.saturating_add(fragment.num_bytes);
+            if index > 0 && bytes > max_bytes {
+                fragments.truncate(index);
+                *short_read = true;
+                break;
+            }
+        }
     }
     fragments
 }
@@ -717,6 +720,69 @@ mod tests {
 
         async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
             unreachable!("load_intrinsic_cursor is not used in this test")
+        }
+    }
+
+    #[test]
+    fn byte_limit_keeps_the_longest_prefix_and_makes_progress() {
+        let make = |(i, size): (usize, u64)| Fragment {
+            path: format!("fragment-{i}"),
+            seq_no: FragmentSeqNo::from_u64(i as u64 + 1),
+            start: LogPosition::from_offset(i as u64 + 1),
+            limit: LogPosition::from_offset(i as u64 + 2),
+            num_bytes: size,
+            setsum: Setsum::default(),
+        };
+        for sizes in [
+            vec![],
+            vec![1],
+            vec![0, 0, 1, 0],
+            vec![2, 3, 0, 4],
+            vec![u64::MAX - 1, 2, 1],
+            vec![u64::MAX, u64::MAX],
+        ] {
+            let sorted: Vec<_> = sizes.into_iter().enumerate().map(make).collect();
+            for max_bytes in [
+                None,
+                Some(0),
+                Some(1),
+                Some(5),
+                Some(u64::MAX - 1),
+                Some(u64::MAX),
+            ] {
+                for max_files in [None, Some(0), Some(2)] {
+                    let limits = Limits {
+                        max_bytes,
+                        max_files,
+                        ..Limits::UNLIMITED
+                    };
+                    let mut expected = sorted.as_slice();
+                    if let Some(files) = max_files {
+                        expected = &expected[..expected.len().min(files as usize)];
+                    }
+                    // Independent reference: remove whole trailing fragments.
+                    while expected.len() > 1
+                        && expected
+                            .iter()
+                            .map(|f| f.num_bytes)
+                            .fold(0u64, u64::saturating_add)
+                            > max_bytes.unwrap_or(u64::MAX)
+                    {
+                        expected = &expected[..expected.len() - 1];
+                    }
+                    for already_short in [false, true] {
+                        let mut short = already_short;
+                        let result = post_process_fragments(
+                            sorted.iter().rev().cloned().collect(),
+                            LogPosition::from_offset(1),
+                            limits,
+                            &mut short,
+                        );
+                        assert_eq!(result, expected);
+                        assert_eq!(short, already_short || expected.len() < sorted.len());
+                    }
+                }
+            }
         }
     }
 
