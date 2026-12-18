@@ -10,6 +10,7 @@ Run these commands from the repository root.
 | [Mixed traffic](results.md#mixed-traffic) | The first append after a burst |
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
 | [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
+| [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
 

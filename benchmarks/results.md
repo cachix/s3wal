@@ -959,6 +959,44 @@ and E and F tested 16 attempts. Host load varied. Some builds and tests
 overlapped the runs, including the 30 ms collection pair on E. These
 short runs cannot establish a bound on how long a writer may wait.
 
+### Sustained keyed writers
+
+All writers made progress, but one went **109.3 seconds** without a
+completion in a two-minute run. With 32 writers and 30 ms of added
+delay, the slowest writer finished two batches while the fastest
+finished 21. In each 32-writer run, 30 of the 32 writers had at
+least one gap of 30 seconds or more. Seven writers waited at least
+a minute at 5 ms, and nine did at 30 ms.
+
+We ran the [timed soak](../docs/testing.md#soak-independent-writers)
+on RustFS 1.0.6 with the grouped retry policy from `b9bf810`. Each writer
+had its own S3 client. All producers competed on one log for 120 seconds
+before finishing their outstanding work. Replay verified all 4,842
+distinct keys across the six logs. After collection, a fresh writer
+recovered every original position from the receipts.
+
+| Added RTT (ms) | Writers | Batches | Per writer (min / median / max) | Longest gap (s) | Peer batches | Retries | HTTP attempts | Keys verified |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | 875 | 96 / 106.5 / 123 | 21.4 | 133 | 247 | 70,471 | 1,890 |
+| 5 | 16 | 182 | 6 / 11 / 17 | 72.3 | 86 | 193 | 36,215 | 414 |
+| 5 | 32 | 160 | 2 / 5 / 8 | 77.6 | 114 | 786 | 80,213 | 393 |
+| 30 | 8 | 355 | 28 / 42.5 / 73 | 42.8 | 122 | 51 | 24,720 | 800 |
+| 30 | 16 | 346 | 12 / 24 / 26 | 39.8 | 108 | 251 | 47,921 | 751 |
+| 30 | 32 | 254 | 2 / 7 / 21 | 109.3 | 230 | 792 | 82,801 | 594 |
+
+Batches and gaps cover the timed window. The peer count is the most
+batches that other writers finished during one append. That count, caller
+retries, HTTP attempts and keys include the final in-flight batch per
+writer. HTTP counts exclude setup, replay, collection and receipt checks.
+See the [per-writer results](keyed-soak.csv) for the full distribution.
+
+At 30 ms, going from eight to 32 writers raised HTTP attempts per
+verified key from 31 to 139. The same trend appeared at 5 ms, from
+37 to 204. Host load varied substantially, especially during the 5 ms
+sweep. Each combination ran once on a shared machine, so these numbers
+cannot isolate the effect of network delay or establish a safe writer
+limit.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

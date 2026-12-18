@@ -143,6 +143,37 @@ each group. The object deletion and plan reset times are included in
 the delete phase. Timings exclude opening the collector, cursor updates
 and recovery outside the three phases.
 
+## Soak independent writers
+
+Use the [timed soak](../benchmarks/results.md#sustained-keyed-writers)
+to check whether a writer stalls while peers keep appending. It runs
+8, 16 and 32 independent `MultiWriter` clients in sequence, each group
+on a fresh log. Set `S3WAL_SOAK_SECONDS` to the duration per group.
+The default is one second for the smoke test in CI.
+
+```sh
+S3WAL_SOAK_SECONDS=120 S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 keyed_writer_soak -- --ignored --nocapture
+```
+
+All writers start together. Each batch contains one shared key for the
+writer's current round and two private keys. Writers retry contention
+with the same keys, retry one member individually, then immediately
+start another batch until the common deadline.
+
+- `completed` counts batches acknowledged by the deadline. `gap_ms` is the
+  longest interval without a completion inside the window, including
+  the start and end. A writer with no completions gets the full window.
+- `drained` counts batches that finished late. `wait_ms` and `peers`
+  give the longest batch and most peer completions during one batch,
+  including late finishes. `retries` counts caller retries on contention.
+- `http` covers writes, reads, retries and writer shutdown through the
+  drain. The test removes the simulated delay before replaying the log,
+  collecting it and verifying every receipt from a fresh writer.
+
+The watchdog allows another three minutes per group for setup, draining
+and verification. Inspect the distribution even if all checks pass.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
