@@ -196,12 +196,16 @@ start another batch until the common deadline.
 
 - `completed` counts batches acknowledged by the deadline. `gap_ms` is the
   longest interval without a completion inside the window, including
-  the start and end. A writer with no completions gets the full window.
+  the start and end. `gap_start_ms` gives the start of the first such
+  gap relative to the common start. A writer with no completions gets
+  the full window.
 - `drained` counts batches that finished late. `wait_ms` and `peers`
   give the longest batch and most peer completions during one batch,
   including late finishes. `retries` counts caller retries on contention.
 - `http` covers writes, reads, retries and writer shutdown through the
-  drain. The test removes the simulated delay before replaying the log,
+  drain. `soak_requests` splits this total into GET, LIST, deletes and
+  other requests (including PUT and HEAD). The test removes the
+  simulated delay before replaying the log,
   collecting it and verifying every receipt from a fresh writer.
 
 The watchdog allows another three minutes per group for setup, draining
@@ -225,7 +229,12 @@ the 32 writers finish draining. The added RTT and writer HTTP counts
 exclude the background clients. Each run reports their completed reads
 and elapsed time in `soak_pressure`. Both 5 and 30 ms runs use the same
 binary and a fresh bucket. Each defaults to 120 seconds. Set
-`S3WAL_SOAK_SECONDS` to change that duration.
+`S3WAL_SOAK_SECONDS` to change that duration. To run five minutes at
+each latency, use
+
+```sh
+S3WAL_SOAK_SECONDS=300 bash benchmarks/pressure.sh
+```
 
 ## Run the S3 suite on RustFS
 

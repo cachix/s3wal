@@ -11,6 +11,7 @@ Run these commands from the repository root.
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
 | [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
 | [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
+| [Adaptive polling](results.md#adaptive-polling-under-pressure) | Writer progress and queue checks during five-minute runs |
 | [Writers under pressure](results.md#writers-under-sustained-pressure) | Progress and request cost with two CPUs and competing readers |
 | [Advisory tickets](results.md#advisory-tickets-for-keyed-writers) | Maximum gap and requests per key for 32 writers |
 | [Admission under contention](results.md#admission-under-contention) | Requests, progress and stalls for competing writers |

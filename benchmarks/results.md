@@ -5,6 +5,72 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Adaptive polling under pressure
+
+With adaptive polling, the longest gap between successful batches fell
+by 48% at 5 ms and 37% at 30 ms in the five-minute runs without the
+recovery suite. Both gaps still exceeded the targets. Background read
+throughput varied considerably, so these are single observations.
+
+We repeated the [pressure test](../docs/testing.md#add-sustained-resource-pressure)
+with the previous writer (`1449d04`) and adaptive polling. Each run used 32
+independent writers, two busy readers and loopback RustFS 1.0.6 on
+CPUs 0 and 8. Only the writers had added latency. Each run started
+with an empty bucket. The two-minute trial used a prototype. The five-minute
+adaptive runs used the writer from `f149d9a`.
+
+| Scheduler | RTT ms | Seconds | Batches | Batches/s | Fewest per writer | Longest gap s | Retries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 5 | 120 | 376 | 3.13 | 10 | 41.755 | 2 |
+| Adaptive | 5 | 120 | 530 | 4.42 | 16 | 8.673 | 0 |
+| Adaptive + suite | 5 | 300 | 828 | 2.76 | 25 | 33.860 | 0 |
+| Adaptive + suite | 30 | 300 | 602 | 2.01 | 18 | 22.040 | 0 |
+| Previous | 5 | 300 | 652 | 2.17 | 20 | 20.317 | 0 |
+| Adaptive | 5 | 300 | 1,209 | 4.03 | 37 | 10.621 | 0 |
+| Previous | 30 | 300 | 477 | 1.59 | 14 | 38.236 | 0 |
+| Adaptive | 30 | 300 | 622 | 2.07 | 19 | 23.932 | 0 |
+
+In the two-minute comparison, the longest gap fell from 41.755 s to
+8.673 s. The previous scheduler had a much shorter gap of 11.679 s in
+the [earlier run](#writers-under-sustained-pressure).
+
+The first five-minute pair overlapped the RustFS recovery suite on
+other CPUs sharing the same disk. That suite finished during the first
+two minutes at 30 ms. At 5 ms, the longest pause started 239 seconds
+into the run. All 32 writers finished 25 or 26 batches and none
+needed a caller retry. At 30 ms the longest gap began at 78 seconds.
+Every writer exceeded the gap target at both latencies.
+
+We then repeated both five-minute runs without the recovery suite and
+ran the previous scheduler in reverse latency order. The adaptive runs
+still missed the 10 s and 15 s gap targets. At 30 ms, the longest gap
+ran up to the deadline. The longest batch including drain took 27.242 s.
+No adaptive writer saw more than 32 peer completions during a batch in
+these two runs. A slow trip through the queue can still stall a writer
+even when peers take turns.
+
+| Scheduler | RTT ms | Seconds | LIST | HTTP | Keys | HTTP/key | Background MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 5 | 120 | 11,165 | 20,480 | 830 | 24.7 | 122.7 |
+| Adaptive | 5 | 120 | 4,763 | 20,190 | 1,142 | 17.7 | 217.7 |
+| Adaptive + suite | 5 | 300 | 9,300 | 37,061 | 1,747 | 21.2 | 135.6 |
+| Adaptive + suite | 30 | 300 | 7,029 | 22,169 | 1,289 | 17.2 | 181.8 |
+| Previous | 5 | 300 | 21,148 | 31,875 | 1,390 | 22.9 | 57.9 |
+| Adaptive | 5 | 300 | 10,798 | 43,944 | 2,521 | 17.4 | 159.1 |
+| Previous | 30 | 300 | 15,885 | 23,970 | 1,035 | 23.2 | 90.0 |
+| Adaptive | 30 | 300 | 7,139 | 22,610 | 1,330 | 17.0 | 142.0 |
+
+Writers space out queue checks using observed progress. With one
+ticket ahead they poll it with HEAD and recheck the order with LIST.
+The two-minute trial used 57% fewer LIST requests. HTTP counts include HEAD
+and all other foreground requests through the drain. Keys are distinct
+and include late completions. Batches and gaps use the common window.
+
+Each run verified replay, collection and retries from a fresh writer.
+The [per-writer results](endurance.csv) include when each longest gap
+started in the five-minute adaptive runs. The other binaries predate
+that field.
+
 ## Writers under sustained pressure
 
 The [pressure runner](../docs/testing.md#add-sustained-resource-pressure)
