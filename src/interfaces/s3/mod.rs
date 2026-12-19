@@ -182,6 +182,11 @@ async fn snapshot_load(
             None
         }
     };
+    crate::metrics::event(if cached.is_some() {
+        "snapshot_hit"
+    } else {
+        "snapshot_miss"
+    });
     let snapshot = match cached {
         Some(snapshot) => Some(snapshot),
         None => uncached_snapshot_load(throttle, storage, prefix, pointer).await?,
@@ -237,6 +242,8 @@ enum StoredManifest<T> {
     V2(T),
     #[serde(rename = "s3wal-v3")]
     V3(T),
+    #[serde(rename = "s3wal-v4")]
+    V4(T),
 }
 
 // Paths and sequence numbers are not covered by the logical record checksum.
@@ -280,7 +287,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
 pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
     validate_manifest(manifest)?;
     let root = if manifest.receipt_archive.is_some() {
-        StoredManifest::V3(manifest)
+        StoredManifest::V4(manifest)
     } else {
         StoredManifest::V2(manifest)
     };
@@ -295,7 +302,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
     })?;
     let manifest = match root {
         StoredManifest::V2(m) if m.receipt_archive.is_none() => m,
-        StoredManifest::V3(m) if m.receipt_archive.is_some() => m,
+        StoredManifest::V3(m) | StoredManifest::V4(m) if m.receipt_archive.is_some() => m,
         _ => {
             return Err(Error::CorruptManifest(
                 "inconsistent receipt archive version".into(),

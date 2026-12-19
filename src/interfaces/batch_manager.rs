@@ -160,6 +160,7 @@ struct BatchCoordination {
 /// validation failures and cancelled requests to make progress without an explicit cleanup call.
 #[must_use = "dropping the pin allows its fragment generation to publish"]
 pub struct FragmentPin {
+    pub(crate) permit: Option<crate::writer::Permit>,
     coordination: Option<Arc<BatchCoordination>>,
     generation: u64,
     reserved_bytes: usize,
@@ -410,6 +411,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     state.fragment_pins += 1;
                     state.pinned_bytes = state.pinned_bytes.saturating_add(reserved_bytes);
                     return Ok(FragmentPin {
+                        permit: None,
                         coordination: Some(Arc::clone(&self.coordination)),
                         generation: state.pin_generation,
                         reserved_bytes,
@@ -459,6 +461,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     self.options.throttle_fragment.batch_size_bytes,
                 ))
         {
+            crate::metrics::event("backpressure");
             let _ = work.tx.send(Err(Error::Backoff));
             self.coordination.writable.notify_one();
         } else {
@@ -476,6 +479,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             state.admission_metadata.push(work.admission_metadata());
             state.queued_bytes = state.queued_bytes.saturating_add(bytes);
             state.enqueued.push(work);
+            crate::metrics::queue("ordinary", state.enqueued.len());
             // Throughput callers yield before trying to claim the batch.
             // Retain a wakeup even if the submitting future is cancelled.
             if self.options.profile == crate::Profile::Throughput {

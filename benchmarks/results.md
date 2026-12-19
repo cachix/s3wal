@@ -11,7 +11,14 @@ for historical comparison.
 bash benchmarks/rustfs.sh --idempotency
 ```
 
-An active writer now uses **four requests per new key**, down from six.
+**Current request budget.** Online compaction adds a conditional
+manifest GET after each successful group of new claims. With a warm
+latency writer and no conflicts or archive misses, a fresh key now takes
+five requests. A batch of 16 fresh independent keys takes 35. A warm
+retry of a recent individual receipt still takes one GET. The historical
+comparisons below predate that generation check.
+
+In the earlier optimization, a writer went from six requests to four.
 It skips the initial receipt and manifest reads. All four conditional
 PUTs remain, covering the claim, fragment, manifest and completed receipt.
 This saves two GETs per new key. The local runs did not establish a
@@ -43,7 +50,7 @@ See [retry semantics](../docs/operations.md#retry-a-write-safely).
 
 ### Batching keyed writes
 
-With 16 fresh 1 KiB records, 16 sequential `append_once` calls take 64
+In this earlier test with 16 fresh 1 KiB records, 16 sequential `append_once` calls took 64
 requests. A shared key brings that down to **4**. Keeping independent
 keys takes **34** on the uncontended path. Both batch methods normally
 write one fragment. Independent keys still need two receipt PUTs each.
@@ -1172,14 +1179,41 @@ used by a full prefix scan. With 1,000 retired keys, increasing the batch
 size from 100 to 1,000 cut delete requests from ten to one. Total requests
 fell from 13 to 4 with 512 live fragments and from 17 to 8 with 10,000.
 
+## Incremental receipt archive
+
+For a single insertion at ten million keys, the merge replaced five
+objects and wrote six, including a split leaf. Peak process memory
+stayed under 21 MiB. The benchmark checks each sampled position and
+verifies the number of obsolete nodes equals the tree depth.
+
+| Keys | Depth | Cumulative elapsed s | Peak RSS KiB | 1,000 absent lookups ms | 100 historical lookups ms | Objects replaced / written |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 3 | 1.78 | 18,436 | 137 | 541 | 3 / 4 |
+| 1,000,000 | 4 | 20.35 | 20,480 | 237 | 2,256 | 4 / 5 |
+| 10,000,000 | 5 | 219.36 | 21,168 | 1,254 | 3,039 | 5 / 6 |
+
+One [debug build run](README.md#incremental-receipt-archive) used a
+local filesystem and ordered synthetic digests in chunks of up to
+8,192. Elapsed time includes checks at earlier sizes. Absent probes
+start with an empty writer cache. Historical probes then sample evenly
+spaced keys using the same cache. The insertion falls in the first
+full leaf. Randomly distributed groups may touch many more pages.
+RSS is the Linux process high-water mark. This isolates archive work
+and excludes network latency, persisted individual receipts, manifest
+publication and retirement. Use the RustFS test for those costs.
+
 ## Receipt storage and recovery
+
+These earlier figures describe the flat v3 index. The current v4
+archive uses a tree and leaf filters. See the [online merge
+protocol](../docs/operations.md#compact-completed-receipts).
 
 On RustFS 1.0.6 a merge of 4,096 completed keys reduced receipt storage
 from 968,011 bytes in 4,096 objects to 621,621 bytes in two objects.
 The segment and index retained all positions and payload digests, including
 after collection in the recovery tests. A cold retry used two GETs after
 opening, and the next retry on the same writer used none. New keys can
-also incur a segment read. The [offline merge](../docs/operations.md#compact-completed-receipts)
+also incur a segment read. The original offline merge
 took 50.7 seconds on a busy local server and 25.3 seconds in a second
 run, each with 4,097 GETs, six LISTs, three PUTs and five bulk deletes. Repeated merges also read the old archive.
 

@@ -52,6 +52,8 @@ impl Storage {
         };
         tracing::trace!(name: "snapshot_put", "writing snapshot");
         let _permit = self.operations.acquire().await.unwrap();
+        crate::metrics::operation("put");
+        crate::metrics::bytes("put", data.len());
         let result = self
             .client
             .put_opts(&location, data.into(), PutMode::Create.into())

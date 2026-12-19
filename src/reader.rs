@@ -329,10 +329,12 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
                     async move {
                         if let Some(cache) = cache {
                             if let Some(snapshot) = cache.get(s).await? {
+                                crate::metrics::event("reader_snapshot_hit");
                                 snapshot.validate_for(s)?;
                                 s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
                                 return Ok(Some(snapshot));
                             }
+                            crate::metrics::event("reader_snapshot_miss");
                             let snap = self.manifest_consumer.snapshot_load(s).await?;
                             if let Some(snap) = snap.as_ref() {
                                 cache.put(s, snap).await?;

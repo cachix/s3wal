@@ -161,6 +161,20 @@ pub async fn destroy<P: FragmentPointer>(
     destroy_garbage(&storage, prefix).await?;
     destroy_dangling_snapshots(&storage, prefix).await?;
     destroy_dangling_fragments(&storage, prefix).await?;
+    let admission = format!("{prefix}/admission/");
+    for path in storage.list_prefix(&admission).await.map_err(Arc::new)? {
+        if path
+            .strip_prefix(&admission)
+            .is_some_and(crate::writer::valid_ticket)
+        {
+            delete_file(
+                &storage,
+                prefix,
+                path.strip_prefix(&format!("{prefix}/")).unwrap(),
+            )
+            .await?;
+        }
+    }
     for folder in ["v1", "archive"] {
         let root = format!("{prefix}/idempotency/{folder}/");
         for path in storage.list_prefix(&root).await.map_err(Arc::new)? {

@@ -38,7 +38,10 @@ impl S3LogWriter {
             || key.is_empty()
             || key.len().saturating_add(data.len()) > BYTES
         {
-            return self.append_many_once(key, vec![data]).await;
+            return self.append_serialized(key, vec![data]).await;
+        }
+        if self.keyed.slots.available_permits() == 0 {
+            crate::metrics::event("keyed_backpressure");
         }
         let _slot = self.keyed.slots.acquire().await.unwrap();
         let input = Arc::new((key.to_owned(), data));
@@ -50,6 +53,7 @@ impl S3LogWriter {
                 input: Arc::downgrade(&input),
                 reply,
             });
+            crate::metrics::queue("keyed", queue.len());
         }
         loop {
             let _guard = tokio::select! {
@@ -89,6 +93,6 @@ impl S3LogWriter {
             }
         }
         let (_, data) = Arc::unwrap_or_clone(input);
-        self.append_many_once(key, vec![data]).await
+        self.append_serialized(key, vec![data]).await
     }
 }

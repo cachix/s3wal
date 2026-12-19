@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use futures::future::try_join_all;
 use uuid::Uuid;
 
-use super::{hash, Member, Publication, Receipt};
+use super::{hash, Member, Publication, Receipt, Turn};
 use crate::storage::{ETag, PutMode, Storage};
 use crate::{Error, LogPosition, ManifestManager, Profile, S3LogWriter};
 
@@ -34,13 +34,16 @@ impl Candidate {
     }
 
     async fn completed(&self, storage: &Storage) -> Result<Option<LogPosition>, Error> {
-        let (receipt, _) = Receipt::load(storage, &self.path)
-            .await?
-            .ok_or(Error::InvalidReceipt)?;
+        let Some((receipt, _)) = Receipt::load(storage, &self.path).await? else {
+            return Ok(None);
+        };
+        if !receipt.committed {
+            return Ok(None);
+        }
         if receipt.payload != self.payload {
             return Err(Error::IdempotencyConflict);
         }
-        Ok(receipt.committed.then_some(receipt.position))
+        Ok(Some(receipt.position))
     }
 }
 
@@ -104,6 +107,8 @@ impl S3LogWriter {
         &self,
         entries: Vec<(K, Vec<u8>)>,
     ) -> Result<Vec<LogPosition>, Error> {
+        let _timer = crate::metrics::timer("append_keyed");
+        let _permit = self.admit().await?;
         let _guard = self.keyed.gate.lock().await;
         self.append_keyed_inner(entries).await
     }
@@ -111,6 +116,17 @@ impl S3LogWriter {
     pub(in crate::writer) async fn append_keyed_inner<K: AsRef<str>>(
         &self,
         entries: Vec<(K, Vec<u8>)>,
+    ) -> Result<Vec<LogPosition>, Error> {
+        let mut turn = Turn::default();
+        let result = self.drive_keyed(entries, &mut turn).await;
+        turn.release(self).await;
+        result
+    }
+
+    async fn drive_keyed<K: AsRef<str>>(
+        &self,
+        entries: Vec<(K, Vec<u8>)>,
+        turn: &mut Turn,
     ) -> Result<Vec<LogPosition>, Error> {
         if entries.is_empty() {
             return Err(Error::EmptyBatch);
@@ -133,7 +149,7 @@ impl S3LogWriter {
         }
 
         if unique.len() > 1 {
-            match self.try_keyed_fragment(&unique).await {
+            match self.try_keyed_fragment(&unique, turn).await {
                 Ok(Some(positions)) => return Ok(order.iter().map(|&i| positions[i]).collect()),
                 // Existing receipts remain readable even when a new
                 // fragment of this size cannot fit at the tail.
@@ -147,7 +163,7 @@ impl S3LogWriter {
         for ((key, data), &index) in entries.into_iter().zip(&order) {
             if index == resolved.len() {
                 resolved.push(
-                    self.append_many_once_inner(key.as_ref(), vec![data])
+                    self.append_many_once_inner(key.as_ref(), vec![data], turn)
                         .await?,
                 );
             }
@@ -158,6 +174,7 @@ impl S3LogWriter {
     async fn try_keyed_fragment(
         &self,
         entries: &[(&str, &[u8])],
+        turn: &mut Turn,
     ) -> Result<Option<Vec<LogPosition>>, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
@@ -174,7 +191,8 @@ impl S3LogWriter {
             });
         }
         let mut positions = vec![None; entries.len()];
-        if self.receipt_index().await?.is_some() {
+        let checked = self.receipt_index().await?;
+        if checked.is_some() {
             // Touch each immutable page at most once per batch. Restore
             // input order before assigning any new positions.
             keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
@@ -184,7 +202,7 @@ impl S3LogWriter {
             keys.retain(|key| positions[key.input].is_none());
             keys.sort_unstable_by_key(|key| key.input);
         }
-        let (recent, candidates): (Vec<_>, Vec<_>) = {
+        let (recent, mut candidates): (Vec<_>, Vec<_>) = {
             let mut inner = self.inner.lock().unwrap();
             keys.into_iter()
                 .partition(|key| inner.touch_recent(&key.key_hash))
@@ -198,9 +216,28 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        self.admit_claim().await;
+        turn.join(self, 0).await;
         let started = std::time::Instant::now();
-        let mut manager = self.claim_manager().await?;
+        let mut manager = if turn.queued() && candidates.len() <= RECEIPT_CONCURRENCY {
+            // Peers ahead of us often finish shared keys. Probe them in
+            // parallel with the tail GET to avoid a failed conditional PUT
+            // followed by a GET and a second round of index corrections.
+            let (manager, completed) = tokio::try_join!(
+                self.claim_manager(),
+                try_join_all(candidates.iter().map(|key| key.completed(storage)))
+            )?;
+            for (key, at) in candidates.iter().zip(completed) {
+                positions[key.input] = at;
+            }
+            candidates.retain(|key| positions[key.input].is_none());
+            if candidates.is_empty() {
+                return Ok(positions.into_iter().collect());
+            }
+            manager
+        } else {
+            self.admit_claim().await;
+            self.claim_manager().await?
+        };
         let mut stale = false;
         let mut group =
             Receipt::pending(String::new(), &manager.latest().manifest, candidates.len())?;
@@ -239,7 +276,7 @@ impl S3LogWriter {
                         if positions[key.input].is_none() {
                             let (name, data) = entries[key.input];
                             positions[key.input] = Some(
-                                self.append_many_once_inner(name, vec![data.to_vec()])
+                                self.append_many_once_inner(name, vec![data.to_vec()], turn)
                                     .await?,
                             );
                         }
@@ -270,6 +307,21 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
+        self.fence(&manager).await?;
+        if self.receipt_index().await? != checked {
+            let mut retired = false;
+            for claim in &claims {
+                retired |= self
+                    .check_claim(&claim.key.path, &claim.key.key_hash, &claim.key.payload)
+                    .await?
+                    .is_some();
+            }
+            if retired {
+                // Reconcile all remaining members from the latest
+                // generation or their pending receipts.
+                return Ok(None);
+            }
+        }
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
         let mut attempts = 0;
         let view = loop {
@@ -301,7 +353,7 @@ impl S3LogWriter {
                 return Ok(None);
             }
             let Some(moved) = self
-                .move_group(&manager, conflict, &group, &mut claims)
+                .move_group(&manager, conflict, &group, &mut claims, turn)
                 .await?
             else {
                 return Ok(None);
@@ -318,19 +370,25 @@ impl S3LogWriter {
             claim.receipt.committed = true;
             claim.receipt.member = None;
         }
-        for chunk in claims.chunks(RECEIPT_CONCURRENCY) {
-            let saved = try_join_all(chunk.iter().map(|claim| {
-                claim
-                    .receipt
-                    .save(storage, &claim.key.path, claim.tag.update())
-            }))
-            .await?;
-            if saved.iter().any(Option::is_none) {
-                // A concurrent retry may have completed a receipt first.
-                return Ok(None);
+        // The manifest is durable. Hand the next slot to a peer while
+        // committing these receipts. An overlapping retry can help.
+        let commit = async {
+            for chunk in claims.chunks(RECEIPT_CONCURRENCY) {
+                let saved = try_join_all(chunk.iter().map(|claim| {
+                    claim
+                        .receipt
+                        .save(storage, &claim.key.path, claim.tag.update())
+                }))
+                .await?;
+                if saved.iter().any(Option::is_none) {
+                    // A concurrent retry may have completed a receipt first.
+                    return Ok(None);
+                }
             }
-        }
-        Ok(positions.into_iter().collect())
+            Ok(positions.into_iter().collect())
+        };
+        let (result, ()) = tokio::join!(commit, turn.release(self));
+        result
     }
 
     async fn move_group(
@@ -339,6 +397,7 @@ impl S3LogWriter {
         conflict: Option<crate::ManifestAndWitness>,
         group: &Receipt,
         claims: &mut [Claim],
+        turn: &mut Turn,
     ) -> Result<Option<(ManifestManager, Receipt)>, Error> {
         let latest = match conflict {
             Some(view) => view,
@@ -360,6 +419,15 @@ impl S3LogWriter {
             return Ok(None);
         }
         drop(slot);
+        // Verify the immutable winner before joining the queue. Peers
+        // can read it concurrently without holding up later publishers.
+        let was_queued = turn.queued();
+        turn.join(self, 1).await;
+        let current = if !was_queued && turn.queued() {
+            self.claim_manager().await?.latest()
+        } else {
+            current
+        };
         let moved = Receipt::pending(String::new(), &current.manifest, claims.len())?;
         // A partial move is recoverable one key at a time. Never upload
         // the new batch unless every conditional update succeeded.

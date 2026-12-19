@@ -156,6 +156,19 @@ each group. The object deletion and plan reset times are included in
 the delete phase. Timings exclude opening the collector, cursor updates
 and recovery outside the three phases.
 
+## Exercise online compaction
+
+```sh
+cargo test --locked --test simulation compaction
+bash benchmarks/rustfs.sh cargo test --locked --test s3 two_compactors
+cargo test --locked --test metrics
+```
+
+The simulations delay a conditional claim across two generations and
+collection, then race two manifest updates. The RustFS test keeps a stale
+writer open while another writer, two compactors and GC run. The tracing
+test checks measurement names and excludes application keys and prefixes.
+
 ## Soak independent writers
 
 Use the [timed soak](../benchmarks/results.md#sustained-keyed-writers)

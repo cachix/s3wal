@@ -1,7 +1,7 @@
 mod coalesce;
 mod once;
 pub use once::archive::compact_receipts;
-pub(crate) use once::archive::valid_hash;
+pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -41,6 +41,7 @@ pub struct EpochWriter<
     MP: ManifestPublisher<P> = ManifestManager,
 > {
     epoch: u64,
+    closed: bool,
     // These hashes only decide whether to try GET or conditional PUT first.
     recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
@@ -55,6 +56,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     fn default() -> Self {
         Self {
             epoch: 0,
+            closed: false,
             recent_keys: Default::default(),
             writer: None,
             admission: Default::default(),
@@ -79,6 +81,10 @@ impl MarkDirty for () {
 
 ///////////////////////////////////////////// LogWriter ////////////////////////////////////////////
 
+// Shared by the submitter and any detached upload. A pin carries its
+// admission through submission so a waiting flush cannot block its owner.
+pub(crate) type Permit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
 pub struct LogWriter<
     P: FragmentPointer,
     FP: FragmentManagerFactory<FragmentPointer = P>,
@@ -90,9 +96,10 @@ pub struct LogWriter<
     new_manifest_publisher: MP,
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
-    archive: tokio::sync::OnceCell<Option<once::archive::Archive>>,
+    archive: once::archive::Archive,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
     keyed: coalesce::Keyed,
+    lifecycle: Arc<tokio::sync::RwLock<()>>,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
 }
@@ -145,6 +152,7 @@ impl<
             archive: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
+            lifecycle: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -174,6 +182,7 @@ impl<
             archive: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
+            lifecycle: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -281,7 +290,44 @@ impl<
         Ok(())
     }
 
-    /// This will close the log.
+    async fn admit(&self) -> Result<Permit, Error> {
+        let permit = self.lifecycle.clone().read_owned().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
+        Ok(Arc::new(permit))
+    }
+
+    /// Wait for earlier appends and detached uploads on this handle to finish.
+    /// Drop or submit outstanding fragment pins first. This is a barrier.
+    /// Individual append results still determine durability. Reconcile
+    /// cancelled or ambiguous requests separately.
+    pub async fn flush(&self) -> Result<(), Error> {
+        let _exclusive = self.lifecycle.write().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
+        Ok(())
+    }
+
+    /// Drain as in [Self::flush], then stop the writer, including all shared
+    /// references to this handle. Safe to repeat. Readers remain independent.
+    pub async fn shutdown(&self) -> Result<(), Error> {
+        let _exclusive = self.lifecycle.write().await;
+        let writer = {
+            let _guard = self.reopen_protection.lock().await;
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+            inner.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.close().await?;
+        }
+        Ok(())
+    }
+
+    /// Consume the writer and stop its worker. Use [Self::shutdown] to
+    /// first drain work whose submitting future was dropped.
     pub async fn close(self) -> Result<(), Error> {
         // SAFETY(rescrv):  Mutex poisoning.
         let writer = { self.inner.lock().unwrap().writer.take() };
@@ -337,6 +383,19 @@ impl<
         options: Option<AppendOptions>,
         pin: Option<FragmentPin>,
     ) -> Result<LogPosition, Error> {
+        let _timer = crate::metrics::timer("append");
+        let permit = match pin.as_ref().and_then(|pin| pin.permit.as_ref()) {
+            Some(permit)
+                if Arc::ptr_eq(
+                    tokio::sync::OwnedRwLockReadGuard::rwlock(permit),
+                    &self.lifecycle,
+                ) =>
+            {
+                permit.clone()
+            }
+            Some(_) => return Err(Error::LogContentionRetry),
+            None => self.admit().await?,
+        };
         let retry_contention_internally = pin.is_none()
             && match options.as_ref() {
                 Some(options) => options.required_fragment_start.is_none(),
@@ -349,7 +408,8 @@ impl<
                 let options = options.clone();
                 let pin = pin.take();
                 let log = Arc::clone(log);
-                async move { log.append(messages, options, pin).await }
+                let permit = permit.clone();
+                async move { log.append(messages, options, pin, permit).await }
             };
         self.handle_errors_and_contention(once_log_append_many, retry_contention_internally)
             .await
@@ -364,11 +424,14 @@ impl<
     ///
     /// Returns an error when the writer cannot open or is shutting down.
     pub async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
+        let permit = self.admit().await?;
         let (writer, _) = self.ensure_open().await?;
-        writer
+        let mut pin = writer
             .batch_manager
             .acquire_fragment_pin(reserved_bytes)
-            .await
+            .await?;
+        pin.permit = Some(permit);
+        Ok(pin)
     }
 
     pub async fn reader(
@@ -402,6 +465,7 @@ impl<
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<bool, Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -419,6 +483,7 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -437,6 +502,7 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -455,6 +521,7 @@ impl<
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -531,6 +598,7 @@ impl<
                     return Err(Error::LogContentionFailure);
                 }
                 Err(Error::LogContentionRetry) => {
+                    crate::metrics::event("contention");
                     self.shutdown_epoch(epoch);
                     if !retry_contention_internally {
                         return Err(Error::LogContentionRetry);
@@ -575,6 +643,9 @@ impl<
         uploaded: Option<&Fragment>,
     ) -> Result<Option<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64)>, Error> {
         let _guard = self.reopen_protection.lock().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
         for _ in 0..3 {
             let (epoch, pending) = {
                 // SAFETY(rescrv):  Mutex poisoning.
@@ -796,6 +867,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         messages: Vec<Vec<u8>>,
         options: Option<AppendOptions>,
         pin: Option<FragmentPin>,
+        permit: Permit,
     ) -> Result<LogPosition, Error> {
         if messages.is_empty() {
             return Err(Error::EmptyBatch);
@@ -804,7 +876,8 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let append_span_clone = append_span.clone();
         async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let work = AppendWork::new(messages, options, tx, append_span);
+            let mut work = AppendWork::new(messages, options, tx, append_span);
+            work.permit = Some(permit);
             self.batch_manager.push_work(work, pin).await;
             // Let other ready producers enqueue before claiming the batch.
             // Keep the normal claim path for custom publishers and idle writers.
@@ -842,6 +915,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         required_fragment_start: Option<LogPosition>,
         work: Vec<AppendWork>,
     ) {
+        crate::metrics::batch("ordinary", work.iter().map(AppendWork::record_count).sum());
         let append_batch_span = tracing::info_span!("append_batch");
         let mut messages = Vec::with_capacity(work.len());
         let mut notifies = Vec::with_capacity(work.len());
@@ -851,8 +925,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 options: _,
                 tx,
                 span,
+                permit,
             } = work;
-            notifies.push((work_messages.len(), tx));
+            notifies.push((work_messages.len(), tx, permit));
             messages.extend(work_messages);
             // NOTE(rescrv):  This returns a context that returns a reference to the span, from
             // which we get a span context that we clone.  My initial read of this was to interpret
@@ -869,7 +944,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 .await
             {
                 Ok(mut log_position) => {
-                    for (num_messages, notify) in notifies.into_iter() {
+                    for (num_messages, notify, _permit) in notifies.into_iter() {
                         if notify.send(Ok(log_position)).is_err() {
                             // TODO(rescrv):  Counter this.
                         }
@@ -877,7 +952,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                     }
                 }
                 Err(e) => {
-                    for (_, notify) in notifies.into_iter() {
+                    for (_, notify, _permit) in notifies.into_iter() {
                         if notify.send(Err(e.clone())).is_err() {
                             // TODO(rescrv):  Counter this.
                         }
@@ -1257,7 +1332,10 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             async move {
                 loop {
                     match storage.delete_many(&batch).await {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            crate::metrics::progress("gc", batch.len());
+                            break;
+                        }
                         Err(err) => {
                             tracing::error!("could not cleanup garbage: {err:?}");
                             if start.elapsed() > Duration::from_secs(600) {

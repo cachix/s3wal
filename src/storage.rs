@@ -5,7 +5,7 @@ mod snapshot;
 
 use std::sync::Arc;
 
-use crate::FragmentSeqNo;
+use crate::{metrics, FragmentSeqNo};
 
 use futures::{stream, StreamExt, TryStreamExt};
 use object_store::{path::Path, GetOptions, ObjectStore, ObjectStoreExt, Result, UpdateVersion};
@@ -81,9 +81,12 @@ impl Storage {
 
     async fn read(&self, key: &str, options: GetOptions) -> Result<(Arc<Vec<u8>>, Option<ETag>)> {
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("get");
         let response = self.client.get_opts(&object_path(key)?, options).await?;
         let tag = response.meta.e_tag.clone().map(ETag);
-        Ok((Arc::new(response.bytes().await?.to_vec()), tag))
+        let data = response.bytes().await?;
+        metrics::bytes("get", data.len());
+        Ok((Arc::new(data.to_vec()), tag))
     }
 
     /// Only a NotModified response means the cached value is still valid.
@@ -101,6 +104,7 @@ impl Storage {
 
     pub async fn confirm_same(&self, key: &str, tag: &ETag) -> Result<bool> {
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("head");
         let meta = self.client.head(&object_path(key)?).await?;
         Ok(meta.e_tag.as_ref() == Some(&tag.0))
     }
@@ -112,6 +116,8 @@ impl Storage {
         options: PutOptions,
     ) -> Result<Option<ETag>> {
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("put");
+        metrics::bytes("put", bytes.len());
         let result = self
             .client
             .put_opts(&object_path(key)?, bytes.into(), options)
@@ -133,6 +139,8 @@ impl Storage {
         options.attributes = attributes.unwrap_or_default();
         let mut retried = false;
         loop {
+            metrics::operation("put");
+            metrics::bytes("put", payload.len());
             let write_error = match self
                 .client
                 .put_opts(&path, payload.clone().into(), options.clone())
@@ -153,7 +161,11 @@ impl Storage {
                 Err(err) => err,
             };
             // Compare the entire fragment, including its unique upload ID.
+            metrics::operation("get");
             let current = async { self.client.get(&path).await?.bytes().await }.await;
+            if let Ok(bytes) = &current {
+                metrics::bytes("get", bytes.len());
+            }
             match current {
                 Ok(bytes) if bytes == payload => return Ok(()),
                 Ok(_) => return Err(crate::Error::LogContentionRetry),
@@ -164,6 +176,7 @@ impl Storage {
                     // PUT could still arrive, so repeat only the exact same
                     // conditional create, never an append at another position.
                     tracing::debug!(key, "retrying missing fragment after a failed PUT");
+                    metrics::event("fragment_retry");
                     retried = true;
                 }
                 Err(read_error) => {
@@ -174,9 +187,27 @@ impl Storage {
         }
     }
 
+    pub(crate) fn stream_keys(
+        &self,
+        prefix: &str,
+    ) -> Result<futures::stream::BoxStream<'_, Result<String>>> {
+        let path = object_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
+        metrics::operation("list");
+        let keys = self
+            .client
+            .list(Some(&path))
+            .map_ok(|meta| meta.location.to_string());
+        Ok(stream::try_unfold(keys, move |mut keys| async move {
+            let _permit = self.operations.acquire().await.unwrap();
+            Ok(keys.try_next().await?.map(|key| (key, keys)))
+        })
+        .boxed())
+    }
+
     pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let path = object_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("list");
         self.client
             .list(Some(&path))
             .map_ok(|meta| meta.location.to_string())
@@ -202,6 +233,7 @@ impl Storage {
             // instead of probing every historical bucket or assuming LIST order.
             let path = object_path(root.trim_end_matches('/'))?;
             let _permit = self.operations.acquire().await.unwrap();
+            metrics::operation("list_delimited");
             match self.client.list_with_delimiter(Some(&path)).await {
                 Ok(list) => list
                     .common_prefixes
@@ -216,7 +248,10 @@ impl Storage {
             }
         };
         let keys = stream::iter(buckets)
-            .flat_map(move |bucket| self.client.list(Some(&bucket)))
+            .flat_map(move |bucket| {
+                metrics::operation("list");
+                self.client.list(Some(&bucket))
+            })
             .map_ok(|meta| meta.location.to_string());
         // Release capacity before handing a key to a consumer that may
         // itself need a permit to delete a batch.
@@ -229,6 +264,7 @@ impl Storage {
 
     pub async fn delete(&self, key: &str) -> Result<()> {
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("delete");
         self.client.delete(&object_path(key)?).await
     }
 
@@ -238,6 +274,7 @@ impl Storage {
             .map(|key| object_path(key))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let _permit = self.operations.acquire().await.unwrap();
+        metrics::operation("delete_many");
         let mut results = self
             .client
             .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());

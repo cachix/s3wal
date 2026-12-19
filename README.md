@@ -40,7 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `log.tail_from(start)` to keep following new records after replay.
+Save `record.checkpoint()` after processing a record. Pass that position to
+`replay_from` to resume, or `tail_from` to keep following new records.
 For new records only, call `log.tail().await?` before the next write.
 
 ## Use S3

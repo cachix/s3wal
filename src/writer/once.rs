@@ -3,6 +3,8 @@
 
 pub(super) mod archive;
 mod batch;
+pub(super) mod turn;
+use turn::Turn;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -22,6 +24,7 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub(super) struct Admission {
+    busy: u8,
     after: Option<Instant>,
     delay: Duration,
 }
@@ -200,6 +203,8 @@ impl S3LogWriter {
     /// the tail before claiming a key on a shared log. After an I/O or
     /// contention error retry with the **same key and bytes**.
     pub async fn append_once(&self, key: &str, data: Vec<u8>) -> Result<LogPosition, Error> {
+        let _timer = crate::metrics::timer("append_once");
+        let _permit = self.admit().await?;
         self.coalesce(key, data).await
     }
 
@@ -212,14 +217,28 @@ impl S3LogWriter {
         key: &str,
         records: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
+        let _timer = crate::metrics::timer("append_many_once");
+        let _permit = self.admit().await?;
+        self.append_serialized(key, records).await
+    }
+
+    pub(super) async fn append_serialized(
+        &self,
+        key: &str,
+        records: Vec<Vec<u8>>,
+    ) -> Result<LogPosition, Error> {
         let _guard = self.keyed.gate.lock().await;
-        self.append_many_once_inner(key, records).await
+        let mut turn = Turn::default();
+        let result = self.append_many_once_inner(key, records, &mut turn).await;
+        turn.release(self).await;
+        result
     }
 
     pub(super) async fn append_many_once_inner(
         &self,
         key: &str,
         records: Vec<Vec<u8>>,
+        turn: &mut Turn,
     ) -> Result<LogPosition, Error> {
         if key.is_empty() {
             return Err(Error::EmptyIdempotencyKey);
@@ -229,6 +248,7 @@ impl S3LogWriter {
         let key_hash = hash(key.as_bytes());
         let path = format!("{}/idempotency/v1/{key_hash}", factory.prefix);
         let payload = payload_hash(&records)?;
+        let checked = self.receipt_index().await?;
         if let Some(position) = self.archived(&key_hash, &payload).await? {
             return Ok(position);
         }
@@ -242,10 +262,18 @@ impl S3LogWriter {
         let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
+            turn.join(self, 0).await;
             match self.try_claim(&path, &payload, records.len()).await {
                 // A completed key remains readable even at the end of the log.
                 Err(Error::LogFull) => missing = Error::LogFull,
                 result => claim = result?,
+            }
+            if claim.is_some() && self.receipt_index().await? != checked {
+                // A stale create can follow retirement. Never publish bytes
+                // for a key found in the post-create generation.
+                if let Some(at) = self.check_claim(&path, &key_hash, &payload).await? {
+                    return Ok(at);
+                }
             }
         }
 
@@ -256,20 +284,30 @@ impl S3LogWriter {
             let (mut publisher, mut receipt, tag) = if let Some(new) = claim.take() {
                 new
             } else {
-                let (receipt, tag) = Receipt::load(storage, &path)
-                    .await?
-                    .ok_or_else(|| missing.clone())?;
-                if receipt.payload != payload {
-                    return Err(Error::IdempotencyConflict);
-                }
+                let Some((receipt, tag)) = Receipt::load(storage, &path).await? else {
+                    self.refresh_generation().await?;
+                    return self.archived(&key_hash, &payload).await?.ok_or(missing);
+                };
                 if receipt.committed {
+                    if receipt.payload != payload {
+                        return Err(Error::IdempotencyConflict);
+                    }
                     if !read_first {
                         self.remember_key(key_hash);
                     }
                     return Ok(receipt.position);
                 }
-                (factory.open_publisher().await?, receipt, tag)
+                let publisher = factory.open_publisher().await?;
+                self.observe_generation(publisher.latest().manifest.receipt_archive);
+                if let Some(at) = self.check_claim(&path, &key_hash, &payload).await? {
+                    return Ok(at);
+                }
+                if receipt.payload != payload {
+                    return Err(Error::IdempotencyConflict);
+                }
+                (publisher, receipt, tag)
             };
+            turn.join(self, moves).await;
             let view = publisher.latest();
             let manifest = &view.manifest;
             let slot = receipt.slot;
@@ -404,6 +442,9 @@ impl S3LogWriter {
         let tag = receipt
             .save(&factory.storage, path, PutMode::Create)
             .await?;
+        if tag.is_some() {
+            self.fence(&manager).await?;
+        }
         Ok(tag.map(|tag| (manager, receipt, tag)))
     }
 
@@ -520,6 +561,7 @@ impl S3LogWriter {
     ) -> Result<Publication, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
+        crate::metrics::batch("keyed", count);
         let slot = receipt.slot;
         let position = receipt.position;
         let len = bytes.len() as u64;
@@ -536,6 +578,7 @@ impl S3LogWriter {
         {
             Ok(()) => (),
             Err(Error::LogContentionRetry) => {
+                crate::metrics::event("keyed_contention");
                 if let Some(started) = started {
                     // The owner may still need to write a snapshot and the
                     // manifest. Allow two observed PUT times, but bound the

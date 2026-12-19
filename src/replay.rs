@@ -10,11 +10,18 @@ use crate::{
     S3LogWriter,
 };
 
-/// One verified log record. Save `position + 1u64` after processing it.
+/// One verified log record. Save [Record::checkpoint] after processing it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Record {
     pub position: LogPosition,
     pub data: Vec<u8>,
+}
+
+impl Record {
+    /// The inclusive replay position to persist after processing this record.
+    pub fn checkpoint(&self) -> LogPosition {
+        LogPosition::from_offset(self.position.offset().saturating_add(1))
+    }
 }
 
 /// A fallible stream of records in increasing position order.
@@ -118,6 +125,12 @@ impl Replay {
             if self.next < manifest.oldest_timestamp() {
                 return Err(Error::GarbageCollected);
             }
+            crate::metrics::lag(
+                manifest
+                    .next_write_timestamp()
+                    .offset()
+                    .saturating_sub(self.next.offset()),
+            );
             if self.next < manifest.next_write_timestamp() {
                 // Bound snapshot traversal and metadata, even on a long log.
                 let limits = Limits {
@@ -139,6 +152,7 @@ impl Replay {
                 return Ok(None);
             }
             tokio::time::sleep(delay).await;
+            crate::metrics::event("tail_poll");
             match reader.refresh_manifest(view).await? {
                 ManifestRefresh::Changed(updated) => self.view = Some(*updated),
                 ManifestRefresh::Unchanged => (),

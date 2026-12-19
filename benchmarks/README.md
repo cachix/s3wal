@@ -15,7 +15,18 @@ Run these commands from the repository root.
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
 | [Replay and tailing](results.md#replay-and-tailing) | Serial, cold, warm and checkpoint replay, plus idle polling |
+| [Incremental receipt archive](results.md#incremental-receipt-archive) | Lookup, memory use and updates at up to 10 million keys |
 | [Receipt storage and recovery](results.md#receipt-storage-and-recovery) | Compaction, crash recovery and estimated costs per million records |
+
+## Incremental receipt archive
+
+```sh
+cargo test --locked --lib archive_scale -- --ignored --nocapture
+```
+
+Allow about 2 GB of temporary disk space. This exercises the actual page
+builder and lookup code on a local filesystem. Use the RustFS workload
+below for the end-to-end costs of receipt upload, merge and retirement.
 
 ## Replay and receipt costs
 

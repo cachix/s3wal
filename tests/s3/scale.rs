@@ -196,3 +196,46 @@ async fn scale_costs() {
         eprintln!("historical kind={kind} requests={:?}", requests.take());
     }
 }
+
+#[tokio::test]
+async fn two_compactors_with_an_active_writer_and_collector() {
+    let store = Arc::new(support::storage());
+    let producer = open(&store, "producer").await;
+    let stale = open(&store, "stale").await;
+    let collector = open(&store, "gc").await;
+    let at = producer.append_once("old", vec![0]).await.unwrap();
+    collector
+        .reader(Default::default())
+        .await
+        .unwrap()
+        .update_intrinsic_cursor(at + 1u64, 2, "gc", false)
+        .await
+        .unwrap();
+    let entries: Vec<_> = (1u8..=24).map(|k| (k.to_string(), vec![k])).collect();
+    let gc = async {
+        collector
+            .garbage_collect(&Default::default(), None)
+            .await
+            .unwrap()
+    };
+    let (a, b, positions, ()) = tokio::join!(
+        compact_receipts(&store, PREFIX),
+        compact_receipts(&store, PREFIX),
+        producer.append_keyed(entries.clone()),
+        gc
+    );
+    a.unwrap();
+    b.unwrap();
+    let positions = positions.unwrap();
+    compact_receipts(&store, PREFIX).await.unwrap();
+    assert_eq!(stale.append_once("old", vec![0]).await.unwrap(), at);
+    assert_eq!(stale.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(
+        producer
+            .append_once("last", vec![25])
+            .await
+            .unwrap()
+            .offset(),
+        26
+    );
+}

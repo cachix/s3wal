@@ -840,8 +840,8 @@ async fn published_slot_skips_stale_recovery_write() {
     let reads = gate.reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(delayed.await.unwrap(), pos(2));
-    // Conditional manifest GET, winning fragment and retention check.
-    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 3);
+    // Generation fence, conditional GET, winning fragment and retention check.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 4);
     assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
     assert_eq!(replay(&store, 1).await, [1, 2]);
