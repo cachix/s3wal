@@ -11,6 +11,7 @@ Run these commands from the repository root.
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
 | [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
 | [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
+| [Advisory tickets](results.md#advisory-tickets-for-keyed-writers) | Maximum gap and requests per key for 32 writers |
 | [Admission under contention](results.md#admission-under-contention) | Requests, progress and stalls for competing writers |
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |

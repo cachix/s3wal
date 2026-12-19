@@ -5,6 +5,49 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Advisory tickets for keyed writers
+
+We tested commit `dd1d11c` with 32 independent `MultiWriter` clients
+and loopback RustFS 1.0.6. Each run lasted 120 seconds plus a final
+drain. The [earlier isolated runs](#admission-under-contention) had
+maximum gaps of 45.4 and 42.8 seconds and used 125.4 and 96.6 HTTP
+requests per distinct key at 5 and 30 ms of added RTT.
+
+| Run | Added RTT ms | Batches | Fewest per writer | Longest gap s | HTTP requests | Keys | HTTP/key |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Concurrent | 5 | 533 | 15 | 36.381 | 34,520 | 1,149 | 30.0 |
+| Concurrent | 30 | 330 | 10 | 13.260 | 16,105 | 737 | 21.9 |
+| Isolated | 5 | 859 | 26 | 5.512 | 38,339 | 1,810 | 21.2 |
+| Isolated | 30 | 393 | 12 | 10.786 | 16,842 | 865 | 19.5 |
+
+The first pair overlapped builds and recovery tests on the same host.
+We repeated both cases after those jobs stopped, using the same binary.
+Our targets were fewer than 40 requests per key and a longest gap below
+10 seconds at 5 ms or 15 seconds at 30 ms. The concurrent 5 ms run
+missed the gap target. The queue is advisory and does not guarantee
+a maximum wait.
+
+Writers verify the occupied slot in parallel, then use an advisory ticket
+before moving the group. Once the manifest is durable, the writer releases
+the ticket while completing its receipts. The next writer checks for
+already completed keys while fetching the tail. These runs include
+the conditional GET that protects claims during online compaction.
+
+Batches and maximum gaps use the common window, including both edges.
+Requests and distinct keys include the drain. Every run checks replay,
+collects old data and retries every key. See the `tickets-concurrent`
+and `tickets-isolated` rows in the [writer measurements](keyed-admission.csv).
+
+To repeat the two isolated runs, stop other benchmarks first.
+
+```sh
+for delay in 5 30; do
+  S3WAL_SOAK_WRITERS=32 S3WAL_SOAK_SECONDS=120 S3WAL_BENCH_RTT_MS=$delay \
+    bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+    --test s3 keyed_writer_soak -- --ignored --nocapture
+done
+```
+
 ## Idempotent writes
 
 ```sh
