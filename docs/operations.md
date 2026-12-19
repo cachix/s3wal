@@ -206,7 +206,9 @@ Under contention, `MultiWriter` creates short-lived tickets under
 writers verify the previous winner while waiting for the next slot.
 Tickets are advisory. A failed request, abandoned ticket, clock skew
 or an unusually slow writer can reduce fairness. Writers can skip the
-queue after 15 seconds and retire an unchanged head after two seconds.
+queue after 15 seconds without improving their position or after
+60 seconds overall. They can remove an unchanged head after two
+seconds, then check which ticket is next.
 A cancelled caller may leave a ticket until further contention or log
 destruction. Fragment creation and manifest ETags still decide ownership.
 
@@ -327,8 +329,8 @@ Concurrent merges are safe. Prefer one scheduled job to limit duplicate
 work. The return value counts receipts submitted for deletion. Overlapping
 runs can count a key twice. Repeat after interruption or contention to
 finish retiring published receipts. A crash or an ambiguous publication
-can strand unreferenced archive objects. Never prune these manually while
-a proposal might still be published.
+can strand unreferenced archive objects. Reclaim them with
+[`cleanup_receipt_archive`](#reclaim-abandoned-archive-objects).
 
 Each SHA-256 verified leaf holds up to 4,096 entries. A directory has up to
 16 children, with Bloom filters above the leaves to skip most absent keys.
@@ -341,6 +343,31 @@ and snapshots from the same point in time. Restoring an older manifest
 alone can discard idempotency history. A record-only copy starts a fresh
 key namespace. Do not apply a TTL to receipts. Bounded retention would allow
 a late retry to create a second record.
+
+### Reclaim abandoned archive objects
+
+Run this after an interrupted compaction or periodically if archive
+objects accumulate. It needs the same permissions and client upgrade
+as [online compaction](#compact-completed-receipts). Writers, collectors
+and other compactors can stay online.
+
+```rust
+let removed = s3wal::cleanup_receipt_archive(&storage, "orders").await?;
+```
+
+Cleanup lists up to 16,384 names at a time, then walks the current
+directories to exclude live objects. It reads no leaf payloads during
+this check. If candidates remain, it publishes a fresh archive root
+before deleting them. A competing publication forces a fresh check.
+A clean pass makes no writes. If the first compaction crashed before
+publishing a root, cleanup first runs compaction to establish one.
+
+The count covers unreachable objects submitted for deletion. It excludes
+the root replaced by that batch. Overlapping listings and concurrent jobs
+can include already removed names. Repeat after interruption or an
+ambiguous response. A later pass picks up proposals created during a scan.
+Never use age alone to expire archive objects. Never restore, destroy or
+reuse the prefix during a sweep.
 
 ## Append outcomes
 
@@ -476,13 +503,13 @@ fixed set. No prefix, writer ID or application key is attached.
 
 | Instrument | Interpretation |
 | --- | --- |
-| `s3wal.duration` | Seconds per append call, admission wait, collection or compaction, including failed and cancelled calls |
+| `s3wal.duration` | Seconds per append call, admission wait, collection, compaction or cleanup, including failed and cancelled calls |
 | `s3wal.batch.records` | Records per attempted ordinary or keyed fragment |
 | `s3wal.store.operations` | Object store calls by operation, including failed attempts |
 | `s3wal.store.bytes` | Payload bytes submitted to PUT or received by GET |
 | `s3wal.queue.depth` | Queue samples on enqueue and number of older tickets during admission |
 | `s3wal.reader.lag` | Records remaining in the observed manifest at each scan boundary |
-| `s3wal.maintenance.objects` | Keys in successful GC and receipt retirement batches |
+| `s3wal.maintenance.objects` | Keys in successful GC, receipt retirement and archive cleanup batches |
 | `s3wal.events` | Contention, retries, backpressure, orphan recovery, tail polls, cache hits, misses and Bloom negatives |
 
 Compare `archive_hit` with `archive_miss` for immutable metadata and

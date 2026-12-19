@@ -5,6 +5,39 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Writers under sustained pressure
+
+The [pressure runner](../docs/testing.md#add-sustained-resource-pressure)
+put 32 writers, two independent readers and RustFS 1.0.6 on logical CPUs
+0 and 8. The readers continuously fetched 256 KiB objects in separate
+prefixes. Each case used a fresh bucket, 120 seconds of writes and a
+final drain. Host activity outside those CPUs was uncontrolled.
+
+| Scheduler | RTT ms | Batches | Fewest per writer | Longest gap s | Retries | HTTP | Keys | HTTP/key | Background MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 5 | 323 | 8 | 54.918 | 17 | 23,897 | 721 | 33.1 | 91.7 |
+| Original | 30 | 282 | 8 | 18.649 | 0 | 15,074 | 639 | 23.6 | 215.2 |
+| Revised | 5 | 533 | 16 | 11.679 | 0 | 23,999 | 1,150 | 20.9 | 160.6 |
+| Revised | 30 | 288 | 8 | 14.364 | 0 | 12,725 | 651 | 19.5 | 242.0 |
+
+At 5 ms the slowest writer completed twice as many batches and the
+longest gap fell by 79%. It still exceeded the 10-second target by
+1.68 seconds. At 30 ms the longest gap fell below the 15-second target.
+Both revised runs stayed below 40 requests per key and completed
+without caller retries.
+
+The original scheduler left the queue after 15 seconds. The revision
+waits while a writer advances, polls less often farther back and checks
+the order again after removing a stalled ticket. The queue is advisory.
+The original used the writer code from `7211bfc` with the same load
+generator as the revision.
+
+Gaps and completions use the common window. Foreground HTTP requests,
+distinct keys, caller retries and background bandwidth include the drain.
+The added RTT applies only to writers. Replay, collection and retries
+from a fresh handle verified every run. See the [per-writer results](pressure.csv).
+These single observations include different amounts of background traffic.
+
 ## Advisory tickets for keyed writers
 
 We tested commit `dd1d11c` with 32 independent `MultiWriter` clients

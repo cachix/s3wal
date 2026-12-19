@@ -159,13 +159,19 @@ and recovery outside the three phases.
 ## Exercise online compaction
 
 ```sh
-cargo test --locked --test simulation compaction
+cargo test --locked --test simulation -- compaction sweep
+cargo test --locked --lib sweep_keeps_shared_descendants
+bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_compactor_crash -- --ignored
 bash benchmarks/rustfs.sh cargo test --locked --test s3 two_compactors
 cargo test --locked --test metrics
 ```
 
 The simulations delay a conditional claim across two generations and
-collection, then race two manifest updates. The RustFS test keeps a stale
+collection, then race two manifest updates. They exercise both publication
+orders for cleanup and compaction and lose acknowledgements on both sides
+of the cleanup commit. The crash test kills a compactor at each durable
+transition and checks that cleanup preserves every key while returning
+the archive to one page and one root. The RustFS race keeps a stale
 writer open while another writer, two compactors and GC run. The tracing
 test checks measurement names and excludes application keys and prefixes.
 
@@ -205,6 +211,21 @@ For an overnight run, `bash benchmarks/soak.sh` repeats full audited rounds
 for at least eight hours, using a fresh local RustFS server each round.
 Pass a duration in seconds to shorten the run. The script always completes
 the last round and stops on the first failure.
+
+### Add sustained resource pressure
+
+```sh
+bash benchmarks/pressure.sh
+```
+
+This Linux runner requires `taskset` and two available CPUs. It confines
+the clients and a disposable RustFS process to the same pair of logical
+CPUs. Two more clients continuously fetch separate 256 KiB objects until
+the 32 writers finish draining. The added RTT and writer HTTP counts
+exclude the background clients. Each run reports their completed reads
+and elapsed time in `soak_pressure`. Both 5 and 30 ms runs use the same
+binary and a fresh bucket. Each defaults to 120 seconds. Set
+`S3WAL_SOAK_SECONDS` to change that duration.
 
 ## Run the S3 suite on RustFS
 
