@@ -24,6 +24,12 @@ async fn measurements_are_emitted_without_private_labels() {
     let log = open(disk, "private-prefix").await.unwrap();
     let at = log.append_once("private-key", vec![42]).await.unwrap();
     compact_receipts(&store, "private-prefix").await.unwrap();
+    assert_eq!(
+        s3wal::cleanup_receipt_archive(&store, "private-prefix")
+            .await
+            .unwrap(),
+        0
+    );
     for _ in 0..2 {
         assert_eq!(log.append_once("private-key", vec![42]).await.unwrap(), at);
     }
@@ -43,6 +49,7 @@ async fn measurements_are_emitted_without_private_labels() {
         "store.operations",
         "store.bytes",
         "maintenance.objects",
+        "archive_cleanup",
         "archive_hit",
         "archive_miss",
         "batch.records",

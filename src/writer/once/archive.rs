@@ -8,7 +8,7 @@ use crate::{
 };
 use futures::{future::try_join_all, TryStreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const PAGE: usize = 4096;
@@ -455,7 +455,66 @@ async fn remove(store: &Storage, paths: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-async fn publish(store: &Storage, prefix: &str, entries: &Entries) -> Result<(), Error> {
+enum Change<'a> {
+    Compact(&'a Entries),
+    Sweep(&'a [&'a str]),
+}
+
+impl Tree<'_> {
+    // Leaf links identify the live pages without downloading their contents.
+    // Walk depth first so only a single path of directories stays in memory.
+    async fn protect(&self, dir: Directory, candidates: &mut HashSet<&str>) -> Result<(), Error> {
+        for (end, link) in dir.children {
+            candidates.remove(link.id.as_str());
+            if dir.level > 0 {
+                let child = self.directory(&link.id).await?;
+                if child.level + 1 != dir.level || child.children.keys().next_back() != Some(&end) {
+                    return Err(Error::InvalidReceipt);
+                }
+                Box::pin(self.protect(child, candidates)).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Merge<'_> {
+    async fn prepare(
+        &mut self,
+        base: Option<String>,
+        change: &Change<'_>,
+    ) -> Result<Option<(String, usize)>, Error> {
+        match change {
+            Change::Compact(entries) => Ok(Some((self.build(base, (*entries).clone()).await?, 0))),
+            Change::Sweep(ids) => {
+                let id = base.ok_or(Error::InvalidReceipt)?;
+                let mut candidates: HashSet<_> = ids.iter().copied().collect();
+                candidates.remove(id.as_str());
+                self.tree
+                    .protect(self.tree.directory(&id).await?, &mut candidates)
+                    .await?;
+                if candidates.is_empty() {
+                    return Ok(None);
+                }
+                // Rotate the root even when the logical contents are unchanged.
+                // All candidates were listed before we read this generation.
+                // A proposal that could include one must either have won the
+                // CAS first (forcing us to re-mark), or rebuild on our new
+                // generation with fresh nonces. Never delete on an uncertain CAS.
+                let next = self.build(Some(id), Entries::new()).await?;
+                let count = candidates.len();
+                self.obsolete.extend(
+                    candidates
+                        .into_iter()
+                        .map(|id| format!("{}{id}", self.tree.root)),
+                );
+                Ok(Some((next, count)))
+            }
+        }
+    }
+}
+
+async fn publish(store: &Storage, prefix: &str, change: Change<'_>) -> Result<usize, Error> {
     let path = crate::manifest::manifest_path(prefix);
     let load = || async {
         crate::interfaces::s3::manifest_load(&Default::default(), store, prefix)
@@ -466,7 +525,7 @@ async fn publish(store: &Storage, prefix: &str, entries: &Entries) -> Result<(),
     for _ in 0..16 {
         let base = manifest.receipt_archive.clone();
         let mut merge = Merge::new(store, prefix);
-        let result = merge.build(base.clone(), entries.clone()).await;
+        let result = merge.prepare(base.clone(), &change).await;
         if is_missing(&result) {
             (manifest, tag) = load().await?;
             if base != manifest.receipt_archive {
@@ -474,19 +533,21 @@ async fn publish(store: &Storage, prefix: &str, entries: &Entries) -> Result<(),
                 continue;
             }
         }
-        let next = result?;
+        let Some((next, reclaimed)) = result? else {
+            return Ok(0);
+        };
         // Ordinary appends and GC advance the root without changing the
         // generation. Rebase onto that exact manifest and retry just the CAS.
         for _ in 0..64 {
             manifest.receipt_archive = Some(next.clone());
             let bytes = crate::interfaces::s3::encode_manifest(&manifest)?;
             match store.put_bytes(&path, bytes, tag.update().into()).await {
-                Ok(_) => return remove(store, &merge.obsolete).await,
+                Ok(_) => return remove(store, &merge.obsolete).await.map(|()| reclaimed),
                 Err(StorageError::Precondition { .. } | StorageError::AlreadyExists { .. }) => {
                     (manifest, tag) = load().await?;
                     crate::metrics::event("compaction_retry");
                     if manifest.receipt_archive.as_ref() == Some(&next) {
-                        return remove(store, &merge.obsolete).await;
+                        return remove(store, &merge.obsolete).await.map(|()| reclaimed);
                     }
                     if manifest.receipt_archive != base {
                         break;
@@ -549,7 +610,7 @@ pub async fn compact_receipts(store: &Storage, prefix: &str) -> Result<usize, Er
             }
         }
         if !entries.is_empty() {
-            publish(store, prefix, &entries).await?;
+            publish(store, prefix, Change::Compact(&entries)).await?;
             remove(store, &retire).await?;
             count += retire.len();
             crate::metrics::progress("receipts", retire.len());
@@ -558,6 +619,53 @@ pub async fn compact_receipts(store: &Storage, prefix: &str) -> Result<usize, Er
             return Ok(count);
         }
     }
+}
+
+/// Reclaim abandoned receipt archive objects, including interrupted proposals.
+/// Writers, compactors and other sweepers can keep running. Returns the number
+/// of unreachable objects submitted for deletion, excluding replaced roots.
+/// Overlapping runs may count the same objects. Repeat after interruption.
+///
+/// Run only after upgrading all clients as for [compact_receipts]. If the
+/// first compaction stopped before publishing a root, cleanup finishes
+/// compaction first. Never destroy, restore or reuse the prefix during a run.
+pub async fn cleanup_receipt_archive(store: &Storage, prefix: &str) -> Result<usize, Error> {
+    crate::storage::validate_prefix(prefix)?;
+    let _timer = crate::metrics::timer("archive_cleanup");
+    let root = Tree::new(store, prefix).root;
+    // Bound memory independently of the size and ordering of the listing.
+    let mut batches = store
+        .stream_keys(&root)
+        .map_err(Arc::new)?
+        .try_chunks(16_384);
+    let mut total = 0;
+    let mut first = true;
+    while let Some(paths) = batches.try_next().await.map_err(|e| Arc::new(e.1))? {
+        let ids = paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .filter(|id| valid_hash(id))
+                    .ok_or(Error::InvalidReceipt)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if first {
+            first = false;
+            let (manifest, _) =
+                crate::interfaces::s3::manifest_load(&Default::default(), store, prefix)
+                    .await?
+                    .ok_or(Error::UninitializedLog)?;
+            if manifest.receipt_archive.is_none() {
+                // Older proposals based on None need a real first generation
+                // before we can fence them. Never invent an empty archive.
+                compact_receipts(store, prefix).await?;
+            }
+        }
+        let count = publish(store, prefix, Change::Sweep(&ids)).await?;
+        crate::metrics::progress("archive_cleanup", count);
+        total += count;
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -614,6 +722,75 @@ mod tests {
                 Some(LogPosition::from_offset(1))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_shared_descendants_across_listing_batches() {
+        let store = Storage::in_memory();
+        let mut merge = Merge::new(&store, "log");
+        let mut leaves = Children::new();
+        // Two levels of directories with one entry per leaf keep this
+        // fixture small while exercising the same traversal as a large log.
+        let payload = hash(b"payload");
+        for i in 1..=17 {
+            leaves.extend(
+                merge
+                    .pages(Entries::from([(
+                        key(i),
+                        (payload.clone(), LogPosition::from_offset(i)),
+                    )]))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let dirs = merge.directories(0, leaves).await.unwrap();
+        let root = merge
+            .directories(1, dirs)
+            .await
+            .unwrap()
+            .pop_first()
+            .unwrap()
+            .1
+            .id;
+        let mut manifest = crate::Manifest::new_empty("sweep");
+        manifest.receipt_archive = Some(root);
+        let path = crate::manifest::manifest_path("log");
+        store
+            .put_bytes(
+                &path,
+                crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        for i in 0..16_385 {
+            store
+                .put_bytes(
+                    &format!("{}{i:064x}", merge.tree.root),
+                    vec![],
+                    PutMode::Create.into(),
+                )
+                .await
+                .unwrap();
+        }
+        // A listing may still return the old root after an earlier batch
+        // has already replaced it, so counts can include an extra deletion.
+        assert!(cleanup_receipt_archive(&store, "log").await.unwrap() >= 16_385);
+        assert_eq!(store.list_prefix(&merge.tree.root).await.unwrap().len(), 20);
+        let manifest =
+            crate::interfaces::s3::decode_manifest(&store.get(&path).await.unwrap()).unwrap();
+        let current = manifest.receipt_archive.unwrap();
+        let cache = Archive::default();
+        for i in 1..=17 {
+            assert_eq!(
+                cache
+                    .find(&merge.tree, current.clone(), &key(i), &payload)
+                    .await
+                    .unwrap(),
+                Some(LogPosition::from_offset(i))
+            );
+        }
+        assert_eq!(cleanup_receipt_archive(&store, "log").await.unwrap(), 0);
     }
 
     // Ordered, evenly spaced digest prefixes make the bulk load reproducible.

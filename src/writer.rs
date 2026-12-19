@@ -1,6 +1,6 @@
 mod coalesce;
 mod once;
-pub use once::archive::compact_receipts;
+pub use once::archive::{cleanup_receipt_archive, compact_receipts};
 pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
 
 use std::future::Future;

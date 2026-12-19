@@ -1325,3 +1325,128 @@ fn retry_advice_is_conservative_about_ambiguous_appends() {
     assert_eq!(Error::IdempotencyExpired.retry_advice(), RetryAdvice::Stop);
     assert_eq!(Error::IdempotencyConflict.retry_advice(), RetryAdvice::Stop);
 }
+
+const ARCHIVE: &str = "log/idempotency/archive";
+
+fn pause_publication(network: &Network) {
+    *network.cut.lock().unwrap() = Some(Cut {
+        write: Write::Manifest,
+        after: false,
+        timeout: false,
+    });
+}
+
+#[tokio::test]
+async fn sweep_and_compaction_publish_in_either_order() {
+    for sweep_wins in [false, true] {
+        let network = Arc::new(Network::default());
+        let storage = s3wal::Storage::new(network.clone());
+        let writer = open(network.clone(), "log").await.unwrap();
+        writer.append_once("a", vec![1]).await.unwrap();
+        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        let stale = open(network.clone(), "log").await.unwrap();
+        writer.append_once("b", vec![2]).await.unwrap();
+        pause_publication(&network);
+        let mut merge = Box::pin(s3wal::compact_receipts(&storage, "log"));
+        tokio::select! { _=network.paused.notified()=>(),result=&mut merge=>panic!("missed merge {result:?}") }
+        assert_eq!(storage.list_prefix(ARCHIVE).await.unwrap().len(), 4);
+        pause_publication(&network);
+        let mut sweep = Box::pin(s3wal::cleanup_receipt_archive(&storage, "log"));
+        tokio::select! { _=network.paused.notified()=>(),result=&mut sweep=>panic!("missed sweep {result:?}") }
+        // Both candidates are ready. Advance the manifest under both
+        // operations, then poll only the chosen winner through its CAS.
+        writer.append_once("c", vec![3]).await.unwrap();
+        collect(&writer, 4).await;
+        network.resume.notify_waiters();
+        if sweep_wins {
+            assert_eq!(sweep.await.unwrap(), 2);
+            merge.await.unwrap();
+        } else {
+            merge.await.unwrap();
+            sweep.await.unwrap();
+        }
+        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        s3wal::cleanup_receipt_archive(&storage, "log")
+            .await
+            .unwrap();
+        let stable = storage
+            .get_with_e_tag("log/manifest/MANIFEST")
+            .await
+            .unwrap();
+        assert_eq!(
+            s3wal::cleanup_receipt_archive(&storage, "log")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            storage
+                .get_with_e_tag("log/manifest/MANIFEST")
+                .await
+                .unwrap(),
+            stable
+        );
+        assert_eq!(storage.list_prefix(ARCHIVE).await.unwrap().len(), 2);
+        for log in [stale, open(network.clone(), "log").await.unwrap()] {
+            assert_eq!(
+                log.append_keyed(vec![("a", vec![1]), ("b", vec![2]), ("c", vec![3])])
+                    .await
+                    .unwrap(),
+                [pos(1), pos(2), pos(3)]
+            );
+        }
+        assert_eq!(writer.append_once("next", vec![4]).await.unwrap(), pos(4));
+    }
+}
+
+#[tokio::test]
+async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
+    for after in [false, true] {
+        let network = Arc::new(Network::default());
+        let storage = s3wal::Storage::new(network.clone());
+        let log = open(network.clone(), "log").await.unwrap();
+        log.append_once("a", vec![1]).await.unwrap();
+        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        let orphan = format!("{ARCHIVE}/{}", "0".repeat(64));
+        storage
+            .put_bytes(&orphan, vec![42], Default::default())
+            .await
+            .unwrap();
+        *network.cut.lock().unwrap() = Some(Cut {
+            write: Write::Manifest,
+            after,
+            timeout: true,
+        });
+        let mut sweep = Box::pin(s3wal::cleanup_receipt_archive(&storage, "log"));
+        tokio::select! { _=network.paused.notified()=>(),result=&mut sweep=>panic!("missed sweep {result:?}") }
+        network.resume.notify_one();
+        assert!(sweep.await.is_err());
+        assert_eq!(storage.get(&orphan).await.unwrap().as_slice(), [42]);
+        assert_eq!(
+            s3wal::cleanup_receipt_archive(&storage, "log")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(storage.list_prefix(ARCHIVE).await.unwrap().len(), 2);
+        assert_eq!(
+            open(network.clone(), "log")
+                .await
+                .unwrap()
+                .append_once("a", vec![1])
+                .await
+                .unwrap(),
+            pos(1)
+        );
+        let foreign = format!("{ARCHIVE}/unexpected");
+        storage
+            .put_bytes(&foreign, vec![9], Default::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            s3wal::cleanup_receipt_archive(&storage, "log").await,
+            Err(s3wal::Error::InvalidReceipt)
+        ));
+        assert_eq!(storage.get(&foreign).await.unwrap().as_slice(), [9]);
+    }
+}

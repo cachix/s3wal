@@ -311,7 +311,27 @@ async fn receipt_compactor_crash() {
         let log = s3wal::open(client.clone(), "orders").await.unwrap();
         assert_eq!(log.append_keyed(entries.clone()).await.unwrap(), at);
         log.close().await.unwrap();
+        // The first two cuts leave pages before any root exists. Cleanup
+        // must fence the failed first proposal before reclaiming them.
+        let count = s3wal::cleanup_receipt_archive(&store, "orders")
+            .await
+            .unwrap();
+        assert_eq!(count, if n < 3 { n } else { 0 });
         s3wal::compact_receipts(&store, "orders").await.unwrap();
+        assert_eq!(
+            s3wal::cleanup_receipt_archive(&store, "orders")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_prefix("orders/idempotency/archive")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         let audit = s3wal::open(client, "orders").await.unwrap();
         assert_eq!(audit.append_keyed(entries).await.unwrap(), at);
         assert_eq!(audit.append(vec![4]).await.unwrap().offset(), 4);

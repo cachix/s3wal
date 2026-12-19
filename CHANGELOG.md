@@ -14,6 +14,7 @@ uses `object_store` and has no Chroma dependencies.
   retryable records with `append_keyed`.
 - Compact completed receipts online into indexed pages. Upgrade and drain
   older writers before enabling the `s3wal-v4` manifest. Fragments stay at v2.
+- Reclaim abandoned archive objects online with `cleanup_receipt_archive`.
 - Use `open_reader` and `Record::checkpoint` to resume without opening a writer.
 - Drain a shared writer with `flush` or `shutdown`. Use `Error::retry_advice`
   to handle failed appends.
