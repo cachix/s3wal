@@ -102,10 +102,14 @@ impl Storage {
         }
     }
 
-    pub async fn confirm_same(&self, key: &str, tag: &ETag) -> Result<bool> {
+    pub(crate) async fn head(&self, key: &str) -> Result<object_store::ObjectMeta> {
         let _permit = self.operations.acquire().await.unwrap();
         metrics::operation("head");
-        let meta = self.client.head(&object_path(key)?).await?;
+        self.client.head(&object_path(key)?).await
+    }
+
+    pub async fn confirm_same(&self, key: &str, tag: &ETag) -> Result<bool> {
+        let meta = self.head(key).await?;
         Ok(meta.e_tag.as_ref() == Some(&tag.0))
     }
 

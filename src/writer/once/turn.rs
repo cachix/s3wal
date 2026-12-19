@@ -3,6 +3,9 @@
 use super::{now_micros, Duration, Instant, PutMode, S3LogWriter, Uuid};
 use futures::{StreamExt, TryStreamExt};
 
+const STALE_HEAD: Duration = Duration::from_secs(2);
+const MIN_POLL: Duration = Duration::from_millis(2);
+
 #[derive(Default)]
 pub(in crate::writer) struct Turn {
     path: Option<String>,
@@ -15,6 +18,7 @@ struct Progress {
     start: Instant,
     last: Instant,
     best: usize,
+    turn_time: Option<Duration>,
 }
 
 impl Progress {
@@ -23,11 +27,26 @@ impl Progress {
             start,
             last: start,
             best: usize::MAX,
+            turn_time: None,
         }
+    }
+
+    // Estimate the time for half the remaining turns, leaving the
+    // head out so its immediate successor can poll promptly. Bound the
+    // estimate by request latency in case a slow writer just left.
+    fn delay(&self, latency: Duration, ahead: usize) -> Duration {
+        let step = self
+            .turn_time
+            .map_or(latency * 6, |d| (d / 2).clamp(latency * 3, latency * 12));
+        let peers = ahead.saturating_sub(1).min(64) as u32;
+        (step * peers).clamp(MIN_POLL, STALE_HEAD)
     }
 
     fn keep_waiting(&mut self, now: Instant, ahead: usize) -> bool {
         if ahead < self.best {
+            if self.best != usize::MAX {
+                self.turn_time = Some(now.duration_since(self.last) / (self.best - ahead) as u32);
+            }
             self.last = now;
             self.best = ahead;
         }
@@ -96,7 +115,7 @@ impl Turn {
             if *head != previous {
                 previous = head.clone();
                 changed = Instant::now();
-            } else if changed.elapsed() > Duration::from_secs(2) {
+            } else if changed.elapsed() > STALE_HEAD {
                 // A crash can strand a ticket. Removing a slow live ticket
                 // only lets another writer compete for the same slot.
                 crate::metrics::event("ticket_timeout");
@@ -109,12 +128,18 @@ impl Turn {
                 continue;
             }
             latency = latency.min(poll.elapsed().max(Duration::from_millis(4)));
-            let ahead = tickets.len().min(64) as u32 - 1;
-            // Farther back, allow peers time to finish several store
-            // operations per turn. Poll promptly near the head.
-            let delay = latency.saturating_mul(3 * ahead + 2 * ahead.saturating_sub(3));
-            tokio::time::sleep(delay.clamp(Duration::from_millis(2), Duration::from_millis(1200)))
-                .await;
+            let delay = progress.delay(latency, tickets.len());
+            // With a single predecessor, check just that object until
+            // it disappears. Re-list before advancing or clearing it.
+            loop {
+                tokio::time::sleep(delay).await;
+                if tickets.len() != 1
+                    || changed.elapsed() >= STALE_HEAD
+                    || storage.head(head).await.is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 
@@ -151,4 +176,66 @@ fn wait_budget_tracks_progress_but_has_a_hard_limit() {
         assert!(long.keep_waiting(at((7 - ahead) * 10), ahead as usize));
     }
     assert!(!long.keep_waiting(at(60), 1));
+}
+
+#[test]
+fn polling_tracks_turn_time_without_delaying_the_next_writer() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let mut progress = Progress::new(start);
+    let latency = ms(10);
+    assert!(progress.keep_waiting(start, 12));
+    assert_eq!(progress.delay(latency, 12), ms(660));
+    // Four writers finished in 800ms, so allow 100ms per earlier
+    // ticket beyond the head. Losing a place is not progress.
+    assert!(progress.keep_waiting(start + ms(800), 8));
+    assert_eq!(progress.delay(latency, 8), ms(700));
+    assert!(progress.keep_waiting(start + ms(900), 9));
+    assert_eq!(progress.delay(latency, 9), ms(800));
+    assert!(progress.keep_waiting(start + ms(920), 7));
+    assert_eq!(progress.delay(latency, 7), ms(360));
+    assert_eq!(progress.delay(latency, 1), ms(2));
+    assert_eq!(progress.delay(latency, 128), ms(2000));
+}
+
+#[tokio::test]
+async fn recheck_order_when_the_only_older_ticket_disappears() {
+    use crate::{open_with_profile, Profile, Storage};
+    use tokio::time::timeout;
+
+    let disk = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let store = Storage::new(disk.clone());
+    let log = open_with_profile(disk, "queue", "waiting", Profile::MultiWriter)
+        .await
+        .unwrap();
+    let ticket = |id| format!("queue/admission/{id:048x}");
+    store
+        .put_bytes(&ticket(1), vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let mut turn = Turn::default();
+    {
+        let join = turn.join(&log, 1);
+        tokio::pin!(join);
+        let pause = Duration::from_millis(25);
+        assert!(timeout(pause, &mut join).await.is_err());
+        assert_eq!(store.list_prefix("queue/admission").await.unwrap().len(), 2);
+
+        // A late PUT can place an older ticket ahead of the waiter.
+        store
+            .put_bytes(&ticket(2), vec![], PutMode::Create.into())
+            .await
+            .unwrap();
+        store.delete(&ticket(1)).await.unwrap();
+        assert!(timeout(pause, &mut join).await.is_err());
+        store.delete(&ticket(2)).await.unwrap();
+        timeout(Duration::from_secs(1), join).await.unwrap();
+    }
+    turn.release(&log).await;
+    assert!(store
+        .list_prefix("queue/admission")
+        .await
+        .unwrap()
+        .is_empty());
+    log.close().await.unwrap();
 }

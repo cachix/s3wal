@@ -202,8 +202,11 @@ with a ceiling of 250 ms per pause. The first conflict and recovery
 of an orphan with an unchanged ETag incur no extra delay.
 
 Under contention, `MultiWriter` creates short-lived tickets under
-`admission/` and checks older tickets with LIST. This lets several
-writers verify the previous winner while waiting for the next slot.
+`admission/`. Writers use LIST to find their place in the queue.
+As they move forward, they estimate how long a turn takes and space
+out checks based on the number of tickets ahead. A writer with just
+one ticket ahead polls that ticket with HEAD, then checks the order
+again with LIST before advancing or clearing a stalled ticket.
 Tickets are advisory. A failed request, abandoned ticket, clock skew
 or an unusually slow writer can reduce fairness. Writers can skip the
 queue after 15 seconds without improving their position or after
