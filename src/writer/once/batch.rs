@@ -216,16 +216,23 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        turn.join(self, 0).await;
+        // Peers ahead of us often finish shared keys. Probe them in
+        // parallel with the tail GET and the final admission check.
+        let prepared = if candidates.len() <= RECEIPT_CONCURRENCY {
+            turn.join_with(self, 0, || async {
+                tokio::try_join!(
+                    self.claim_manager(),
+                    try_join_all(candidates.iter().map(|key| key.completed(storage)))
+                )
+            })
+            .await
+        } else {
+            turn.join(self, 0).await;
+            None
+        };
         let started = std::time::Instant::now();
-        let mut manager = if turn.queued() && candidates.len() <= RECEIPT_CONCURRENCY {
-            // Peers ahead of us often finish shared keys. Probe them in
-            // parallel with the tail GET to avoid a failed conditional PUT
-            // followed by a GET and a second round of index corrections.
-            let (manager, completed) = tokio::try_join!(
-                self.claim_manager(),
-                try_join_all(candidates.iter().map(|key| key.completed(storage)))
-            )?;
+        let mut manager = if let Some(read) = prepared {
+            let (manager, completed) = read?;
             for (key, at) in candidates.iter().zip(completed) {
                 positions[key.input] = at;
             }
@@ -421,12 +428,9 @@ impl S3LogWriter {
         drop(slot);
         // Verify the immutable winner before joining the queue. Peers
         // can read it concurrently without holding up later publishers.
-        let was_queued = turn.queued();
-        turn.join(self, 1).await;
-        let current = if !was_queued && turn.queued() {
-            self.claim_manager().await?.latest()
-        } else {
-            current
+        let current = match turn.join_with(self, 1, || self.claim_manager()).await {
+            Some(read) => read?.latest(),
+            None => current,
         };
         let moved = Receipt::pending(String::new(), &current.manifest, claims.len())?;
         // A partial move is recoverable one key at a time. Never upload

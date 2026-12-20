@@ -228,7 +228,7 @@ impl S3LogWriter {
         records: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
         let _guard = self.keyed.gate.lock().await;
-        let mut turn = Turn::default();
+        let mut turn = Turn::standalone();
         let result = self.append_many_once_inner(key, records, &mut turn).await;
         turn.release(self).await;
         result
@@ -262,8 +262,7 @@ impl S3LogWriter {
         let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
-            turn.join(self, 0).await;
-            match self.try_claim(&path, &payload, records.len()).await {
+            match self.try_claim(&path, &payload, records.len(), turn).await {
                 // A completed key remains readable even at the end of the log.
                 Err(Error::LogFull) => missing = Error::LogFull,
                 result => claim = result?,
@@ -389,7 +388,8 @@ impl S3LogWriter {
             self.finish_claim(started, moves);
             receipt.member = None;
             receipt.committed = true;
-            if receipt.save(storage, &path, tag.update()).await?.is_some() {
+            let commit = receipt.save(storage, &path, tag.update());
+            if turn.finish_single(self, commit).await?.is_some() {
                 self.remember_key(key_hash);
                 return Ok(receipt.position);
             }
@@ -434,10 +434,17 @@ impl S3LogWriter {
         path: &str,
         payload: &str,
         count: usize,
+        turn: &mut Turn,
     ) -> Result<Option<(ManifestManager, Receipt, ETag)>, Error> {
         let factory = &self.new_manifest_publisher;
-        self.admit_claim().await;
-        let manager = self.claim_manager().await?;
+        let read = || async {
+            self.admit_claim().await;
+            self.claim_manager().await
+        };
+        let manager = match turn.join_with(self, 0, read).await {
+            Some(prepared) => prepared?,
+            None => read().await?,
+        };
         let receipt = Receipt::pending(payload.to_owned(), &manager.latest().manifest, count)?;
         let tag = receipt
             .save(&factory.storage, path, PutMode::Create)

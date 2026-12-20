@@ -1,6 +1,6 @@
 //! Advisory queue for hot prefixes. Tickets never authorize a write.
 //! The fragment create, receipt checks and manifest CAS still fence it.
-use super::{now_micros, Duration, Instant, PutMode, S3LogWriter, Uuid};
+use super::{now_micros, Duration, Instant, PutMode, S3LogWriter, StorageError, Uuid};
 use futures::{StreamExt, TryStreamExt};
 
 const STALE_HEAD: Duration = Duration::from_secs(2);
@@ -10,6 +10,7 @@ const MIN_POLL: Duration = Duration::from_millis(2);
 pub(in crate::writer) struct Turn {
     path: Option<String>,
     attempted: bool,
+    standalone: bool,
 }
 
 // Do not send all writers back into contention when a long queue
@@ -56,9 +57,42 @@ impl Progress {
 }
 
 impl Turn {
+    pub(super) fn standalone() -> Self {
+        Self {
+            standalone: true,
+            ..Self::default()
+        }
+    }
+
+    // A standalone operation has published its only slot. A keyed
+    // batch can still have other members to reconcile under this ticket.
+    pub(super) async fn finish_single<F: std::future::Future>(
+        &mut self,
+        log: &S3LogWriter,
+        commit: F,
+    ) -> F::Output {
+        if self.standalone && self.path.is_some() {
+            tokio::join!(commit, self.release(log)).0
+        } else {
+            commit.await
+        }
+    }
+
     pub(super) async fn join(&mut self, log: &S3LogWriter, losses: usize) {
+        self.join_with(log, losses, || async {}).await;
+    }
+
+    // Read only when this call acquired a ticket. Overlap one attempt
+    // with the final LIST. A late ticket invalidates the entire result,
+    // including errors, so the callback must only perform reads.
+    pub(super) async fn join_with<F: std::future::Future>(
+        &mut self,
+        log: &S3LogWriter,
+        losses: usize,
+        read: impl Fn() -> F,
+    ) -> Option<F::Output> {
         if self.attempted || log.options.profile != crate::Profile::MultiWriter {
-            return;
+            return None;
         }
         {
             let mut state = log.inner.lock().unwrap();
@@ -66,7 +100,7 @@ impl Turn {
                 state.admission.busy = 8;
             }
             if state.admission.busy == 0 {
-                return;
+                return None;
             }
             state.admission.busy -= 1;
         }
@@ -82,7 +116,7 @@ impl Turn {
             .await
             .is_err()
         {
-            return;
+            return None;
         }
         let mut latency = start
             .elapsed()
@@ -91,12 +125,21 @@ impl Turn {
         let mut previous = String::new();
         let mut changed = Instant::now();
         let mut progress = Progress::new(start);
+        let mut speculative = Some(&read);
+        let mut prefetch = None;
         loop {
             let poll = Instant::now();
             let Ok(keys) = storage.stream_keys(&root) else {
                 break;
             };
-            let Ok(mut tickets) = keys.take(128).try_collect::<Vec<_>>().await else {
+            let listing = keys.take(128).try_collect::<Vec<_>>();
+            let (tickets, prepared) = if let Some(pending) = prefetch.take() {
+                let (tickets, result) = tokio::join!(listing, pending);
+                (tickets, Some(result))
+            } else {
+                (listing.await, None)
+            };
+            let Ok(mut tickets) = tickets else {
                 break;
             };
             tickets.retain(|p| p.strip_prefix(&root).is_some_and(valid_ticket));
@@ -106,6 +149,9 @@ impl Turn {
             tickets.retain(|p| p < &path);
             crate::metrics::queue("admission", tickets.len());
             let Some(head) = tickets.iter().min() else {
+                if prepared.is_some() {
+                    return prepared;
+                }
                 break;
             };
             if !progress.keep_waiting(Instant::now(), tickets.len()) {
@@ -133,18 +179,21 @@ impl Turn {
             // it disappears. Re-list before advancing or clearing it.
             loop {
                 tokio::time::sleep(delay).await;
-                if tickets.len() != 1
-                    || changed.elapsed() >= STALE_HEAD
-                    || storage.head(head).await.is_err()
-                {
+                if tickets.len() != 1 || changed.elapsed() >= STALE_HEAD {
                     break;
                 }
+                match storage.head(head).await {
+                    Ok(_) => continue,
+                    Err(StorageError::NotFound { .. }) => {
+                        prefetch = speculative.take().map(|start| start())
+                    }
+                    Err(_) => (),
+                }
+                break;
             }
         }
-    }
-
-    pub(super) fn queued(&self) -> bool {
-        self.path.is_some()
+        drop(_timer);
+        Some(read().await)
     }
 
     pub(super) async fn release(&mut self, log: &S3LogWriter) {
@@ -209,33 +258,58 @@ async fn recheck_order_when_the_only_older_ticket_disappears() {
         .await
         .unwrap();
     let ticket = |id| format!("queue/admission/{id:048x}");
-    store
-        .put_bytes(&ticket(1), vec![], PutMode::Create.into())
-        .await
-        .unwrap();
-    let mut turn = Turn::default();
-    {
-        let join = turn.join(&log, 1);
-        tokio::pin!(join);
-        let pause = Duration::from_millis(25);
-        assert!(timeout(pause, &mut join).await.is_err());
-        assert_eq!(store.list_prefix("queue/admission").await.unwrap().len(), 2);
-
-        // A late PUT can place an older ticket ahead of the waiter.
+    for late in [false, true] {
         store
-            .put_bytes(&ticket(2), vec![], PutMode::Create.into())
+            .put_bytes(&ticket(1), vec![], PutMode::Create.into())
             .await
             .unwrap();
-        store.delete(&ticket(1)).await.unwrap();
-        assert!(timeout(pause, &mut join).await.is_err());
-        store.delete(&ticket(2)).await.unwrap();
-        timeout(Duration::from_secs(1), join).await.unwrap();
+        let mut turn = Turn::default();
+        let reads = std::cell::Cell::new(0);
+        let read = || async {
+            let count = reads.get() + 1;
+            reads.set(count);
+            if late && count == 1 {
+                Err("stale")
+            } else {
+                Ok(count)
+            }
+        };
+        {
+            let join = turn.join_with(&log, 1, read);
+            tokio::pin!(join);
+            let pause = Duration::from_millis(25);
+            assert!(timeout(pause, &mut join).await.is_err());
+            assert_eq!(store.list_prefix("queue/admission").await.unwrap().len(), 2);
+            assert_eq!(reads.get(), 0);
+
+            // A late PUT can place an older ticket ahead of the waiter.
+            if late {
+                store
+                    .put_bytes(&ticket(2), vec![], PutMode::Create.into())
+                    .await
+                    .unwrap();
+            }
+            store.delete(&ticket(1)).await.unwrap();
+            if late {
+                assert!(timeout(pause, &mut join).await.is_err());
+                assert_eq!(reads.get(), 1);
+                store.delete(&ticket(2)).await.unwrap();
+            }
+            let expected = if late { 2 } else { 1 };
+            assert_eq!(
+                timeout(Duration::from_secs(1), join).await.unwrap(),
+                Some(Ok(expected))
+            );
+        }
+        // Reusing a turn for a nested operation never starts a second probe.
+        assert_eq!(turn.join_with(&log, 1, read).await, None);
+        assert_eq!(reads.get(), if late { 2 } else { 1 });
+        turn.release(&log).await;
+        assert!(store
+            .list_prefix("queue/admission")
+            .await
+            .unwrap()
+            .is_empty());
     }
-    turn.release(&log).await;
-    assert!(store
-        .list_prefix("queue/admission")
-        .await
-        .unwrap()
-        .is_empty());
     log.close().await.unwrap();
 }

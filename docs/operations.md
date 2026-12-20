@@ -207,6 +207,15 @@ As they move forward, they estimate how long a turn takes and space
 out checks based on the number of tickets ahead. A writer with just
 one ticket ahead polls that ticket with HEAD, then checks the order
 again with LIST before advancing or clearing a stalled ticket.
+
+When HEAD reports that the ticket is gone, the waiting writer can
+fetch the manifest and check receipts during that final LIST. If an
+older ticket appears, the writer discards those reads and waits.
+Claims, fragment creation and manifest publication still follow the
+queue check. After publication, a standalone keyed write releases its
+ticket while saving the final receipt. It waits for both operations
+before acknowledging the caller. A retry can finish the same receipt.
+
 Tickets are advisory. A failed request, abandoned ticket, clock skew
 or an unusually slow writer can reduce fairness. Writers can skip the
 queue after 15 seconds without improving their position or after
