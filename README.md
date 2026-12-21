@@ -65,10 +65,32 @@ consistency.
 
 ## How it works
 
-A writer batches records into immutable objects called **fragments**.
-One **manifest** per log tells readers which fragments are published
-and in what order. As the log grows, s3wal moves older fragment references
-into **snapshots** to keep the manifest small.
+### Architecture
+
+s3wal runs inside your application. Writers batch records into immutable
+objects called **fragments**. Each log has a single **manifest** that
+indexes its fragments in order. Adding a fragment to the manifest
+publishes its records for readers.
+
+```text
+Application process                         S3 log prefix
+
+LogWriter ── batch and upload ────────────► Fragments
+          └─ publish using the last ETag ─► Manifest
+
+LogReader ◄─ find ranges by position ────── Manifest and snapshots
+          ◄─ fetch and verify records ───── Fragments
+```
+
+Writers and readers can run in separate processes. A read-only consumer
+can use `open_reader` without starting a writer or recovering uploads.
+
+### Storage layout
+
+A **position** identifies one record. A **fragment number** identifies
+one batch. As the log grows, s3wal moves older fragment references into
+immutable **snapshots** to keep the manifest small. The records stay in
+their original fragments.
 
 ```text
 orders/manifest/MANIFEST
@@ -77,15 +99,53 @@ orders/manifest/MANIFEST
 └── Fragment 10                   (positions 91–93)
 ```
 
-Suppose two writers race to append at position 94. Both try to create
-fragment 11, and S3 accepts only one of those writes. To make the fragment
-visible to readers, the winner updates the manifest using the ETag it read
-earlier. S3 rejects the update if the manifest has changed.
+| Object under `orders/` | Purpose |
+| --- | --- |
+| `manifest/MANIFEST` | Current log index, updated conditionally by ETag |
+| `log/Bucket=<bucket>/FragmentSeqNo=<number>.s3wal` | Immutable batch of length-prefixed records with a CRC32 checksum |
+| `snapshot/SNAPSHOT.<setsum>` | Index of older fragments or other snapshots |
+| `idempotency/v1/<key hash>` | Pending or completed receipt for a retryable write |
+| `idempotency/archive/` | Immutable pages of compacted receipts |
+| `cursor/<name>.json` | First position a consumer still needs |
+| `gc/GARBAGE` | Saved plan for resuming interrupted garbage collection |
+| `admission/` | Advisory tickets for competing keyed writers |
 
-If the winner crashes between upload and publication, the manifest still
-ends at fragment 10. The next writer to open the log knows where to look
-for fragment 11 because the fragment number determines its path. It can
-then finish publishing the upload.
+### Write path
+
+The next append starts at position 94 in fragment 11. An active writer
+with the current manifest can publish an ordinary append in two S3
+requests when there is no contention or snapshot rollover.
+
+```text
+Application        LogWriter                              S3
+    │                  │                                   │
+    │── append ───────►│                                   │
+    │                  │── PUT fragment 11 ───────────────►│
+    │                  │   If-None-Match: *                │
+    │                  │◄─ Created ────────────────────────│
+    │                  │── PUT manifest ──────────────────►│
+    │                  │   If-Match: previous ETag         │
+    │                  │◄─ Published, new ETag ────────────│
+    │◄─ position 94 ───│                                   │
+```
+
+The first request succeeds only if the fragment path is free. The second
+succeeds only if the manifest still has the ETag the writer read earlier.
+
+### Concurrent writers and crash recovery
+
+If two writers race for fragment 11, both derive the same object path
+from its number. Only one can create it. The other writer can refresh
+its view, help publish the winning fragment if necessary, and try its
+own records at the next available position.
+
+| What happened? | How recovery works |
+| --- | --- |
+| The writer stopped before sending the fragment. | Another writer can create fragment 11. |
+| The fragment PUT timed out. | The writer checks the stored bytes, including the upload ID. If the result remains uncertain, [reconcile the operation](https://github.com/cachix/s3wal/blob/main/docs/operations.md#append-outcomes) before resubmitting. |
+| The writer crashed after upload but before publication. | The manifest still ends at fragment 10. A writer opening the log checks for fragment 11 and can validate and publish it. |
+| The manifest changed before publication. | S3 rejects the stale update. The writer checks whether another writer already published its fragment. |
+| Publication succeeded but the caller missed the reply. | Readers can see the record. Retrying an ordinary append can duplicate it. |
 
 All writers for a log compete to update one manifest. Share a writer to
 batch concurrent appends and spread the cost of both writes across many
@@ -95,8 +155,8 @@ Each prefix has its own order and checkpoints.
 
 ### Retrying a write
 
-An append can succeed even if the caller times out. If you plan to retry,
-use `log.append_once("order-42-paid", data).await?` on the first attempt.
+If you plan to retry, use `log.append_once("order-42-paid", data).await?`
+on the first attempt.
 s3wal stores a receipt so a retry with the same key and bytes can return
 the original position. Completed receipts survive garbage collection.
 Keep records long enough to [resolve pending retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#when-collection-overtakes-a-retry).
@@ -116,6 +176,7 @@ whole fragments, updating the manifest before deleting objects.
 
 ## Guides
 
+- [Explore the design and tradeoffs](https://github.com/cachix/s3wal/blob/main/docs/DESIGN.md)
 - [Choose a writer profile](https://github.com/cachix/s3wal/blob/main/docs/operations.md#writer-profiles)
 - [Handle retries and recover after a crash](https://github.com/cachix/s3wal/blob/main/docs/operations.md#retry-a-write-safely)
 - [Retain records for readers and collect old data](https://github.com/cachix/s3wal/blob/main/docs/operations.md#garbage-collection-and-recovery)
