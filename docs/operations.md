@@ -38,7 +38,11 @@ a slow consumer so collection cannot remove unread fragments.
 The lower-level `scan` API returns fragments starting with the fragment that contains the
 requested position. `read_records` returns the whole fragment. When
 resuming in the middle of a batch, skip records before the next position
-you need. Use `Limits` to bound work on long logs.
+you need. Use `Limits` to bound work on long logs. A record limit of zero
+selects no fragments. A positive limit includes the whole fragment
+containing the last requested record. Pass a flag initialized to `false`
+to `scan_with_cache`. It sets `short_read` if a limit leaves any later
+fragments unread.
 
 Use `s3wal::open_reader(store, prefix).await?` for replay with read-only
 credentials. It returns `Error::UninitializedLog` for a missing manifest.

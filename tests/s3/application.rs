@@ -297,3 +297,53 @@ async fn mixed_retries_after_reopen_share_one_new_fragment_across_claim_chunks()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn zero_record_scan_inside_a_batch_is_empty() -> Result<(), Error> {
+    use s3wal::{scan_from_manifest, Limits};
+    let log = open(support::store(), "empty-range").await?;
+    let start = log.append_many(vec![vec![1], vec![2], vec![3]]).await?;
+    let reader = log.reader(Default::default()).await.unwrap();
+    let manifest = reader.manifest().await?.unwrap();
+    let limits = Limits {
+        max_records: Some(0),
+        ..Limits::UNLIMITED
+    };
+    let middle = start + 1u64;
+    assert!(reader.scan(middle, limits).await?.is_empty());
+    assert_eq!(scan_from_manifest(&manifest, middle, limits), Some(vec![]));
+    for (from, expected) in [(middle, true), (manifest.next_write_timestamp(), false)] {
+        let mut short = false;
+        let fragments = reader
+            .scan_with_cache(&manifest, from, limits, &mut short)
+            .await?;
+        assert!(fragments.is_empty());
+        assert_eq!(short, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_limit_reports_omitted_fragments() -> Result<(), Error> {
+    use s3wal::Limits;
+    let log = open(support::store(), "short-read").await?;
+    let start = log.append_many(vec![vec![1], vec![2], vec![3]]).await?;
+    log.append_many(vec![vec![4], vec![5]]).await?;
+    let reader = log.reader(Default::default()).await.unwrap();
+    let manifest = reader.manifest().await?.unwrap();
+    // Ending inside the last fragment still returns it in full.
+    for (records, count, expected) in [(3, 1, true), (4, 2, false), (5, 2, false)] {
+        let limits = Limits {
+            max_records: Some(records),
+            ..Limits::UNLIMITED
+        };
+        let mut short = false;
+        let fragments = reader
+            .scan_with_cache(&manifest, start, limits, &mut short)
+            .await?;
+        assert_eq!(fragments, manifest.fragments[..count]);
+        assert_eq!(short, expected);
+        assert_eq!(reader.scrub(limits).await.unwrap().short_read, short);
+    }
+    Ok(())
+}

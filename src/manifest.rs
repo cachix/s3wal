@@ -503,11 +503,10 @@ impl Manifest {
         }
     }
 
-    /// Given a position, get the fragment to be written.
+    /// Return the first direct fragment containing or following the position.
+    /// Fragment limits are exclusive. This lookup does not load snapshots.
     pub fn fragment_for_position(&self, position: LogPosition) -> Option<&Fragment> {
-        self.fragments
-            .iter()
-            .find(|f| f.limit.offset() >= position.offset())
+        self.fragments.iter().find(|f| f.limit > position)
     }
 
     /// Round down to the nearest boundary so that the given log position will not bisect a
@@ -1335,6 +1334,14 @@ mod tests {
         assert_eq!(
             manifest.fragment_for_position(LogPosition::from_offset(120)),
             Some(&fragment1)
+        );
+        assert_eq!(
+            manifest.fragment_for_position(LogPosition::from_offset(150)),
+            Some(&fragment2)
+        );
+        assert_eq!(
+            manifest.fragment_for_position(LogPosition::from_offset(200)),
+            None
         );
         assert_eq!(
             manifest.fragment_for_position(LogPosition::from_offset(175)),

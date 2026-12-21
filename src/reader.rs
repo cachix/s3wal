@@ -15,7 +15,7 @@ use crate::{
 };
 
 fn ranges_overlap(lhs: (LogPosition, LogPosition), rhs: (LogPosition, LogPosition)) -> bool {
-    lhs.0 < rhs.1 && rhs.0 < lhs.1
+    lhs.0.max(rhs.0) < lhs.1.min(rhs.1)
 }
 
 /// Limits allows encoding things like offset, timestamp, and byte size limits for the read.
@@ -23,6 +23,8 @@ fn ranges_overlap(lhs: (LogPosition, LogPosition), rhs: (LogPosition, LogPositio
 pub struct Limits {
     pub max_files: Option<u64>,
     pub max_bytes: Option<u64>,
+    /// Select whole fragments overlapping this many records from the start
+    /// position. Zero selects no fragments.
     pub max_records: Option<u64>,
 }
 
@@ -48,6 +50,9 @@ pub fn scan_from_manifest(
     limits: Limits,
 ) -> Option<Vec<Fragment>> {
     let log_position_range = if let Some(max_records) = limits.max_records {
+        if max_records == 0 {
+            return Some(Vec::new());
+        }
         if from.offset().saturating_add(max_records) == u64::MAX {
             return None;
         }
@@ -294,8 +299,9 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
     ///    interval.
     /// 2. Up to, and including, the number of files to return.
     ///
-    /// This differs from scan in that it takes a loaded manifest.
-    /// This differs from scan_from_manifest because it will load snapshots.
+    /// Uses the supplied manifest and loads any overlapping snapshots.
+    /// Initialize `short_read` to false. A limit that excludes whole
+    /// fragments from the end of the scan sets it to true.
     pub async fn scan_with_cache(
         &self,
         manifest: &Manifest,
@@ -383,6 +389,14 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             .filter(|f| f.start == manifest.oldest_timestamp())
             .map(|_| manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN));
         crate::manifest::check_sequence(&fragments, first)?;
+        // The record range filters entire snapshots before file and byte
+        // limits run. A range ending inside the final fragment still covers it.
+        if limits.max_records.is_some() {
+            let covered_until = fragments
+                .last()
+                .map_or_else(|| from.max(manifest.oldest_timestamp()), |f| f.limit);
+            *short_read |= covered_until < manifest.next_write_timestamp();
+        }
         Ok(post_process_fragments(fragments, from, limits, short_read))
     }
 
@@ -557,13 +571,6 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
                 }
             })
             .collect::<Vec<_>>();
-        // A record limit can exclude whole snapshots before file and byte
-        // limits run. Do not compare a partial checksum with the whole log.
-        if limits.max_records.is_some()
-            && fragments.last().map_or(from, |f| f.limit) < manifest.next_write_timestamp()
-        {
-            short_read = true;
-        }
         let mut calculated_setsum = Setsum::default();
         let mut bytes_read = 0u64;
         let mut errors = vec![];
