@@ -2,6 +2,10 @@
 
 Run these commands from the repository root.
 
+To [compare two writer revisions](../docs/testing.md#compare-writer-revisions)
+on one runner, use the manual **Compare writer performance** workflow
+or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
+
 | Workload | What it measures |
 | --- | --- |
 | [Idempotent writes](results.md#idempotent-writes) | The cost of a new key and a retry compared with an ordinary append |
@@ -11,8 +15,42 @@ Run these commands from the repository root.
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
 | [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
 | [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
+| [Writer handoff](results.md#writer-handoff) | Overlapping queue checks and reads with 8 and 32 writers |
+| [Adaptive polling](results.md#adaptive-polling-under-pressure) | Writer progress and queue checks during five-minute runs |
+| [Writers under pressure](results.md#writers-under-sustained-pressure) | Progress and request cost with two CPUs and competing readers |
+| [Advisory tickets](results.md#advisory-tickets-for-keyed-writers) | Maximum gap and requests per key for 32 writers |
+| [Admission under contention](results.md#admission-under-contention) | Requests, progress and stalls for competing writers |
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
+| [Replay and tailing](results.md#replay-and-tailing) | Serial, cold, warm and checkpoint replay, plus idle polling |
+| [Incremental receipt archive](results.md#incremental-receipt-archive) | Lookup, memory use and updates at up to 10 million keys |
+| [Receipt storage and recovery](results.md#receipt-storage-and-recovery) | Compaction, crash recovery and estimated costs per million records |
+
+## Incremental receipt archive
+
+```sh
+cargo test --locked --lib archive_scale -- --ignored --nocapture
+```
+
+Allow about 2 GB of temporary disk space. This exercises the actual page
+builder and lookup code on a local filesystem. Use the RustFS workload
+below for the end-to-end costs of receipt upload, merge and retirement.
+
+## Replay and receipt costs
+
+```sh
+S3WAL_SCALE_FRAGMENTS=256 S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 -- \
+  scale_costs scale_recovery_requests --include-ignored --nocapture --test-threads=1
+```
+
+The test seeds 16 independent keys per fragment and forces small snapshots.
+It compares a verified serial scan with cold, warm and mid-fragment replay.
+The injected delay applies during replay. It also measures idle tailing and
+[receipt storage and recovery](results.md#receipt-storage-and-recovery).
+Request arrays count GETs, LISTs, deletes and other requests in that order.
+Run the [residency sample](../docs/testing.md#reproduce-a-simulated-failure)
+separately. See [resource measurements](results.md#resource-measurements).
 
 ## Run the suite
 

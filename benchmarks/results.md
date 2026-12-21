@@ -5,13 +5,231 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Writer handoff
+
+The tags `bench/writer-before-handoff` and `bench/writer-handoff` preserve
+the two revisions measured here and their earlier benchmark history.
+
+The previous writer ([`adc1855`](https://github.com/cachix/s3wal/commit/adc1855f44c5e0f4636ff7270f3fe9313cb1aec6)) checked its place with LIST before
+reading the manifest. The new writer ([`98d7dc2`](https://github.com/cachix/s3wal/commit/98d7dc2422840115dc06c6ec5742aecbfcb3f903)) overlaps those requests
+after the previous ticket disappears. The [handoff tests](../tests/s3/receipt_gc.rs)
+block each request until the other starts and check that a retry can
+finish a receipt after the ticket is gone.
+
+With eight writers and a memory-backed RustFS bucket, overlap completed
+299 batches across two runs, up from 261 (+15%). The worst gap rose
+from 3.898 to 4.036 seconds. Both of these gaps started at time zero.
+
+With 32 writers on tmpfs, overlap completed 12% more batches at 5 ms
+and 22% more at 30 ms. The longest gap at 30 ms fell below the 15 s
+target. At 5 ms it rose from 10.451 to 11.095 s, missing the 10 s target.
+These are single observations at each latency.
+
+The shared-disk runs were inconclusive. The 30 ms pressure run improved,
+but the 5 ms run and both eight-writer trials got slower. The one-minute
+host load average reached 47 on 16 logical CPUs near the end of the
+5 ms run. Background read throughput also fell from 158 to 46 MiB/s.
+We repeated the comparison later with the bucket on tmpfs to reduce
+disk contention. Host load also changed between the two experiments.
+
+| Storage | Schedule | Writers | RTT ms | Batches | Batches/s | Fewest per writer | Longest gap s | Retries | HTTP/key | Background MiB/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| disk | Previous | 32 | 5 | 304 | 2.53 | 9 | 25.590 | 0 | 23.1 | 157.6 |
+| disk | Overlap | 32 | 5 | 75 | 0.62 | 2 | 57.027 | 0 | 45.7 | 46.3 |
+| disk | Previous | 32 | 30 | 105 | 0.88 | 3 | 42.372 | 0 | 28.2 | 102.3 |
+| disk | Overlap | 32 | 30 | 121 | 1.01 | 3 | 37.054 | 0 | 25.2 | 114.1 |
+| tmpfs | Previous | 32 | 5 | 411 | 3.42 | 12 | 10.451 | 0 | 15.2 | 42.3 |
+| tmpfs | Overlap | 32 | 5 | 462 | 3.85 | 14 | 11.095 | 0 | 14.5 | 45.5 |
+| tmpfs | Previous | 32 | 30 | 250 | 2.08 | 7 | 16.352 | 0 | 16.0 | 54.3 |
+| tmpfs | Overlap | 32 | 30 | 305 | 2.54 | 9 | 13.368 | 0 | 15.3 | 62.3 |
+| disk | Previous | 8 | 30 | 20 | 0.44 | 2 | 22.988 | 0 | 28.0 | 0 |
+| disk | Overlap | 8 | 30 | 17 | 0.38 | 1 | 38.262 | 0 | 36.0 | 0 |
+| disk | Overlap | 8 | 30 | 17 | 0.38 | 1 | 29.988 | 0 | 27.3 | 0 |
+| disk | Previous | 8 | 30 | 23 | 0.51 | 2 | 21.595 | 0 | 28.7 | 0 |
+| tmpfs | Previous | 8 | 30 | 132 | 2.93 | 16 | 3.085 | 0 | 12.5 | 0 |
+| tmpfs | Overlap | 8 | 30 | 150 | 3.33 | 18 | 4.036 | 0 | 11.9 | 0 |
+| tmpfs | Overlap | 8 | 30 | 149 | 3.31 | 18 | 3.148 | 0 | 11.9 | 0 |
+| tmpfs | Previous | 8 | 30 | 129 | 2.87 | 15 | 3.898 | 0 | 12.5 | 0 |
+
+Each run used a fresh loopback RustFS 1.0.6 bucket on CPUs 0 and 8.
+The [pressure workload](../docs/testing.md#add-sustained-resource-pressure)
+ran for 120 seconds with 32 writers and two competing readers. The
+previous writer ran first at 5 then 30 ms, followed by the new writer
+at 30 then 5 ms. The eight-writer runs used 45 seconds each without
+competing readers, in the order shown for each storage type.
+
+To repeat the memory-backed runs on Linux, use the commands below.
+Omit `TMPDIR=/dev/shm` to use the default temporary filesystem.
+
+```sh
+TMPDIR=/dev/shm bash benchmarks/pressure.sh
+
+TMPDIR=/dev/shm S3WAL_SOAK_WRITERS=8 S3WAL_SOAK_SECONDS=45 S3WAL_BENCH_RTT_MS=30 \
+  taskset --cpu-list 0,8 bash benchmarks/rustfs.sh cargo test --locked \
+  --features test-support --test s3 keyed_writer_soak -- --ignored --nocapture
+```
+
+All 16 runs passed replay, collection and receipt verification.
+Batch counts and gaps cover the common window. Requests, distinct keys,
+retries and background reads include the drain. The [per-writer data](handoff.csv)
+includes late completions and the start of each longest gap.
+
+## Adaptive polling under pressure
+
+With adaptive polling, the longest gap between successful batches fell
+by 48% at 5 ms and 37% at 30 ms in the five-minute runs without the
+recovery suite. Both gaps still exceeded the targets. Background read
+throughput varied considerably, so these are single observations.
+
+We repeated the [pressure test](../docs/testing.md#add-sustained-resource-pressure)
+with the previous writer ([`1449d04`](https://github.com/cachix/s3wal/commit/1449d040e1b459032b3c2350cf70886f3b9c9a14)) and adaptive polling. Each run used 32
+independent writers, two busy readers and loopback RustFS 1.0.6 on
+CPUs 0 and 8. Only the writers had added latency. Each run started
+with an empty bucket. The two-minute trial used a prototype. The five-minute
+adaptive runs used the writer from [`f149d9a`](https://github.com/cachix/s3wal/commit/f149d9a4da03af46b5d51db715db3845461dfd77).
+
+| Scheduler | RTT ms | Seconds | Batches | Batches/s | Fewest per writer | Longest gap s | Retries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 5 | 120 | 376 | 3.13 | 10 | 41.755 | 2 |
+| Adaptive | 5 | 120 | 530 | 4.42 | 16 | 8.673 | 0 |
+| Adaptive + suite | 5 | 300 | 828 | 2.76 | 25 | 33.860 | 0 |
+| Adaptive + suite | 30 | 300 | 602 | 2.01 | 18 | 22.040 | 0 |
+| Previous | 5 | 300 | 652 | 2.17 | 20 | 20.317 | 0 |
+| Adaptive | 5 | 300 | 1,209 | 4.03 | 37 | 10.621 | 0 |
+| Previous | 30 | 300 | 477 | 1.59 | 14 | 38.236 | 0 |
+| Adaptive | 30 | 300 | 622 | 2.07 | 19 | 23.932 | 0 |
+
+In the two-minute comparison, the longest gap fell from 41.755 s to
+8.673 s. The previous scheduler had a much shorter gap of 11.679 s in
+the [earlier run](#writers-under-sustained-pressure).
+
+The first five-minute pair overlapped the RustFS recovery suite on
+other CPUs sharing the same disk. That suite finished during the first
+two minutes at 30 ms. At 5 ms, the longest pause started 239 seconds
+into the run. All 32 writers finished 25 or 26 batches and none
+needed a caller retry. At 30 ms the longest gap began at 78 seconds.
+Every writer exceeded the gap target at both latencies.
+
+We then repeated both five-minute runs without the recovery suite and
+ran the previous scheduler in reverse latency order. The adaptive runs
+still missed the 10 s and 15 s gap targets. At 30 ms, the longest gap
+ran up to the deadline. The longest batch including drain took 27.242 s.
+No adaptive writer saw more than 32 peer completions during a batch in
+these two runs. A slow trip through the queue can still stall a writer
+even when peers take turns.
+
+| Scheduler | RTT ms | Seconds | LIST | HTTP | Keys | HTTP/key | Background MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 5 | 120 | 11,165 | 20,480 | 830 | 24.7 | 122.7 |
+| Adaptive | 5 | 120 | 4,763 | 20,190 | 1,142 | 17.7 | 217.7 |
+| Adaptive + suite | 5 | 300 | 9,300 | 37,061 | 1,747 | 21.2 | 135.6 |
+| Adaptive + suite | 30 | 300 | 7,029 | 22,169 | 1,289 | 17.2 | 181.8 |
+| Previous | 5 | 300 | 21,148 | 31,875 | 1,390 | 22.9 | 57.9 |
+| Adaptive | 5 | 300 | 10,798 | 43,944 | 2,521 | 17.4 | 159.1 |
+| Previous | 30 | 300 | 15,885 | 23,970 | 1,035 | 23.2 | 90.0 |
+| Adaptive | 30 | 300 | 7,139 | 22,610 | 1,330 | 17.0 | 142.0 |
+
+Writers space out queue checks using observed progress. With one
+ticket ahead they poll it with HEAD and recheck the order with LIST.
+The two-minute trial used 57% fewer LIST requests. HTTP counts include HEAD
+and all other foreground requests through the drain. Keys are distinct
+and include late completions. Batches and gaps use the common window.
+
+Each run verified replay, collection and retries from a fresh writer.
+The [per-writer results](endurance.csv) include when each longest gap
+started in the five-minute adaptive runs. The other binaries predate
+that field.
+
+## Writers under sustained pressure
+
+The [pressure runner](../docs/testing.md#add-sustained-resource-pressure)
+put 32 writers, two independent readers and RustFS 1.0.6 on logical CPUs
+0 and 8. The readers continuously fetched 256 KiB objects in separate
+prefixes. Each case used a fresh bucket, 120 seconds of writes and a
+final drain. Host activity outside those CPUs was uncontrolled.
+
+| Scheduler | RTT ms | Batches | Fewest per writer | Longest gap s | Retries | HTTP | Keys | HTTP/key | Background MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 5 | 323 | 8 | 54.918 | 17 | 23,897 | 721 | 33.1 | 91.7 |
+| Original | 30 | 282 | 8 | 18.649 | 0 | 15,074 | 639 | 23.6 | 215.2 |
+| Revised | 5 | 533 | 16 | 11.679 | 0 | 23,999 | 1,150 | 20.9 | 160.6 |
+| Revised | 30 | 288 | 8 | 14.364 | 0 | 12,725 | 651 | 19.5 | 242.0 |
+
+At 5 ms the slowest writer completed twice as many batches and the
+longest gap fell by 79%. It still exceeded the 10-second target by
+1.68 seconds. At 30 ms the longest gap fell below the 15-second target.
+Both revised runs stayed below 40 requests per key and completed
+without caller retries.
+
+The original scheduler left the queue after 15 seconds. The revision
+waits while a writer advances, polls less often farther back and checks
+the order again after removing a stalled ticket. The queue is advisory.
+The original used the writer code from [`7211bfc`](https://github.com/cachix/s3wal/commit/7211bfc4d7271fe2fabc7467d5bf41df0477b61b) with the same load
+generator as the revision.
+
+Gaps and completions use the common window. Foreground HTTP requests,
+distinct keys, caller retries and background bandwidth include the drain.
+The added RTT applies only to writers. Replay, collection and retries
+from a fresh handle verified every run. See the [per-writer results](pressure.csv).
+These single observations include different amounts of background traffic.
+
+## Advisory tickets for keyed writers
+
+We tested commit [`dd1d11c`](https://github.com/cachix/s3wal/commit/dd1d11c48a10811134880d315df03928d82ee6c2) with 32 independent `MultiWriter` clients
+and loopback RustFS 1.0.6. Each run lasted 120 seconds plus a final
+drain. The [earlier isolated runs](#admission-under-contention) had
+maximum gaps of 45.4 and 42.8 seconds and used 125.4 and 96.6 HTTP
+requests per distinct key at 5 and 30 ms of added RTT.
+
+| Run | Added RTT ms | Batches | Fewest per writer | Longest gap s | HTTP requests | Keys | HTTP/key |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Concurrent | 5 | 533 | 15 | 36.381 | 34,520 | 1,149 | 30.0 |
+| Concurrent | 30 | 330 | 10 | 13.260 | 16,105 | 737 | 21.9 |
+| Isolated | 5 | 859 | 26 | 5.512 | 38,339 | 1,810 | 21.2 |
+| Isolated | 30 | 393 | 12 | 10.786 | 16,842 | 865 | 19.5 |
+
+The first pair overlapped builds and recovery tests on the same host.
+We repeated both cases after those jobs stopped, using the same binary.
+Our targets were fewer than 40 requests per key and a longest gap below
+10 seconds at 5 ms or 15 seconds at 30 ms. The concurrent 5 ms run
+missed the gap target. The queue is advisory and does not guarantee
+a maximum wait.
+
+Writers verify the occupied slot in parallel, then use an advisory ticket
+before moving the group. Once the manifest is durable, the writer releases
+the ticket while completing its receipts. The next writer checks for
+already completed keys while fetching the tail. These runs include
+the conditional GET that protects claims during online compaction.
+
+Batches and maximum gaps use the common window, including both edges.
+Requests and distinct keys include the drain. Every run checks replay,
+collects old data and retries every key. See the `tickets-concurrent`
+and `tickets-isolated` rows in the [writer measurements](keyed-admission.csv).
+
+To repeat the two isolated runs, stop other benchmarks first.
+
+```sh
+for delay in 5 30; do
+  S3WAL_SOAK_WRITERS=32 S3WAL_SOAK_SECONDS=120 S3WAL_BENCH_RTT_MS=$delay \
+    bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+    --test s3 keyed_writer_soak -- --ignored --nocapture
+done
+```
+
 ## Idempotent writes
 
 ```sh
 bash benchmarks/rustfs.sh --idempotency
 ```
 
-An active writer now uses **four requests per new key**, down from six.
+**Current request budget.** Online compaction adds a conditional
+manifest GET after each successful group of new claims. With a warm
+latency writer and no conflicts or archive misses, a fresh key now takes
+five requests. A batch of 16 fresh independent keys takes 35. A warm
+retry of a recent individual receipt still takes one GET. The historical
+comparisons below predate that generation check.
+
+In the earlier optimization, a writer went from six requests to four.
 It skips the initial receipt and manifest reads. All four conditional
 PUTs remain, covering the claim, fragment, manifest and completed receipt.
 This saves two GETs per new key. The local runs did not establish a
@@ -24,7 +242,7 @@ latency improvement.
 | Completed key, same writer | 1 | 1 | 0.86 | 0.82 | 1.16 | 1.19 |
 | Completed key, reopened writer | n/a | 2 | n/a | 1.69 | n/a | 2.81 |
 
-We compared commit `184d4f7` with the optimized writer in four pairs on
+We compared commit [`184d4f7`](https://github.com/cachix/s3wal/commit/184d4f7251ebe309798fe80c41da5b21f6bc9b85) with the optimized writer in four pairs on
 loopback RustFS 1.0.6. Each version ran first twice. Each run used a fresh
 prefix and the default latency profile. The table shows medians across
 runs, with 100 sequential samples per row after five warm-ups. The earlier
@@ -43,7 +261,7 @@ See [retry semantics](../docs/operations.md#retry-a-write-safely).
 
 ### Batching keyed writes
 
-With 16 fresh 1 KiB records, 16 sequential `append_once` calls take 64
+In this earlier test with 16 fresh 1 KiB records, 16 sequential `append_once` calls took 64
 requests. A shared key brings that down to **4**. Keeping independent
 keys takes **34** on the uncontended path. Both batch methods normally
 write one fragment. Independent keys still need two receipt PUTs each.
@@ -704,7 +922,7 @@ and verifies that no snapshot objects remain.
 
 | Per run on RustFS 1.0.6 | Snapshot PUT attempts | Objects created | Duplicate attempts |
 | --- | ---: | ---: | ---: |
-| Before (`ee033c0`) | 104 | 78 | 26 |
+| Before ([`ee033c0`](https://github.com/cachix/s3wal/commit/ee033c0cfeff58fa56dbb4d557f72f418eb3cb2d)) | 104 | 78 | 26 |
 | Promote the surviving child | 72 | 72 | 0 |
 
 We counted snapshot writes at the storage boundary in two pairs on
@@ -737,7 +955,7 @@ the final audit. Reads count GET and HEAD calls at the store boundary.
 
 | Version | Snapshot PUTs | Created | Duplicate attempts | Manifest PUTs | Reads |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Before (`276df93`) | 1,335 | 428 | 907 | 1,428 | 13,983 |
+| Before ([`276df93`](https://github.com/cachix/s3wal/commit/276df93652e9efcedf7737366192ad394b872f12)) | 1,335 | 428 | 907 | 1,428 | 13,983 |
 | Shared uploads | 610 | 440 | 170 | 1,525 | 14,216 |
 
 Duplicate attempts fell 81%. Sharing adds no read before a PUT, but
@@ -766,7 +984,7 @@ conditional manifest PUTs, including those from collection.
 
 | Version | Manifest PUTs | Conflicts | Snapshot PUTs | All PUTs | Reads |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Before (`a24a8b2`) | 1,468 | 1,005 | 1,375 | 7,370 | 14,754 |
+| Before ([`a24a8b2`](https://github.com/cachix/s3wal/commit/a24a8b2d81ff3122bd279d3b3a4e621316c94199)) | 1,468 | 1,005 | 1,375 | 7,370 | 14,754 |
 | Check ETag after a conflict | 795 | 339 | 779 | 5,921 | 12,718 |
 
 Manifest conflicts fell 66%. The workload finished faster in two pairs
@@ -792,7 +1010,7 @@ These runs show no consistent throughput improvement.
 We repeated the [competing manifest writes](#competing-manifest-writes)
 workload with a fixed delay on each HTTP attempt. To reproduce a run,
 use the same test and benchmark files for both versions and switch only
-the library under `src/` between `a24a8b2` and `66bee1b`.
+the library under `src/` between [`a24a8b2`](https://github.com/cachix/s3wal/commit/a24a8b2d81ff3122bd279d3b3a4e621316c94199) and [`66bee1b`](https://github.com/cachix/s3wal/commit/66bee1b2d609ed918169d237e31e57ca46c47d59).
 
 ```sh
 S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
@@ -835,7 +1053,7 @@ p95 rose in three pairs. Individual run medians ranged from 324 ms
 to 2.3 seconds across the two builds. These results support keeping
 the current wait when limiting conflicts is a priority.
 
-Both builds used `12a8803` and the [same independent-client workload](#network-delay-during-collection).
+Both builds used [`12a8803`](https://github.com/cachix/s3wal/commit/12a8803160bb5f8da9ccb8043ca906a3d76dec58) and the [same independent-client workload](#network-delay-during-collection).
 The delayed build waits twice the failed create duration, capped at
 50 ms. The immediate build computed the same delay and skipped only
 `tokio::time::sleep(delay).await` in `src/writer/once.rs`. Both still
@@ -871,7 +1089,7 @@ saved at 5 ms. With no added delay, the short wait finished faster in
 three pairs but took 10.4 seconds longer in the fourth. That one run
 brought aggregate throughput down by 11%.
 
-Both builds used `b072512` and the [same workload](#network-delay-during-collection).
+Both builds used [`b072512`](https://github.com/cachix/s3wal/commit/b0725128e0aa5d4d3702c17f5dfb842c84b64dfe) and the [same workload](#network-delay-during-collection).
 The current policy waits twice as long as the failed fragment PUT,
 up to 50 ms. The short policy waits for one PUT duration, up to 25 ms.
 Only the delay expression in `src/writer/once.rs` changed. Both builds
@@ -916,7 +1134,7 @@ S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
   bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_unpaced -- --nocapture
 ```
 
-The baseline (`cec3a51`, labeled `reload` in the data) rereads
+The baseline ([`cec3a51`](https://github.com/cachix/s3wal/commit/cec3a51b30796c2cb528d645b75e5058415e1684), labeled `reload` in the data) rereads
 the receipt and manifest after moving a pending key to a new slot.
 The first experiment reused the successful
 update's ETag and the manifest just checked during recovery. At 30 ms
@@ -969,7 +1187,7 @@ least one gap of 30 seconds or more. Seven writers waited at least
 a minute at 5 ms, and nine did at 30 ms.
 
 We ran the [timed soak](../docs/testing.md#soak-independent-writers)
-on RustFS 1.0.6 with the grouped retry policy from `b9bf810`. Each writer
+on RustFS 1.0.6 with the grouped retry policy from [`b9bf810`](https://github.com/cachix/s3wal/commit/b9bf8107adcdf51dc651c297098275b79806f6e1). Each writer
 had its own S3 client. All producers competed on one log for 120 seconds
 before finishing their outstanding work. Replay verified all 4,842
 distinct keys across the six logs. After collection, a fresh writer
@@ -1025,7 +1243,7 @@ gap grew from 58.1 to 61.2 seconds.
 | 30 | 32 | Backoff | 368 | 13 | 43.0 | 1.40 | 102.3 |
 
 We used the [two-minute soak](../docs/testing.md#soak-independent-writers)
-on RustFS 1.0.6. Compare `1064c37` with the same test and backoff enabled
+on RustFS 1.0.6. Compare [`1064c37`](https://github.com/cachix/s3wal/commit/1064c3734aeb3a788dc52d7bc6d0b4042a13d800) with the same test and backoff enabled
 in the library. Each row represents one run. We repeated the 5 ms
 baseline after the backoff runs because the original had much higher
 host load. The 30 ms baseline comes from the earlier sweep. Load still
@@ -1171,3 +1389,163 @@ retired keys, scanning that bucket took 4 LIST requests instead of the 11
 used by a full prefix scan. With 1,000 retired keys, increasing the batch
 size from 100 to 1,000 cut delete requests from ten to one. Total requests
 fell from 13 to 4 with 512 live fragments and from 17 to 8 with 10,000.
+
+## Incremental receipt archive
+
+For a single insertion at ten million keys, the merge replaced five
+objects and wrote six, including a split leaf. Peak process memory
+stayed under 21 MiB. The benchmark checks each sampled position and
+verifies the number of obsolete nodes equals the tree depth.
+
+| Keys | Depth | Cumulative elapsed s | Peak RSS KiB | 1,000 absent lookups ms | 100 historical lookups ms | Objects replaced / written |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 3 | 1.78 | 18,436 | 137 | 541 | 3 / 4 |
+| 1,000,000 | 4 | 20.35 | 20,480 | 237 | 2,256 | 4 / 5 |
+| 10,000,000 | 5 | 219.36 | 21,168 | 1,254 | 3,039 | 5 / 6 |
+
+One [debug build run](README.md#incremental-receipt-archive) used a
+local filesystem and ordered synthetic digests in chunks of up to
+8,192. Elapsed time includes checks at earlier sizes. Absent probes
+start with an empty writer cache. Historical probes then sample evenly
+spaced keys using the same cache. The insertion falls in the first
+full leaf. Randomly distributed groups may touch many more pages.
+RSS is the Linux process high-water mark. This isolates archive work
+and excludes network latency, persisted individual receipts, manifest
+publication and retirement. Use the RustFS test for those costs.
+
+## Receipt storage and recovery
+
+These earlier figures describe a prototype flat index. The current
+archive uses a tree and leaf filters. See the [online merge
+protocol](../docs/operations.md#compact-completed-receipts).
+
+On RustFS 1.0.6 a merge of 4,096 completed keys reduced receipt storage
+from 968,011 bytes in 4,096 objects to 621,621 bytes in two objects.
+The segment and index retained all positions and payload digests, including
+after collection in the recovery tests. A cold retry used two GETs after
+opening, and the next retry on the same writer used none. New keys can
+also incur a segment read. The original offline merge
+took 50.7 seconds on a busy local server and 25.3 seconds in a second
+run, each with 4,097 GETs, six LISTs, three PUTs and five bulk deletes. Repeated merges also read the old archive.
+
+The following estimates use **illustrative inputs** of $5 per million
+PUTs or LISTs, $0.50 per million GETs, free deletes and $0.02 per decimal
+GB-month. Substitute your own rates. Exclude transfer, version history,
+minimum object charges, opening the log, conflicts and snapshot writes.
+
+| Work per million records | Request cost |
+| --- | ---: |
+| Ordinary append, one record per fragment | $10.00 |
+| One new key per record, one record per fragment | $20.00 |
+| One key per atomic batch of 16 | $1.25 |
+| Independent keys in groups of 16 | $10.63 |
+| First merge of one million receipts, extrapolated | $0.51 |
+
+For one million unique keys, extrapolating the small run gives about
+236 MB ($0.0047/month) before and 152 MB ($0.0030/month) after merging.
+These are receipt bytes only. At 1,000,000 new keys per day, 365 days
+of merged history would take 89,112 segments plus one index, assuming
+full segments except the last. History still grows with unique keys.
+Grouping operations under one key saves more when whole-batch retries
+fit the application.
+
+The recovery benchmark interrupts one fresh `append_once`, reopens the log
+and retries the same key. Counts include failed conditional requests.
+
+| Interrupted after | Original requests | Reopen | Retry | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Receipt claim | 1 | 2 | 6 | 9 |
+| Fragment upload | 2 | 5 | 6 | 13 |
+| Manifest publication | 3 | 2 | 6 | 11 |
+| Receipt completion | 4 | 2 | 2 | 8 |
+
+## Resource measurements
+
+The isolated Linux residency sample started at 5,880 KiB RSS and reached
+16,340 KiB with 2,048 open in-memory logs. After closing them, the test
+alternated batches of ordinary and independently keyed 32 KiB records,
+collecting every 2 MiB. All eight samples from 16 to 128 MiB ingested
+reported 17,816 KiB RSS. This bounds what we observed on one allocator
+and workload. The in-memory backend also retains receipts.
+
+A separate blocked-store test held 24 replay streams on one handle.
+Only 64 fragment operations reached the backend. Dropping the streams
+freed capacity for replay from a new checkpoint.
+
+## Replay and tailing
+
+With 256 fragments on RustFS, cold replay finished in 723 ms compared
+with 2,086 ms for a serial scan. Both issued 504 GETs. Prefetch reduced
+elapsed time by overlapping fragment reads. Warm replay saved another
+247 GETs by reusing snapshot metadata.
+
+| Fragments | Serial ms | Cold ms | Warm ms | Warm seek ms | Cold GETs | Warm GETs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 81 | 38 | 24 | 17 | 13 | 9 |
+| 64 | 549 | 196 | 141 | 78 | 122 | 65 |
+| 256 | 2,086 | 723 | 501 | 274 | 504 | 257 |
+
+The [scale test](README.md#replay-and-receipt-costs) used RustFS 1.0.6
+with 5 ms injected RTT during replay. Each fragment held 16 eight-byte
+records. Snapshot thresholds of two forced deep traversal. The serial
+control loaded all descriptors and verified each fragment in sequence.
+Cold replay used a fresh reader. Warm replay reused that reader, then
+the seek started three records past halfway. All reads checked every
+returned position and payload. At 256 fragments the first record arrived
+in 79 ms cold and 14 ms warm.
+
+In an earlier trial a 64-entry cache evicted small snapshots before
+the following pass could reuse them. Raising the cap to 512 kept the
+same 4 MiB memory budget. Larger histories can still evict metadata.
+We kept fragment reads uncached so each replay verifies the stored
+bytes. Eight-byte test records give little evidence for adding a
+compression format.
+
+With the injected delay turned off, an idle tail made six conditional
+requests in two seconds. Appending and observing the next record took
+598 ms including polling delay. Polling backs off to one second. These
+are single runs on a shared host. Expect variation between runs.
+
+## Admission under contention
+
+The first sweep used the same two-minute workload as the
+[earlier backoff tests](#backoff-after-repeated-slot-losses) with
+conditional manifest reads, stale upload avoidance and a short pause
+before a displaced winner claims new keys. HTTP requests per key fell
+in all six comparisons. At 16 writers with 30 ms of added RTT, that
+meant 32.9 requests per key compared with 47.2, and 446 completed
+batches compared with 406.
+
+Progress varied at high contention. In the first sweep, the worst
+32-writer gap grew from 61.2 to 80.2 seconds at 5 ms, and from 43.0 to
+55.3 seconds at 30 ms. The host was also running builds and tests.
+We repeated both 32-writer cases separately with the final code,
+which also reuses a single-key claim and witness after displacement.
+
+| Added RTT ms | Writers | Run | Batches | Fewest per writer | Longest gap s | Writers with 30 s gaps | HTTP/key |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | first | 730 | 81 | 11.4 | 0 | 25.2 |
+| 5 | 16 | first | 572 | 22 | 18.2 | 0 | 61.4 |
+| 5 | 32 | first | 300 | 4 | 80.2 | 18 | 152.8 |
+| 30 | 8 | first | 490 | 53 | 9.3 | 0 | 15.5 |
+| 30 | 16 | first | 446 | 22 | 25.9 | 0 | 32.9 |
+| 30 | 32 | first | 313 | 6 | 55.3 | 22 | 99.1 |
+| 5 | 32 | repeat | 468 | 9 | 45.4 | 9 | 125.4 |
+| 30 | 32 | repeat | 336 | 7 | 42.8 | 12 | 96.6 |
+
+In the isolated 5 ms run, 32 writers completed 468 batches, up from
+319 in the earlier backoff run. At 30 ms they completed 336, down from
+368. Worst gaps were 45.4 and 42.8 seconds. The variation across runs
+is large enough that these numbers should guide workload-specific tests.
+
+See the [per-writer results](keyed-admission.csv). Batches count only
+completions in the common window. Requests and distinct keys include
+the final drain. Reproduce a repeat with `S3WAL_SOAK_WRITERS=32` and
+the [timed soak](../docs/testing.md#soak-independent-writers).
+
+Use a shared writer or [partition by account](../examples/partitioned.rs)
+when possible. These results do not establish bounded wait times.
+Temporary writer ownership would require a durable fencing token checked
+by every publisher and recovery path. An expired lease alone cannot stop
+a delayed upload. We kept conditional creation and cooperative orphan
+recovery and left lease-based scheduling out of the protocol.

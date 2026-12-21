@@ -181,7 +181,8 @@ Use the [timed soak](../benchmarks/results.md#sustained-keyed-writers)
 to check whether a writer stalls while peers keep appending. It runs
 8, 16 and 32 independent `MultiWriter` clients in sequence, each group
 on a fresh log. Set `S3WAL_SOAK_SECONDS` to the duration per group.
-The default is one second for the smoke test in CI.
+The default is one second for the smoke test in CI. To repeat a single
+group set `S3WAL_SOAK_WRITERS` to 8, 16 or 32.
 
 ```sh
 S3WAL_SOAK_SECONDS=120 S3WAL_BENCH_RTT_MS=5 \
@@ -195,28 +196,106 @@ start another batch until the common deadline.
 
 - `completed` counts batches acknowledged by the deadline. `gap_ms` is the
   longest interval without a completion inside the window, including
-  the start and end. A writer with no completions gets the full window.
+  the start and end. `gap_start_ms` gives the start of the first such
+  gap relative to the common start. A writer with no completions gets
+  the full window.
 - `drained` counts batches that finished late. `wait_ms` and `peers`
   give the longest batch and most peer completions during one batch,
   including late finishes. `retries` counts caller retries on contention.
 - `http` covers writes, reads, retries and writer shutdown through the
-  drain. The test removes the simulated delay before replaying the log,
+  drain. `soak_requests` splits this total into GET, LIST, deletes and
+  other requests (including PUT and HEAD). The test removes the
+  simulated delay before replaying the log,
   collecting it and verifying every receipt from a fresh writer.
 
 The watchdog allows another three minutes per group for setup, draining
 and verification. Inspect the distribution even if all checks pass.
 
+For an overnight run, `bash benchmarks/soak.sh` repeats full audited rounds
+for at least eight hours, using a fresh local RustFS server each round.
+Pass a duration in seconds to shorten the run. The script always completes
+the last round and stops on the first failure.
+
+### Add sustained resource pressure
+
+```sh
+bash benchmarks/pressure.sh
+```
+
+This Linux runner requires `taskset` and two available CPUs. It confines
+the clients and a disposable RustFS process to the same pair of logical
+CPUs. Two more clients continuously fetch separate 256 KiB objects until
+the 32 writers finish draining. The added RTT and writer HTTP counts
+exclude the background clients. Each run reports their completed reads
+and elapsed time in `soak_pressure`. Both 5 and 30 ms runs use the same
+binary and a fresh bucket. Each defaults to 120 seconds. Set
+`S3WAL_SOAK_SECONDS` to change that duration. To run five minutes at
+each latency, use
+
+```sh
+S3WAL_SOAK_SECONDS=300 bash benchmarks/pressure.sh
+```
+
+## Compare writer revisions
+
+Run **Compare writer performance** from GitHub Actions. Select the ref
+to test and enter a trusted baseline commit or tag. The manual workflow
+builds and runs both revisions on one fresh Ubuntu runner. Normal CI
+runs only the comparison script's unit tests.
+
+To run locally, use an idle Linux host with Git, Cargo, Python 3.10+,
+GNU tar and coreutils, taskset, curl, RustFS 1.0.6 and a writable
+`/dev/shm`. From the repository root, for example, run
+
+```sh
+python3 benchmarks/compare.py bench/writer-before-handoff
+```
+
+The [runner](../benchmarks/compare.py) compares the baseline against
+committed HEAD. It builds both in a temporary directory with their own
+lockfiles and the same S3 tests from HEAD. Both revisions must support
+that harness. The working tree stays untouched apart from the results
+directory. Only compare trusted code.
+
+Each trial uses the 32-writer pressure workload and a fresh RustFS bucket
+on tmpfs. For each of 5 and 30 ms of added RTT, the order is baseline,
+HEAD, HEAD, baseline. Allow 16 minutes of timed work plus compilation,
+setup, drain and audits. Use `S3WAL_SOAK_SECONDS=5` for a smoke test.
+
+The workflow saves a job summary and a `writer-comparison` artifact.
+Local results go to a new `target/comparison-*` directory by default.
+Keep `environment.json`, `runs.csv`, `summary.md` and the raw logs together.
+The summary reports the mean batch rate and the longest gap across both
+trials for each revision and RTT. The logs include individual writers.
+
+Two logical CPUs on different cores run the clients and server.
+Affinity alone cannot reserve the cores. For each trial, the runner
+subtracts child process CPU time from busy time on those CPUs, adds
+busy time on their sibling threads and divides by the two CPUs' elapsed
+capacity. The estimate includes setup and audit. It can exceed 100%
+because work on sibling threads also counts against the two selected
+CPUs. The CSV records each component in seconds. If any trial exceeds
+10%, the comparison exits unsuccessfully and marks the results
+inconclusive. Keep those logs and repeat on a quieter host. The check
+cannot detect every source of interference, including thermal throttling
+or contention for memory bandwidth.
+
 ## Run the S3 suite on RustFS
 
 Put `rustfs` on PATH. The runner also needs Bash, Python 3 and curl with
-`--aws-sigv4` support. This command includes all six crash tests and
+`--aws-sigv4` support. This command includes the process and server crash tests and
 discards the local bucket when it finishes.
 
 ```sh
 bash benchmarks/rustfs.sh cargo test --locked --test s3 -- --include-ignored
 ```
 
-Cargo skips the crash tests by default. The writer crash test uses a
+Cargo skips the crash tests by default. The compaction test terminates a
+child after each successful segment, index, manifest and deletion request,
+before the client receives its response. A fresh writer verifies positions
+before and after resuming maintenance.
+
+The writer crash test uses a
 shared bucket and stops a writer before and after fragment upload, after
 manifest publication, and after acknowledgement. It also interrupts
 orphan recovery on both sides of the conditional manifest write.

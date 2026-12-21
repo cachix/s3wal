@@ -1,0 +1,42 @@
+name: Compare writer performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Trusted baseline commit or tag to compare with the selected ref
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install RustFS 1.0.6
+        run: bash .github/install-rustfs.sh
+      - name: Compare both revisions on this runner
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: python3 benchmarks/compare.py --output target/comparison -- "$BASELINE"
+      - name: Show measurements
+        if: always() && hashFiles('target/comparison/summary.md') != ''
+        run: cat target/comparison/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Save results and raw logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: writer-comparison
+          path: target/comparison/
+          retention-days: 14
