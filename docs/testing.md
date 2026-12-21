@@ -25,6 +25,20 @@ They also corrupt copies of individual objects to test rejection. The unit
 tests compare the writer's fragment bytes and JSON manifest fields with
 the same capture.
 
+## Check the recovery model
+
+The [recovery specification](recovery.md#bounded-model) includes a finite
+state model and two negative controls. Run the model and the corresponding
+races against the real writer with the following commands.
+
+```sh
+cargo test --locked --test recovery_model -- --nocapture
+cargo test --locked --test s3 -- archived_key_cannot_claim_a_free_tail recreated_fragment_with_matching_setsum_cannot_displace_a_key
+```
+
+The second command uses the in-memory store by default. Prefix it with
+`bash benchmarks/rustfs.sh` to exercise the same cases against RustFS.
+
 ## Reproduce a simulated failure
 
 ```sh

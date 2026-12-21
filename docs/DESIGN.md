@@ -6,6 +6,9 @@ manifest update publishes those bytes at the next record position.
 This division lets another writer finish an interrupted append using
 only the objects in the log prefix.
 
+The [recovery specification](recovery.md) defines the safety properties,
+store assumptions and caller obligations, with a bounded executable model.
+
 The examples below continue the [README](../README.md#storage-layout).
 Fragment 9 covers positions 81 through 90, fragment 10 covers 91 through
 93, and two writers want to append at 94.

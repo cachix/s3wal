@@ -20,6 +20,7 @@ use crate::gc_recovery::{open, replay, PREFIX};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
+    BeforeClaim,
     Claimed,
     Updated,
     Published,
@@ -113,6 +114,9 @@ impl ObjectStore for Gate {
             self.pause(At::BeforeCreate).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
+        if create && path.as_ref().contains("/idempotency/v1/") {
+            self.pause(At::BeforeClaim).await;
+        }
         if !create && path.as_ref().contains("/idempotency/") {
             self.pause(At::BeforeReceiptUpdate).await;
         }
@@ -350,6 +354,58 @@ async fn collection_after_fragment_read() {
     for complete in [false, true] {
         race(At::FragmentRead, complete, 4).await;
     }
+}
+
+#[tokio::test]
+async fn recreated_fragment_with_matching_setsum_cannot_displace_a_key() {
+    let (gate, store, peer) = setup().await;
+    let client = open(&store, "retry").await;
+    let reader = peer.reader(Default::default()).await.unwrap();
+    let fragments = reader.scan(pos(2), s3wal::Limits::UNLIMITED).await.unwrap();
+    let original = &fragments[0];
+    let (_, rows, _, timestamp) = reader.read_records(original).await.unwrap();
+    let retry = gate
+        .hold(At::BeforeFragment, client.append_once("b", vec![7]))
+        .await;
+    collect(&peer, 4).await;
+
+    // A delayed PUT has the same logical records but a different upload ID.
+    // Trusting this object as the winner would move b to the free tail.
+    let (_, sum, _) = s3wal::upload_fragment(
+        &store,
+        PREFIX,
+        original.seq_no,
+        original.start,
+        rows.into_iter().map(|(_, data)| data).collect(),
+        None,
+        timestamp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sum, original.setsum);
+    gate.resume.notify_one();
+    assert!(matches!(retry.await, Err(s3wal::Error::IdempotencyExpired)));
+    assert_eq!(peer.append(vec![5]).await.unwrap(), pos(5));
+    assert_eq!(replay(&store, 4).await, [4, 5]);
+}
+
+#[tokio::test]
+async fn archived_key_cannot_claim_a_free_tail() {
+    let (gate, store) = network();
+    let peer = open(&store, "original").await;
+    assert_eq!(peer.append_once("paid", vec![7]).await.unwrap(), pos(1));
+    let client = open(&store, "retry").await;
+    // The retry already knows position 2 is available. Only the archive
+    // check after receipt creation can tell it that this key is complete.
+    let retry = gate
+        .hold(At::BeforeClaim, client.append_once("paid", vec![7]))
+        .await;
+    assert_eq!(s3wal::compact_receipts(&store, PREFIX).await.unwrap(), 1);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(1));
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append(vec![8]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [7, 8]);
 }
 
 #[tokio::test]
