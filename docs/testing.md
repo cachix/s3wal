@@ -429,7 +429,29 @@ collector to recover an unpublished fragment and append new records.
 The test verifies replay, the retention boundary and physical deletion
 after each round and one final restart.
 
-To run all five server crash tests, put `rustfs` and `curl` on PATH and run
+The maintenance test stops a collector, a receipt compactor and RustFS
+together. It runs each of the three collection stages against each of
+the four compaction stages, for 12 cases.
+
+| Job | Stop after RustFS accepts |
+| --- | --- |
+| Collection | Saving the plan, publishing the retention boundary or deleting retired fragments |
+| Compaction | Storing the archive page and root, publishing the root, deleting the previous generation or deleting individual receipts |
+
+The compactor prepares its proposal first. When collection publishes a
+new boundary before compaction publishes its root, the test requires
+RustFS to reject the stale manifest update. Both processes die while
+the HTTP clients hold successful responses. After restarting RustFS,
+the test inspects the saved plan, manifest, replay and remaining objects
+and retries every key before resuming either job. It then completes
+maintenance, runs archive cleanup twice and retries all keys again
+against the surviving archive.
+
+```sh
+cargo test --locked --test s3 collection_and_compaction_crash_together -- --ignored --nocapture
+```
+
+To run all six server crash tests, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 rustfs_restart -- --ignored

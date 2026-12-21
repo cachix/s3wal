@@ -21,6 +21,8 @@ use crate::common::assert_numbered_replay;
 mod collection;
 mod concurrent;
 mod keyed;
+mod maintenance;
+mod process;
 mod receipts;
 
 const ACCESS: &str = "s3wal-local";
