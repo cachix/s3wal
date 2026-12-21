@@ -3,6 +3,9 @@
 
 pub(super) mod archive;
 mod batch;
+pub(super) mod turn;
+use turn::Turn;
+
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -18,6 +21,26 @@ use crate::{
     now_micros, prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
+
+#[derive(Clone, Default)]
+pub(super) struct Admission {
+    busy: u8,
+    after: Option<Instant>,
+    delay: Duration,
+}
+
+impl Admission {
+    // A winner yields only before its *next* claim. Time spent committing
+    // receipts, serving retries or doing application work counts toward it.
+    fn finish(&mut self, elapsed: Duration, displaced: bool) {
+        self.delay = if displaced {
+            (elapsed / 2).min(Duration::from_secs(2))
+        } else {
+            self.delay / 2
+        };
+        self.after = Some(Instant::now() + self.delay);
+    }
+}
 
 enum Publication {
     Published(ManifestAndWitness),
@@ -217,13 +240,17 @@ impl S3LogWriter {
         records: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
         let _guard = self.keyed.gate.lock().await;
-        self.append_many_once_inner(key, records).await
+        let mut turn = Turn::standalone();
+        let result = self.append_many_once_inner(key, records, &mut turn).await;
+        turn.release(self).await;
+        result
     }
 
     pub(super) async fn append_many_once_inner(
         &self,
         key: &str,
         records: Vec<Vec<u8>>,
+        turn: &mut Turn,
     ) -> Result<LogPosition, Error> {
         if key.is_empty() {
             return Err(Error::EmptyIdempotencyKey);
@@ -243,10 +270,11 @@ impl S3LogWriter {
         let read_first = self.inner.lock().unwrap().touch_recent(&key_hash);
 
         let mut claim = None;
+        let started = Instant::now();
         let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
-            match self.try_claim(&path, &payload, records.len()).await {
+            match self.try_claim(&path, &payload, records.len(), turn).await {
                 // A completed key remains readable even at the end of the log.
                 Err(Error::LogFull) => missing = Error::LogFull,
                 result => claim = result?,
@@ -290,6 +318,7 @@ impl S3LogWriter {
                 }
                 (publisher, receipt, tag)
             };
+            turn.join(self, moves).await;
             let view = publisher.latest();
             let manifest = &view.manifest;
             let slot = receipt.slot;
@@ -368,14 +397,33 @@ impl S3LogWriter {
                 }
             };
             self.observe_keyed_publication(published);
+            self.finish_claim(started, moves);
             receipt.member = None;
             receipt.committed = true;
-            if receipt.save(storage, &path, tag.update()).await?.is_some() {
+            let commit = receipt.save(storage, &path, tag.update());
+            if turn.finish_single(self, commit).await?.is_some() {
                 self.remember_key(key_hash);
                 return Ok(receipt.position);
             }
         }
         Err(Error::LogContentionFailure)
+    }
+
+    fn finish_claim(&self, started: Instant, moves: usize) {
+        if self.options.profile == crate::Profile::MultiWriter {
+            self.inner
+                .lock()
+                .unwrap()
+                .admission
+                .finish(started.elapsed(), moves > 0);
+        }
+    }
+
+    async fn admit_claim(&self) {
+        let after = self.inner.lock().unwrap().admission.after;
+        if let Some(after) = after.filter(|t| *t > Instant::now()) {
+            tokio::time::sleep_until(after.into()).await;
+        }
     }
 
     async fn claim_manager(&self) -> Result<ManifestManager, Error> {
@@ -398,9 +446,17 @@ impl S3LogWriter {
         path: &str,
         payload: &str,
         count: usize,
+        turn: &mut Turn,
     ) -> Result<Option<(ManifestManager, Receipt, ETag)>, Error> {
         let factory = &self.new_manifest_publisher;
-        let manager = self.claim_manager().await?;
+        let read = || async {
+            self.admit_claim().await;
+            self.claim_manager().await
+        };
+        let manager = match turn.join_with(self, 0, read).await {
+            Some(prepared) => prepared?,
+            None => read().await?,
+        };
         let receipt = Receipt::pending(payload.to_owned(), &manager.latest().manifest, count)?;
         let tag = receipt
             .save(&factory.storage, path, PutMode::Create)
@@ -608,6 +664,19 @@ impl S3LogWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_displaced_winner_builds_an_admission_delay() {
+        let mut admission = Admission::default();
+        admission.finish(Duration::from_secs(8), false);
+        assert!(admission.delay.is_zero());
+        admission.finish(Duration::from_millis(100), true);
+        assert_eq!(admission.delay, Duration::from_millis(50));
+        admission.finish(Duration::from_secs(8), true);
+        assert_eq!(admission.delay, Duration::from_secs(2));
+        admission.finish(Duration::from_secs(8), false);
+        assert_eq!(admission.delay, Duration::from_secs(1));
+    }
 
     #[test]
     fn slot_backoff_scales_with_moves_and_caps_before_sampling() {

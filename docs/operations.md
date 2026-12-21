@@ -203,6 +203,36 @@ additional move doubles the window up to 16 times the PUT duration,
 with a ceiling of 250 ms per pause. The first conflict and recovery
 of an orphan with an unchanged ETag incur no extra delay.
 
+Under contention, `MultiWriter` creates short-lived tickets under
+`admission/`. Writers use LIST to find their place in the queue.
+As they move forward, they estimate how long a turn takes and space
+out checks based on the number of tickets ahead. A writer with just
+one ticket ahead polls that ticket with HEAD, then checks the order
+again with LIST before advancing or clearing a stalled ticket.
+
+When HEAD reports that the ticket is gone, the waiting writer can
+fetch the manifest and check receipts during that final LIST. If an
+older ticket appears, the writer discards those reads and waits.
+Claims, fragment creation and manifest publication still follow the
+queue check. After publication, a standalone keyed write releases its
+ticket while saving the final receipt. It waits for both operations
+before acknowledging the caller. A retry can finish the same receipt.
+
+Tickets are advisory. A failed request, abandoned ticket, clock skew
+or an unusually slow writer can reduce fairness. Writers can skip the
+queue after 15 seconds without improving their position or after
+60 seconds overall. They can remove an unchanged head after two
+seconds, then check which ticket is next.
+A cancelled caller may leave a ticket until further contention or log
+destruction. Fragment creation and manifest ETags still decide ownership.
+
+Outside the queue, a displaced winner gives peers half the
+time spent on that claim, capped at two seconds, before the next new claim.
+The interval halves after an uncontended publication. Time spent finishing
+receipts or serving recent retries counts toward it. A completed key that
+proves a proposed batch slot has already been published also saves a
+failed upload.
+
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
 Before compaction, the stored receipt always determines the result. A recent completed key

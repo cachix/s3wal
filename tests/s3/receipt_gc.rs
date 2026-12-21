@@ -8,13 +8,13 @@ use std::{
     },
 };
 
-use futures::stream::BoxStream;
+use futures::{stream::BoxStream, StreamExt};
 use object_store::{path::Path, *};
 use s3wal::{
     prefixed_fragment_path, FragmentSeqNo, LogPosition, ManifestManager, ManifestPublisher,
     S3LogWriter, Snapshot, Storage,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 
 use crate::gc_recovery::{open, replay, PREFIX};
 
@@ -27,6 +27,8 @@ enum At {
     BeforeSnapshot,
     BeforeSnapshotPut,
     BeforeManifest,
+    BeforeReceiptUpdate,
+    BeforeTicketHead,
     BeforeCreate,
     BeforeFragment,
     FragmentRead,
@@ -46,6 +48,7 @@ pub(super) struct Gate {
     snapshot_creates: AtomicUsize,
     paused: Notify,
     resume: Notify,
+    handoff: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Gate {
@@ -110,6 +113,9 @@ impl ObjectStore for Gate {
             self.pause(At::BeforeCreate).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
+        if !create && path.as_ref().contains("/idempotency/") {
+            self.pause(At::BeforeReceiptUpdate).await;
+        }
         if path.as_ref().contains("/snapshot/") {
             self.snapshot_puts.fetch_add(1, Ordering::Relaxed);
             self.pause(At::BeforeSnapshotPut).await;
@@ -146,6 +152,16 @@ impl ObjectStore for Gate {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let key = path.as_ref();
+        if key.contains("/admission/") && opts.head {
+            self.pause(At::BeforeTicketHead).await;
+        }
+        if key.ends_with("/manifest/MANIFEST") {
+            let handoff = self.handoff.lock().unwrap().clone();
+            if let Some(barrier) = handoff {
+                barrier.wait().await;
+                self.handoff.lock().unwrap().take();
+            }
+        }
         if key.ends_with("/gc/GARBAGE") || key.ends_with("/manifest/MANIFEST") {
             self.maintenance_reads.fetch_add(1, Ordering::Relaxed);
         }
@@ -177,7 +193,18 @@ impl ObjectStore for Gate {
         self.disk.delete_stream(paths)
     }
     fn list(&self, path: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.disk.list(path)
+        let entries = self.disk.list(path);
+        if path.is_some_and(|p| p.as_ref().ends_with("/admission")) {
+            if let Some(barrier) = self.handoff.lock().unwrap().clone() {
+                return futures::stream::once(async move {
+                    barrier.wait().await;
+                    entries
+                })
+                .flatten()
+                .boxed();
+            }
+        }
+        entries
     }
     async fn list_with_delimiter(&self, path: Option<&Path>) -> Result<ListResult> {
         self.disk.list_with_delimiter(path).await
@@ -225,6 +252,7 @@ pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) 
         snapshot_creates: AtomicUsize::new(0),
         paused: Notify::new(),
         resume: Notify::new(),
+        handoff: Mutex::new(None),
     });
     let store = Arc::new(Storage::new(gate.clone()));
     (gate, store)
@@ -873,6 +901,71 @@ async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
     assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
     assert_eq!(peer.append_once("owner", vec![1]).await.unwrap(), pos(1));
     assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+async fn queued_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store, owner, peer) = competing_writers().await;
+    // Lose the first slot to put the independent writer into the queue.
+    let first = gate
+        .hold(At::Claimed, peer.append_once("first", vec![2]))
+        .await;
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    assert_eq!(first.await.unwrap(), pos(2));
+    (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn final_ticket_list_overlaps_the_manifest_read() {
+    let (gate, store, _owner, peer) = queued_writers().await;
+    let predecessor = format!("{PREFIX}/admission/{:048x}", 0);
+    store
+        .put_bytes(&predecessor, vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let waiting = gate
+        .hold(
+            At::BeforeTicketHead,
+            peer.append_keyed(vec![("a", vec![3]), ("b", vec![4])]),
+        )
+        .await;
+    store.delete(&predecessor).await.unwrap();
+
+    // Neither request can complete before the other starts.
+    *gate.handoff.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+    gate.resume.notify_one();
+    let positions = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("serialized LIST and manifest GET")
+        .unwrap();
+    assert!(gate.handoff.lock().unwrap().is_none());
+    assert_eq!(positions, [pos(3), pos(4)]);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn released_ticket_allows_a_peer_to_finish_the_receipt() {
+    let (gate, store, owner, peer) = queued_writers().await;
+    let queue = format!("{PREFIX}/admission");
+    let publishing = gate
+        .hold(At::BeforeManifest, peer.append_once("last", vec![3]))
+        .await;
+    assert_eq!(store.list_prefix(&queue).await.unwrap().len(), 1);
+    gate.resume.notify_one();
+    let mut committing = gate.hold(At::BeforeReceiptUpdate, publishing).await;
+    // Drive the real DELETE even while the receipt PUT is paused.
+    tokio::select! {
+        result = &mut committing => panic!("acknowledged before receipt update: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !store.list_prefix(&queue).await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }) => result.expect("ticket held during receipt update"),
+    }
+    assert_eq!(owner.append_once("last", vec![3]).await.unwrap(), pos(3));
+    gate.resume.notify_one();
+    assert_eq!(committing.await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
 }
 
 #[tokio::test]

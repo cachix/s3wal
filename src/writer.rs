@@ -1,7 +1,7 @@
 mod coalesce;
 mod once;
-pub(crate) use once::archive::valid_hash;
 pub use once::archive::{cleanup_receipt_archive, compact_receipts};
+pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -45,6 +45,7 @@ pub struct EpochWriter<
     // These hashes only decide whether to try GET or conditional PUT first.
     recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
+    admission: once::Admission,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
@@ -58,6 +59,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             closed: false,
             recent_keys: Default::default(),
             writer: None,
+            admission: Default::default(),
             pending: None,
         }
     }
