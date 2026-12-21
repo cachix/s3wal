@@ -7,6 +7,7 @@ mod continuous;
 mod crash_recovery;
 mod gc_recovery;
 mod mocks;
+mod pins;
 mod randomized;
 mod receipt_gc;
 mod requests;

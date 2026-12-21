@@ -713,6 +713,10 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         Ok(staging.stable.clone())
     }
 
+    async fn next_fragment_start(&self) -> Result<LogPosition, Error> {
+        Ok(self.staging.lock().unwrap().next_log_position)
+    }
+
     /// Assign a timestamp to a record.
     fn assign_timestamp(&self, record_count: usize) -> Option<(FragmentSeqNo, LogPosition)> {
         self.assign_timestamp_if(record_count, None).ok()

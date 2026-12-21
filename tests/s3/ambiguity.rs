@@ -346,15 +346,16 @@ async fn retryable_hook_failure_after_upload_cannot_replay_the_append() {
 #[tokio::test]
 async fn cancelled_stale_append_cannot_leave_a_hole() {
     let store = Arc::new(InMemory::new());
-    let writer = open_or_initialize(store.clone(), "test", "writer")
-        .await
-        .unwrap();
-    let pin = writer.acquire_fragment_pin(1).await.unwrap();
+    // Throughput yields after enqueue, so cancellation leaves the stale
+    // request for the flusher. A pin now rejects conflicting starts up front.
+    let writer =
+        s3wal::open_with_profile(store.clone(), "test", "writer", s3wal::Profile::Throughput)
+            .await
+            .unwrap();
     let stale = AppendOptions::default().with_required_fragment_start(LogPosition::from_offset(42));
     let mut pending = Box::pin(writer.append_with_options(vec![42], Some(stale)));
     assert!(futures::poll!(&mut pending).is_pending());
     drop(pending);
-    drop(pin);
     // Wait until the cancelled request has left the queue. An oversized
     // reservation is only granted when the generation is empty.
     let ready = tokio::time::timeout(

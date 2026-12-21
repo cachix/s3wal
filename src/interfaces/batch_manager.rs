@@ -70,6 +70,7 @@ struct ManagerState {
     window: Option<BatchWindow>,
     pin_generation: u64,
     fragment_pins: usize,
+    pinned_start: Option<LogPosition>,
     pinned_bytes: usize,
     queued_bytes: usize,
     enqueued: Vec<AppendWork>,
@@ -136,8 +137,10 @@ impl ManagerState {
     }
 
     fn can_reserve(&self, byte_count: usize, batch_size_bytes: usize) -> bool {
-        let occupied_bytes = self.occupied_bytes();
-        occupied_bytes == 0 || occupied_bytes.saturating_add(byte_count) < batch_size_bytes
+        // Only a lone request can exceed the target. An empty record or
+        // a zero-byte pin still needs a place in this fragment.
+        (self.enqueued.is_empty() && self.fragment_pins == 0)
+            || self.occupied_bytes().saturating_add(byte_count) < batch_size_bytes
     }
 }
 
@@ -167,13 +170,36 @@ pub struct FragmentPin {
 }
 
 impl FragmentPin {
+    pub(crate) fn bind_start(&self, start: LogPosition) -> Result<(), Error> {
+        let coordination = self
+            .coordination
+            .as_ref()
+            .ok_or(Error::LogContentionRetry)?;
+        let mut state = coordination.state.lock().unwrap();
+        if state.tearing_down {
+            return Err(Error::LogContentionRetry);
+        }
+        // A pin can join only a queue that fits in one fragment at this start.
+        if state.pinned_start.is_some_and(|s| s != start)
+            || state
+                .enqueued
+                .iter()
+                .filter_map(AppendWork::required_fragment_start)
+                .any(|s| s != start)
+        {
+            return Err(Error::Backoff);
+        }
+        state.pinned_start = Some(start);
+        Ok(())
+    }
+
     fn belongs_to(&self, coordination: &Arc<BatchCoordination>) -> bool {
         self.coordination
             .as_ref()
             .is_some_and(|pinned| Arc::ptr_eq(pinned, coordination))
     }
 
-    fn reserves(&self, byte_count: usize) -> bool {
+    pub(crate) fn reserves(&self, byte_count: usize) -> bool {
         byte_count <= self.reserved_bytes
     }
 
@@ -244,6 +270,9 @@ impl Drop for FragmentPin {
 fn release_pin_from_state(state: &mut ManagerState, reserved_bytes: usize) {
     // Saturating so that a stale release on the defensive paths above cannot corrupt the counts.
     state.fragment_pins = state.fragment_pins.saturating_sub(1);
+    if state.fragment_pins == 0 {
+        state.pinned_start = None;
+    }
     state.pinned_bytes = state.pinned_bytes.saturating_sub(reserved_bytes);
 }
 
@@ -342,6 +371,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
                     window: None,
                     pin_generation: 0,
                     fragment_pins: 0,
+                    pinned_start: None,
                     pinned_bytes: 0,
                     queued_bytes: 0,
                     enqueued: Vec::new(),
@@ -423,7 +453,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     }
 
     /// Enqueue work to be published.
-    async fn push_work(&self, work: AppendWork, pin: Option<FragmentPin>) {
+    async fn push_work(&self, mut work: AppendWork, pin: Option<FragmentPin>) {
         let bytes = retained_bytes(&work);
         let is_pinned = pin.is_some();
         if pin.as_ref().is_some_and(|pin| {
@@ -435,6 +465,9 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
 
         // SAFETY(rescrv): Mutex poisoning.
         let mut state = self.coordination.state.lock().unwrap();
+        // Consuming the final pin clears the constraint for future admissions.
+        // Carry it on each pinned request through assignment, even after release.
+        let pinned_start = state.pinned_start;
         if let Some(pin) = pin {
             let consumed = pin.consume(&self.coordination, &mut state);
             // The reservation may be larger than the submitted work, or the
@@ -446,14 +479,18 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                 return;
             }
         }
+        let conflicting_start = pinned_start
+            .zip(work.required_fragment_start())
+            .is_some_and(|(start, required)| start != required);
         if state.tearing_down {
             let _ = work.tx.send(Err(Error::LogContentionRetry));
             self.coordination.writable.notify_one();
         } else if state.backoff
+            || conflicting_start
             // Preserve reservations and let a single oversized append
             // make progress when the queue drains.
-            || (!is_pinned && !state.enqueued.is_empty() &&
-                (state.enqueued.len()>=QUEUE_LIMIT || state.queued_bytes.saturating_add(bytes)>QUEUE_BYTES))
+            || (!is_pinned && !state.enqueued.is_empty()
+                && (state.enqueued.len() >= QUEUE_LIMIT || state.queued_bytes.saturating_add(bytes) > QUEUE_BYTES))
             || (!is_pinned
                 && state.fragment_pins > 0
                 && !state.can_reserve(
@@ -465,6 +502,9 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             let _ = work.tx.send(Err(Error::Backoff));
             self.coordination.writable.notify_one();
         } else {
+            if let (true, Some(start)) = (is_pinned, pinned_start) {
+                work.options.get_or_insert_default().required_fragment_start = Some(start);
+            }
             if let Some(admission_predicate) = work
                 .options
                 .as_ref()
@@ -1560,6 +1600,38 @@ mod tests {
         state.finish_write(&batch.options);
         assert_eq!(state.in_flight_appends, 0);
         assert_eq!(state.next_write, before);
+    }
+
+    #[tokio::test]
+    async fn pin_cannot_join_an_incompatible_queue() {
+        let batch = immediate_s3_batch_manager();
+        let _queued = enqueue_s3_with_required_start(&batch, "first", Some(10)).await;
+        let pin = batch.acquire_fragment_pin(1).await.unwrap();
+        assert!(matches!(
+            pin.bind_start(LogPosition::from_offset(11)),
+            Err(Error::Backoff)
+        ));
+        drop(pin);
+        let pin = batch.acquire_fragment_pin(1).await.unwrap();
+        pin.bind_start(LogPosition::from_offset(10)).unwrap();
+        drop(pin);
+        assert!(batch
+            .coordination
+            .state
+            .lock()
+            .unwrap()
+            .pinned_start
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn zero_byte_pin_still_reserves_space_in_the_generation() {
+        let batch = immediate_s3_batch_manager();
+        let pin = batch.acquire_fragment_pin(0).await.unwrap();
+        let mut oversized = Box::pin(batch.acquire_fragment_pin(usize::MAX));
+        assert!(futures::poll!(&mut oversized).is_pending());
+        drop(pin);
+        drop(oversized.await.unwrap());
     }
 
     #[tokio::test]
