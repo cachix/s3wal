@@ -25,6 +25,7 @@ enum At {
     Updated,
     Published,
     ReceiptRead,
+    ReceiptConflict,
     BeforeSnapshot,
     BeforeSnapshotPut,
     BeforeManifest,
@@ -134,13 +135,15 @@ impl ObjectStore for Gate {
             return Ok(result);
         }
         let result = self.disk.put_opts(path, data, opts).await;
-        if path.as_ref().ends_with("/MANIFEST")
-            && matches!(
-                &result,
-                Err(Error::Precondition { .. } | Error::AlreadyExists { .. })
-            )
-        {
-            self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            &result,
+            Err(Error::Precondition { .. } | Error::AlreadyExists { .. })
+        ) {
+            if path.as_ref().ends_with("/MANIFEST") {
+                self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
+            } else if !create && path.as_ref().contains("/idempotency/v1/") {
+                self.pause(At::ReceiptConflict).await;
+            }
         }
         let result = result?;
         if path.as_ref().contains("/idempotency/") {
@@ -859,6 +862,104 @@ async fn losing_one_member_update_prevents_the_entire_batch_upload() {
     gate.resume.notify_one();
     assert_eq!(batch.await.unwrap(), [pos(3), pos(2)]);
     assert_eq!(replay(&store, 1).await, [0, 2, 1]);
+}
+
+#[tokio::test]
+async fn partial_move_with_a_free_slot_requires_individual_recovery() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let entries = vec![("a", vec![7]), ("b", vec![7])];
+    let batch = gate
+        .hold(At::BeforeCreate, peer.append_keyed(entries))
+        .await;
+    assert_eq!(owner.append(vec![7]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    let batch = gate.hold(At::FragmentRead, batch).await;
+
+    // A standalone retry moves a to slot 2 without a group ID, then
+    // crashes before uploading. The group can move only b. Both receipts
+    // now name the same free slot, but only b belongs to the new group.
+    drop(
+        gate.hold(At::BeforeCreate, owner.append_once("a", vec![7]))
+            .await,
+    );
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(2), pos(3)]);
+    let audit = open(&store, "audit").await;
+    let reader = audit.reader(Default::default()).await.unwrap();
+    let fragments = reader.scan(pos(2), s3wal::Limits::UNLIMITED).await.unwrap();
+    assert_eq!(fragments.len(), 2);
+    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(3));
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(audit.append(vec![4]).await.unwrap(), pos(4));
+    assert_eq!(replay(&store, 1).await, [7, 7, 7, 4]);
+}
+
+#[tokio::test]
+async fn stale_member_index_cannot_complete_an_identical_neighbor() {
+    let (gate, store) = network();
+    let seed = open(&store, "seed").await;
+    assert_eq!(seed.append_once("old", vec![7]).await.unwrap(), pos(1));
+    let writer = open(&store, "batch").await;
+    let peer = open(&store, "retry").await;
+
+    // Removing "old" shifts "a" from index 1 to 0 and "b" from 2 to 1.
+    // Hold a retry with the provisional receipt.
+    let entries = vec![("old", vec![7]), ("a", vec![7]), ("b", vec![7])];
+    let batch = gate
+        .hold(At::BeforeReceiptUpdate, writer.append_keyed(entries))
+        .await;
+    let retry = gate
+        .hold(At::ReceiptRead, peer.append_once("a", vec![7]))
+        .await;
+    gate.resume.notify_one();
+    // Crash the batch writer after publication. Both records have the
+    // expected payload, so only the receipt ETag rejects the stale index.
+    drop(gate.hold(At::Published, batch).await);
+    gate.resume.notify_one();
+    let retry = gate.hold(At::ReceiptConflict, retry).await;
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(2));
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(3));
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(audit.append(vec![4]).await.unwrap(), pos(4));
+    assert_eq!(replay(&store, 1).await, [7, 7, 7, 4]);
+}
+
+#[tokio::test]
+async fn half_completed_batch_survives_compaction_and_collection() {
+    let (gate, store) = network();
+    let writer = open(&store, "batch").await;
+    let batch = gate
+        .hold(
+            At::Published,
+            writer.append_keyed(vec![("a", vec![7]), ("b", vec![7])]),
+        )
+        .await;
+    let peer = open(&store, "retry").await;
+    assert_eq!(peer.append_once("b", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(s3wal::compact_receipts(&store, PREFIX).await.unwrap(), 1);
+    collect(&peer, 3).await;
+    assert_eq!(peer.append_once("b", vec![7]).await.unwrap(), pos(2));
+    assert!(matches!(
+        peer.append_once("a", vec![7]).await,
+        Err(s3wal::Error::IdempotencyExpired)
+    ));
+
+    // The original writer still has proof of publication. It can complete
+    // a and must follow b into the archive after losing its receipt update.
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(1), pos(2)]);
+    let audit = open(&store, "audit").await;
+    assert_eq!(
+        audit
+            .append_keyed(vec![("b", vec![7]), ("a", vec![7])])
+            .await
+            .unwrap(),
+        [pos(2), pos(1)]
+    );
+    assert_eq!(audit.append(vec![3]).await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 3).await, [3]);
 }
 
 #[tokio::test]

@@ -27,17 +27,20 @@ the same capture.
 
 ## Check the recovery model
 
-The [recovery specification](recovery.md#bounded-model) includes a finite
-state model and two negative controls. Run the model and the corresponding
-races against the real writer with the following commands.
+The [recovery specification](recovery.md#bounded-model) covers a single
+key and a pair of independently retryable keys. Each model enumerates its
+reachable states. Five negative controls require counterexamples when
+individual checks are disabled in the models.
 
 ```sh
 cargo test --locked --test recovery_model -- --nocapture
-cargo test --locked --test s3 -- archived_key_cannot_claim_a_free_tail recreated_fragment_with_matching_setsum_cannot_displace_a_key
+cargo test --locked --test s3 receipt_gc::
 ```
 
-The second command uses the in-memory store by default. Prefix it with
-`bash benchmarks/rustfs.sh` to exercise the same cases against RustFS.
+The second command exercises the real writer, including partial moves,
+stale member indices and compaction during receipt completion. It uses
+the in-memory store by default. Prefix it with `bash benchmarks/rustfs.sh`
+to exercise the same cases against RustFS.
 
 ## Reproduce a simulated failure
 

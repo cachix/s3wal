@@ -1,6 +1,9 @@
 //! Bounded executable specification for docs/recovery.md.
 //! The simulation and S3 suites exercise the implementation. Here we enumerate
 //! interleavings of the abstract protocol, independent of the Rust scheduler.
+#[path = "recovery_model/batch.rs"]
+mod batch;
+
 use std::collections::{HashSet, VecDeque};
 
 const SLOTS: usize = 2;

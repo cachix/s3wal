@@ -8,9 +8,9 @@ which outcomes permit a retry.
 
 This specification covers appends, writer recovery, receipt compaction
 and prefix collection on an initialized S3 log. It gives safety arguments
-for the protocol and an [executable model](#bounded-model) for a subset
-of its transitions. The model checks a finite state space. It cannot
-establish correctness of the full implementation for arbitrary histories.
+for the protocol and [executable checks](#bounded-model) for two finite
+sets of transitions. These checks cannot establish correctness of the
+full implementation for arbitrary histories.
 
 ## Assumptions
 
@@ -126,18 +126,35 @@ digest. There are three separate decisions.
 
 **Why moving a claim is safe.** The previous slot already has a different
 published winner. No delayed request can displace it in `H`. The receipt
-ETag lets only one competing move or completion succeed. For a
-[shared fragment](../src/writer/once/batch.rs), recovery checks the group
-upload ID and the individual upload IDs before moving the group. It
-identifies each member by upload ID, index and payload. The writer must
-save every required member update before uploading the proposed batch.
-After a partial move, each key can recover independently.
+ETag lets only one competing move or completion succeed.
 
 [Compaction](../src/writer/once/archive.rs) publishes a new immutable
 archive through a manifest ETag update before deleting individual
 receipts. Future generations preserve existing answers. Cleanup excludes
 reachable pages and publishes a fresh root before deleting candidates.
 An uncertain root update cannot authorize cleanup.
+
+### Independently keyed batches
+
+For `append_keyed`, publishing a fragment makes all its records visible
+together. The [writer](../src/writer/once/batch.rs) updates receipts one
+key at a time or in parallel. Each conditional update can succeed or fail
+independently. A crash can leave a different subset of keys pending at
+each stage.
+
+| Stage | What a retry must respect |
+| --- | --- |
+| Claim | A pending member has an individual upload ID and a group upload ID with an index. A solo retry competes at the same slot. |
+| Correct indices | Removing already completed keys shifts later indices. Persist each correction before uploading. A retry holding a provisional index must still pass its receipt ETag check. |
+| Move | Verify that neither the group nor any individual member won the old slot. Each member must accept its new group identity and index. A failed update prevents the group upload. |
+| Complete | Resolve each key to its own record. A completed key can move into the archive while another key in the same fragment still needs publication evidence. |
+
+For example, suppose an unrelated writer wins slot 1. A solo retry moves
+`a` to slot 2 and stops before uploading. The group moves `b` to slot 2
+but loses the conditional update for `a`. Both receipts name slot 2, yet
+only `b` identifies the proposed group. If the group uploaded anyway,
+`a` could treat the published pair as an unrelated winner and move again.
+Recovering each key separately prevents that duplicate.
 
 ## Caller contract
 
@@ -159,6 +176,8 @@ fairness. Neither eventual success under sustained contention nor recovery
 of every expired receipt follows from these safety properties.
 
 ## Bounded model
+
+### Single key
 
 [The Rust model](../tests/recovery_model.rs) enumerates reachable states
 for two clients retrying one key, an ordinary competitor and two one-record
@@ -182,6 +201,42 @@ corresponding races with both checks enabled.
 | --- | --- | --- |
 | Archive after claim | A retry sees a free tail. Compaction archives the completed key and removes its receipt. A delayed claim recreates the receipt and publishes the key again. | `archived_key_cannot_claim_a_free_tail` |
 | Retention after GET | A retry selects a published slot. Collection retires it and a late PUT recreates the path. Trusting that object can move a winning claim or complete a losing one. | `recreated_fragment_with_matching_setsum_cannot_displace_a_key` |
+
+### Two independent keys
+
+The [batch model](../tests/recovery_model/batch.rs) explores a separate
+state space with three fragment slots, one group proposal at a time,
+individual retries and an unrelated writer. The two keys have identical
+payloads. A previously completed input shifts their provisional indices
+from 1 and 2 to 0 and 1. The model can pause the group between any two
+receipt updates, publish an orphan, retire a prefix and archive individual
+results.
+
+The expected position of each key comes from the history of published
+uploads, expressed as a slot and record index. Each key must appear at
+most once. Its pending receipt must still identify its winning upload,
+and completed and archived receipts must point to its exact position.
+
+The model also checks the same half-completed batch with and without a
+publisher that retained proof of publication. After collection, a fresh
+retry cannot resolve the pending member. A publisher with proof and the
+matching ETag can still finish it. The implementation test
+`half_completed_batch_survives_compaction_and_collection` exercises both
+outcomes.
+
+Three more negative controls change only the batch model.
+
+| Missing check | Counterexample | Implementation test |
+| --- | --- | --- |
+| Individual upload IDs | A member wins alone and is published again after a group move. | `displaced_batch_never_moves_a_member_that_won_alone` |
+| Every member update succeeded | A group publishes with only one matching receipt. The other member retries at a new position. | `partial_move_with_a_free_slot_requires_individual_recovery` |
+| Receipt ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |
+
+The batch model treats archival as a single transition and assumes
+conditional creation and manifest publication. It omits archive page
+updates, physical deletion, concurrent group proposals and retry timing.
+The single-key and batch checks do not enumerate all combinations of their
+respective transitions.
 
 Run the [recovery checks](testing.md#check-the-recovery-model) alongside
 the [I/O simulation](../tests/simulation.rs), [ambiguous upload tests](../tests/s3/ambiguity.rs)
