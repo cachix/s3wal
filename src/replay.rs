@@ -1,20 +1,27 @@
 //! Pull-based replay. Each stream owns its manifest witness and never spawns a task.
-use std::borrow::Borrow;
+use std::iter::Peekable;
 use std::time::Duration;
 use std::vec::IntoIter;
 
-use futures::{stream, StreamExt};
+use futures::{future::join_all, stream, StreamExt};
 
 use crate::{
     Error, Fragment, Limits, LogPosition, LogReader, ManifestAndWitness, ManifestRefresh,
     S3LogWriter,
 };
 
-/// One verified log record. Save `position + 1u64` after processing it.
+/// One verified log record. Save [Record::checkpoint] after processing it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Record {
     pub position: LogPosition,
     pub data: Vec<u8>,
+}
+
+impl Record {
+    /// The inclusive replay position to persist after processing this record.
+    pub fn checkpoint(&self) -> LogPosition {
+        LogPosition::from_offset(self.position.offset().saturating_add(1))
+    }
 }
 
 /// A fallible stream of records in increasing position order.
@@ -23,19 +30,23 @@ pub type RecordStream<'a> = stream::BoxStream<'a, Result<Record, Error>>;
 const MIN_POLL: Duration = Duration::from_millis(25);
 const MAX_POLL: Duration = Duration::from_secs(1);
 
-struct Replay<R> {
-    reader: R,
+const PREFETCH: usize = 4;
+const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+type Fetch = (Fragment, Result<Vec<(LogPosition, Vec<u8>)>, Error>);
+struct Replay {
+    reader: LogReader,
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
     previous: Option<crate::FragmentSeqNo>,
-    fragments: IntoIter<Fragment>,
+    fragments: Peekable<IntoIter<Fragment>>,
+    fetched: IntoIter<Fetch>,
     records: IntoIter<(LogPosition, Vec<u8>)>,
 }
 
-impl<R: Borrow<LogReader> + Send> Replay<R> {
+impl Replay {
     async fn advance(&mut self) -> Result<Option<Record>, Error> {
-        let reader = self.reader.borrow();
+        let reader = &self.reader;
         let mut delay = MIN_POLL;
         loop {
             for (position, data) in self.records.by_ref() {
@@ -49,7 +60,7 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 self.next += 1usize;
                 return Ok(Some(Record { position, data }));
             }
-            if let Some(fragment) = self.fragments.next() {
+            if let Some((fragment, rows)) = self.fetched.next() {
                 if !(fragment.start <= self.next && self.next < fragment.limit) {
                     return Err(Error::CorruptManifest("gap in replay".into()));
                 }
@@ -62,9 +73,40 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                         "fragment sequence gap during replay".into(),
                     ));
                 }
-                let (_, rows, _, _) = reader.read_records(&fragment).await?;
+                let rows = rows?;
                 self.previous = Some(fragment.seq_no);
                 self.records = rows.into_iter();
+                continue;
+            }
+
+            // Start the next wave only after consuming the previous one.
+            // A large fragment gets a wave of its own. No spawned tasks
+            // survive cancellation or run ahead of a stopped consumer.
+            if self.fragments.len() != 0 {
+                let mut wave = Vec::with_capacity(PREFETCH);
+                let mut budget = WINDOW_BYTES;
+                while wave.len() < PREFETCH {
+                    let Some(next) = self.fragments.peek() else {
+                        break;
+                    };
+                    if !wave.is_empty() && next.num_bytes > budget {
+                        break;
+                    }
+                    budget = budget.saturating_sub(next.num_bytes);
+                    wave.push(self.fragments.next().unwrap());
+                }
+                // Finish every GET before yielding a record. A paused consumer
+                // must never hold storage permits needed by a writer. Keep
+                // errors in order so earlier records are still delivered.
+                self.fetched = join_all(wave.into_iter().map(|fragment| async move {
+                    let rows = reader
+                        .read_records(&fragment)
+                        .await
+                        .map(|(_, rows, _, _)| rows);
+                    (fragment, rows)
+                }))
+                .await
+                .into_iter();
                 continue;
             }
 
@@ -81,6 +123,12 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
             if self.next < manifest.oldest_timestamp() {
                 return Err(Error::GarbageCollected);
             }
+            crate::metrics::lag(
+                manifest
+                    .next_write_timestamp()
+                    .offset()
+                    .saturating_sub(self.next.offset()),
+            );
             if self.next < manifest.next_write_timestamp() {
                 // Bound snapshot traversal and metadata, even on a long log.
                 let limits = Limits {
@@ -91,7 +139,8 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 self.fragments = reader
                     .scan_with_cache(manifest, self.next, limits, &mut false)
                     .await?
-                    .into_iter();
+                    .into_iter()
+                    .peekable();
                 if self.fragments.len() == 0 {
                     return Err(Error::CorruptManifest("missing replay range".into()));
                 }
@@ -101,6 +150,7 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
                 return Ok(None);
             }
             tokio::time::sleep(delay).await;
+            crate::metrics::event("tail_poll");
             match reader.refresh_manifest(view).await? {
                 ManifestRefresh::Changed(updated) => self.view = Some(*updated),
                 ManifestRefresh::Unchanged => (),
@@ -111,19 +161,20 @@ impl<R: Borrow<LogReader> + Send> Replay<R> {
     }
 }
 
-fn records<'a>(
-    reader: impl Borrow<LogReader> + Send + 'a,
+fn records(
+    reader: LogReader,
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
-) -> RecordStream<'a> {
+) -> RecordStream<'static> {
     let replay = Replay {
-        reader,
+        reader: reader.for_replay(),
         next,
         follow,
         view,
         previous: None,
-        fragments: IntoIter::default(),
+        fragments: IntoIter::default().peekable(),
+        fetched: IntoIter::default(),
         records: IntoIter::default(),
     };
     stream::try_unfold(replay, |mut state| async move {
@@ -135,12 +186,12 @@ fn records<'a>(
 impl LogReader {
     /// Replay from an inclusive position through the manifest seen on first poll.
     pub fn replay_from(&self, from: LogPosition) -> RecordStream<'_> {
-        records(self, from, false, None)
+        records(self.clone(), from, false, None)
     }
 
     /// Replay from an inclusive position, then follow new publications.
     pub fn tail_from(&self, from: LogPosition) -> RecordStream<'_> {
-        records(self, from, true, None)
+        records(self.clone(), from, true, None)
     }
 
     /// Capture the current end now and follow only subsequent records.
@@ -150,7 +201,7 @@ impl LogReader {
             .await?
             .ok_or(Error::UninitializedLog)?;
         Ok(records(
-            self,
+            self.clone(),
             view.manifest.next_write_timestamp(),
             true,
             Some(view),

@@ -1,7 +1,3 @@
-// NOTE(rescrv):  All caches align to storage.  For now, implement without caching.  Caching
-// should/could literally be a layer over storage, so add it later once correctness without caching
-// is ensured by adequate testing.
-
 use std::sync::Arc;
 
 use setsum::Setsum;
@@ -151,6 +147,7 @@ pub(crate) fn post_process_fragments(
 }
 
 /// LogReader is a reader for the log.
+#[derive(Clone)]
 pub struct LogReader<
     P: FragmentPointer = (FragmentSeqNo, LogPosition),
     FC: FragmentConsumer = s3::S3FragmentPuller,
@@ -160,6 +157,7 @@ pub struct LogReader<
     fragment_consumer: FC,
     manifest_consumer: MC,
     cache: Option<Arc<dyn SnapshotCache>>,
+    pub(crate) replay_cache: Arc<crate::snapshot_cache::RecentSnapshots>,
     _phantom_p: std::marker::PhantomData<P>,
 }
 
@@ -181,6 +179,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             fragment_consumer,
             manifest_consumer,
             cache,
+            replay_cache: Default::default(),
             _phantom_p: std::marker::PhantomData,
         }
     }
@@ -196,8 +195,18 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             fragment_consumer,
             manifest_consumer,
             cache,
+            replay_cache: Default::default(),
             _phantom_p: std::marker::PhantomData,
         })
+    }
+
+    // Only the stream clone opts in. Scrub and receipt reconciliation
+    // must detect a missing or damaged snapshot even after warm replay.
+    pub(crate) fn for_replay(mut self) -> Self {
+        if self.cache.is_none() {
+            self.with_cache(self.replay_cache.clone());
+        }
+        self
     }
 
     pub fn with_cache(&mut self, cache: Arc<dyn SnapshotCache>) {
@@ -323,10 +332,12 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
                     async move {
                         if let Some(cache) = cache {
                             if let Some(snapshot) = cache.get(s).await? {
+                                crate::metrics::event("reader_snapshot_hit");
                                 snapshot.validate_for(s)?;
                                 s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
                                 return Ok(Some(snapshot));
                             }
+                            crate::metrics::event("reader_snapshot_miss");
                             let snap = self.manifest_consumer.snapshot_load(s).await?;
                             if let Some(snap) = snap.as_ref() {
                                 cache.put(s, snap).await?;

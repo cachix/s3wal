@@ -165,14 +165,17 @@ impl S3LogWriter {
     /// and bytes returns the original position, even across writers and restarts.
     /// Different bytes return [Error::IdempotencyConflict].
     ///
-    /// Each key uses one persistent receipt and its own fragment. GC retains
+    /// Each key uses one persistent receipt. Throughput can coalesce
+    /// concurrent calls on this writer into one fragment. GC retains
     /// completed receipts. A writer that falls behind collection can claim
     /// an expired slot, even on first use of a key. [Error::IdempotencyExpired]
     /// prevents an unsafe retry. Use [crate::Profile::MultiWriter] to refresh
     /// the tail before claiming a key on a shared log. After an I/O or
     /// contention error retry with the **same key and bytes**.
     pub async fn append_once(&self, key: &str, data: Vec<u8>) -> Result<LogPosition, Error> {
-        self.append_many_once(key, vec![data]).await
+        let _timer = crate::metrics::timer("append_once");
+        let _permit = self.admit().await?;
+        self.coalesce(key, data).await
     }
 
     /// Append a nonempty ordered batch atomically under one idempotency key.
@@ -180,6 +183,25 @@ impl S3LogWriter {
     /// A one-record batch is interchangeable with [Self::append_once].
     /// Use [Self::append_keyed] if records need independent retries.
     pub async fn append_many_once(
+        &self,
+        key: &str,
+        records: Vec<Vec<u8>>,
+    ) -> Result<LogPosition, Error> {
+        let _timer = crate::metrics::timer("append_many_once");
+        let _permit = self.admit().await?;
+        self.append_serialized(key, records).await
+    }
+
+    pub(super) async fn append_serialized(
+        &self,
+        key: &str,
+        records: Vec<Vec<u8>>,
+    ) -> Result<LogPosition, Error> {
+        let _guard = self.keyed.gate.lock().await;
+        self.append_many_once_inner(key, records).await
+    }
+
+    pub(super) async fn append_many_once_inner(
         &self,
         key: &str,
         records: Vec<Vec<u8>>,

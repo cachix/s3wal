@@ -21,6 +21,7 @@ use crate::SnapshotPointer;
 use crate::ThrottleOptions;
 use crate::INTRINSIC_CURSOR;
 
+#[derive(Clone)]
 pub struct ManifestReader {
     options: LogReaderOptions,
     storage: Arc<Storage>,

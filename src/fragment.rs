@@ -53,9 +53,17 @@ pub(crate) fn encode_with_id(
         .offset()
         .checked_add(u64::from(count))
         .ok_or(Error::LogFull)?;
-    let mut buffer = Vec::with_capacity(
-        HEADER_SIZE + 4 + messages.iter().map(|m| m.as_ref().len() + 4).sum::<usize>(),
-    );
+    let length = messages.iter().try_fold(HEADER_SIZE + 4, |size, record| {
+        let n = record.as_ref().len();
+        u32::try_from(n).map_err(|_| Error::Overflow("record length".into()))?;
+        size.checked_add(4)
+            .and_then(|s| s.checked_add(n))
+            .ok_or_else(|| Error::Overflow("fragment length".into()))
+    })?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(length)
+        .map_err(|_| Error::Overflow("fragment capacity".into()))?;
     buffer.extend_from_slice(MAGIC);
     buffer.extend_from_slice(&upload_id);
     buffer.put_u64(start.offset());

@@ -18,7 +18,7 @@ The optional attributes in the low-level writer API apply to fragment uploads.
 
 Use `log.replay_from(position)` for a finite stream. It includes the
 requested position and stops at the end of the manifest fetched on the
-first poll. A fresh log starts at position 1. Save `record.position + 1u64`
+first poll. A fresh log starts at position 1. Save `record.checkpoint()`
 with the state produced by applying the record.
 
 Use `log.tail_from(position)` to resume from that checkpoint and then
@@ -29,7 +29,7 @@ response and stops polling when dropped. All three methods also work on
 the S3-backed `LogReader`.
 
 Read with `futures::TryStreamExt::try_next`. The stream checks each fragment
-against the manifest and decodes one fragment at a time. Errors end the
+against the manifest and delivers records in order. Errors end the
 stream. A start before the oldest retained position returns
 `Error::GarbageCollected`. Replay does not pin data. Keep a cursor for
 a slow consumer so collection cannot remove unread fragments.
@@ -38,6 +38,19 @@ The lower-level `scan` API returns fragments starting with the fragment that con
 requested position. `read_records` returns the whole fragment. When
 resuming in the middle of a batch, skip records before the next position
 you need. Use `Limits` to bound work on long logs.
+
+Use `s3wal::open_reader(store, prefix).await?` for replay with read-only
+credentials. It returns `Error::UninitializedLog` for a missing manifest.
+Only opening a writer can recover an unpublished upload.
+
+### Drain a shared writer
+
+`log.flush().await?` waits for previously admitted calls and detached
+uploads on this handle. `log.shutdown().await?` also stops its worker
+and rejects later appends on every shared reference. It is safe to call
+shutdown more than once. Drop or submit outstanding fragment pins before
+waiting for either barrier. Keep each append result. A barrier cannot
+resolve a cancelled request or an unknown outcome.
 
 ## Writer profiles
 
@@ -95,6 +108,42 @@ fragment lasts as long as the previous upload and publication, capped at
 acknowledgment. A batch counts as one fragment. Reopening resets the count.
 It can reduce long waits, but it does not guarantee fairness. It can cost
 more requests and reduce throughput for a lone writer.
+
+### Sharing and partitioning
+
+A writer serializes keyed publications. `Throughput` can combine concurrent
+`append_once` calls on that handle into groups of up to 16 keys and 1 MiB
+including key bytes. It admits 32 calls to the coalescing queue. Larger
+calls use the single-key path. If the task driving the upload disappears,
+waiting callers reconcile their own keys. Cancelling an operation can still
+leave a committed record.
+
+If you only need order within an account, give each shard a distinct prefix.
+The [partitioned example](../examples/partitioned.rs) routes accounts using
+SHA-256. Keep the mapping stable. A retry sent to a different prefix can
+duplicate a write. Save a separate checkpoint for each shard and coordinate
+a cutover before changing the mapping. There is no ordering across shards.
+
+### Resource limits
+
+- Each `Storage` and its clones share 64 concurrent store operations. Separate
+  calls to `open` create separate pools. The underlying SDK can retry or split
+  an operation into multiple requests.
+- A stalled ordinary writer applies `Error::Backoff` when its waiting queue
+  reaches 8,192 requests or the next request exceeds the 64 MiB buffer budget.
+  Existing pin reservations and a single large request in an empty queue
+  can exceed these bounds. Keep caller concurrency and individual record
+  sizes bounded. Waiting futures still own their inputs.
+- Replay fetches up to four fragments in order, budgeting 4 MiB of encoded
+  data per group. A larger fragment runs alone. Replay waits for the group
+  to finish before yielding its first record, so a paused consumer holds no
+  storage permits between records. Decoded rows and in-flight buffers
+  require additional memory. Dropping the stream stops prefetch.
+  Replay streams sharing a reader or writer reuse up to 512 snapshots
+  within an estimated 4 MiB per log handle. Scrub and receipt recovery
+  bypass the automatic replay cache. Fragments are verified on every read.
+  A reader does not pin data against collection. Advance the consumer cursor
+  only after saving a durable checkpoint.
 
 ### Low-level configuration
 
@@ -235,6 +284,12 @@ expired even when they shared the same fragment.
 
 ## Append outcomes
 
+Use `error.retry_advice()` on append errors. Back off for `Retry`, avoid
+resubmission for `Durable`, and inspect the operation ID for `Reconcile`.
+With keyed calls you can reconcile by resubmitting identical keys and
+payloads. For `Stop`, inspect the error before intervening. Independent
+keys may have partially succeeded in any failed batch.
+
 Use `append_with_options_outcome(record, None)` when the caller needs to
 decide whether to retry. Include a stable operation ID in each record so
 you can recognize it after a restart.
@@ -353,16 +408,13 @@ repair objects or verify receipts and cursors.
 
 ## Storage format
 
-**Use a fresh prefix for s3wal.** The current format rejects wal3 logs and
-the earlier experimental `s3wal-v1` manifests. The format version is
-independent of the crate version.
+Use a fresh prefix within one bucket for each log. The JSON root at
+`manifest/MANIFEST` wraps its fields under `s3wal-v2`.
 
-A log uses one bucket. The JSON root at `manifest/MANIFEST` wraps its fields
-under `s3wal-v2`. Each immutable `.s3wal` fragment contains a version header,
+Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed
 records and a CRC32 trailer. The overhead is 48 bytes per fragment plus four
-bytes per record. Data is uncompressed, so large repetitive batches can use
-more storage than the previous Snappy-compressed format.
+bytes per record. Data is uncompressed.
 
 The logical checksum combines one SHA-256 digest per record using Setsum
 addition. Each digest covers the big-endian 64-bit offset and timestamp

@@ -104,6 +104,16 @@ impl S3LogWriter {
         &self,
         entries: Vec<(K, Vec<u8>)>,
     ) -> Result<Vec<LogPosition>, Error> {
+        let _timer = crate::metrics::timer("append_keyed");
+        let _permit = self.admit().await?;
+        let _guard = self.keyed.gate.lock().await;
+        self.append_keyed_inner(entries).await
+    }
+
+    pub(in crate::writer) async fn append_keyed_inner<K: AsRef<str>>(
+        &self,
+        entries: Vec<(K, Vec<u8>)>,
+    ) -> Result<Vec<LogPosition>, Error> {
         if entries.is_empty() {
             return Err(Error::EmptyBatch);
         }
@@ -138,7 +148,10 @@ impl S3LogWriter {
         let mut resolved = Vec::with_capacity(unique.len());
         for ((key, data), &index) in entries.into_iter().zip(&order) {
             if index == resolved.len() {
-                resolved.push(self.append_once(key.as_ref(), data).await?);
+                resolved.push(
+                    self.append_many_once_inner(key.as_ref(), vec![data])
+                        .await?,
+                );
             }
         }
         Ok(order.into_iter().map(|i| resolved[i]).collect())
@@ -214,8 +227,10 @@ impl S3LogWriter {
                     for key in existing {
                         if positions[key.input].is_none() {
                             let (name, data) = entries[key.input];
-                            positions[key.input] =
-                                Some(self.append_once(name, data.to_vec()).await?);
+                            positions[key.input] = Some(
+                                self.append_many_once_inner(name, vec![data.to_vec()])
+                                    .await?,
+                            );
                         }
                     }
                 }

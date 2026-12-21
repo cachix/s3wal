@@ -14,8 +14,10 @@ mod cursors;
 mod destroy;
 mod fragment;
 mod gc;
+#[doc(hidden)]
 pub mod interfaces;
 mod manifest;
+mod metrics;
 mod reader;
 mod replay;
 mod snapshot_cache;
@@ -27,15 +29,23 @@ pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
 pub use gc::{Garbage, GarbageCollector};
+#[doc(hidden)]
 pub use interfaces::s3::{
     create_s3_factories, upload_fragment, ManifestManager, ManifestReader,
     S3FragmentManagerFactory, S3FragmentPuller, S3FragmentUploader, S3ManifestManagerFactory,
 };
+pub use interfaces::FragmentPin;
+#[doc(hidden)]
 pub use interfaces::{
-    AppendWork, BatchManager, FaultInjectingFragmentManagerFactory, FragmentConsumer,
-    FragmentManagerFactory, FragmentPin, FragmentPointer, FragmentPublisher, FragmentUploadFault,
-    FragmentUploadFaultInjector, FragmentUploader, ManifestConsumer, ManifestManagerFactory,
-    ManifestPublisher, ManifestWitness, FRAGMENT_UPLOAD_FAULT_LABEL,
+    AppendWork, BatchManager, FragmentConsumer, FragmentManagerFactory, FragmentPointer,
+    FragmentPublisher, FragmentUploader, ManifestConsumer, ManifestManagerFactory,
+    ManifestPublisher, ManifestWitness,
+};
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use interfaces::{
+    FaultInjectingFragmentManagerFactory, FragmentUploadFault, FragmentUploadFaultInjector,
+    FRAGMENT_UPLOAD_FAULT_LABEL,
 };
 pub use manifest::{
     unprefixed_snapshot_path, Manifest, ManifestAndWitness, ManifestBounds,
@@ -51,6 +61,23 @@ pub use writer::{now_micros, LogWriter, MarkDirty};
 /// A writer backed by one S3-compatible bucket.
 pub type S3LogWriter =
     LogWriter<(FragmentSeqNo, LogPosition), S3FragmentManagerFactory, S3ManifestManagerFactory>;
+
+/// Open a read-only handle to an existing log without initializing it or
+/// recovering orphan uploads. No write permission is needed for replay.
+pub async fn open_reader(
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+) -> Result<LogReader, Error> {
+    storage::validate_prefix(prefix)?;
+    let reader = LogReader::open_classic(
+        Default::default(),
+        Arc::new(Storage::new(store)),
+        prefix.to_owned(),
+    )
+    .await?;
+    reader.manifest().await?.ok_or(Error::UninitializedLog)?;
+    Ok(reader)
+}
 
 /// Open or create a log with the default profile and a generated writer ID.
 pub async fn open(
@@ -178,7 +205,34 @@ pub enum Error {
     UploadUnavailable,
 }
 
+/// Recommended handling of an append error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RetryAdvice {
+    /// Back off, then retry. Always preserve any idempotency keys and bytes.
+    Retry,
+    /// Publication was confirmed. Never resubmit an ordinary append.
+    Durable,
+    /// Check the log first, or retry with the exact same keys and bytes.
+    Reconcile,
+    /// Stop automatic retries and inspect the error.
+    Stop,
+}
+
 impl Error {
+    /// Classify an append failure. An independently keyed batch can make
+    /// partial progress even when the error requires operator attention.
+    pub fn retry_advice(&self) -> RetryAdvice {
+        match self {
+            Self::LogContentionRetry | Self::Backoff => RetryAdvice::Retry,
+            Self::LogContentionDurable => RetryAdvice::Durable,
+            Self::LogContentionFailure | Self::StorageError(_) | Self::Internal { .. } => {
+                RetryAdvice::Reconcile
+            }
+            _ => RetryAdvice::Stop,
+        }
+    }
+
     /// Create an internal error with file and line information.
     pub fn internal(file: impl Into<String>, line: impl Into<u32>) -> Self {
         let file = file.into();
@@ -335,7 +389,7 @@ impl LogPosition {
     pub const MAX: LogPosition = LogPosition { offset: u64::MAX };
     pub const MIN: LogPosition = LogPosition { offset: u64::MIN };
 
-    /// Create a new log position from offset and current time.
+    /// Create a position from a persisted checkpoint offset.
     pub fn from_offset(offset: u64) -> Self {
         LogPosition { offset }
     }
@@ -797,13 +851,21 @@ impl Fragment {
 
 /////////////////////////////////////////////// util ///////////////////////////////////////////////
 
+// The setsum parser indexes pairs of bytes. Reject multibyte input
+// before passing it a string that may not have those UTF-8 boundaries.
+fn parse_setsum(s: &str) -> Option<Setsum> {
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Setsum::from_hexdigest(s)
+}
+
 fn deserialize_setsum<'de, D>(deserializer: D) -> Result<Setsum, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    Setsum::from_hexdigest(&s)
-        .ok_or_else(|| serde::de::Error::custom(format!("invalid setsum: {}", s)))
+    parse_setsum(&s).ok_or_else(|| serde::de::Error::custom(format!("invalid setsum: {}", s)))
 }
 
 fn serialize_setsum<S>(setsum: &Setsum, serializer: S) -> Result<S::Ok, S::Error>

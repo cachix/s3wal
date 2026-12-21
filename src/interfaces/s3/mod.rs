@@ -182,6 +182,11 @@ async fn snapshot_load(
             None
         }
     };
+    crate::metrics::event(if cached.is_some() {
+        "snapshot_hit"
+    } else {
+        "snapshot_miss"
+    });
     let snapshot = match cached {
         Some(snapshot) => Some(snapshot),
         None => uncached_snapshot_load(throttle, storage, prefix, pointer).await?,
