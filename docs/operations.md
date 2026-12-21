@@ -78,6 +78,11 @@ pin and repeat validation. An incompatible start during pin acquisition
 or admission returns `Error::Backoff`. Rejecting an admission predicate
 leaves the other pins and queued requests intact.
 
+Recovery replaces the writer that issued the pin. Submitting an old pin
+returns `Error::LogContentionRetry` and leaves the recovered writer's queue
+intact. A collection attempt with no cursor returns `Error::NoSuchCursor`
+and leaves existing pins usable.
+
 ### Drain a shared writer
 
 `log.flush().await?` waits for previously admitted calls and detached
@@ -193,6 +198,14 @@ for trade-offs.
 `NonZeroUsize` in Rust or a positive integer in JSON. Use 1 to serialize
 cursor reads and writes. The store caps larger values at Tokio's
 `Semaphore::MAX_PERMITS`.
+
+`writer.reader(options)` applies `LogReaderOptions::throttle` to that
+reader's manifest and snapshot reads. Other readers keep their own settings.
+For example, `{"throttle":{"throughput":500,"headroom":25}}` reserves
+25 operations per second for retries. `ThrottleOptions::headroom` defaults
+to 1,500 and takes a `NonZeroUsize` in Rust or a positive integer in JSON.
+Metadata reads allow up to three retries with at most 60 seconds of
+backoff before each retry. Storage client timeouts apply separately.
 
 ## Retry a write safely
 

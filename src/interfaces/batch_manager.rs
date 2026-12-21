@@ -163,7 +163,7 @@ struct BatchCoordination {
 /// validation failures and cancelled requests to make progress without an explicit cleanup call.
 #[must_use = "dropping the pin allows its fragment generation to publish"]
 pub struct FragmentPin {
-    pub(crate) permit: Option<crate::writer::Permit>,
+    pub(crate) admission: Option<(crate::writer::Permit, u64)>,
     coordination: Option<Arc<BatchCoordination>>,
     generation: u64,
     reserved_bytes: usize,
@@ -441,7 +441,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     state.fragment_pins += 1;
                     state.pinned_bytes = state.pinned_bytes.saturating_add(reserved_bytes);
                     return Ok(FragmentPin {
-                        permit: None,
+                        admission: None,
                         coordination: Some(Arc::clone(&self.coordination)),
                         generation: state.pin_generation,
                         reserved_bytes,
@@ -690,10 +690,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         existing: Option<&ETag>,
         garbage: &crate::Garbage,
     ) -> Result<Option<ETag>, Error> {
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            options.throughput as f64,
-            options.headroom as f64,
-        );
+        let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retry_count = 0;
         loop {
             let path = Garbage::path(self.prefix());
@@ -1869,7 +1866,7 @@ mod tests {
         let options = LogWriterOptions {
             throttle_fragment: ThrottleOptions {
                 throughput: 100,
-                headroom: 1,
+                headroom: std::num::NonZeroUsize::MIN,
                 batch_size_bytes: 4,
                 batch_interval_us: 1_000_000,
             },

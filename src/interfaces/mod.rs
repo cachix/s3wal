@@ -364,6 +364,10 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait ManifestConsumer<FP: FragmentPointer>: Send + Sync + 'static {
+    /// Apply this reader's retry settings to metadata reads. Consumers
+    /// without a retry policy can use the default implementation.
+    fn set_throttle(&mut self, _throttle: ThrottleOptions) {}
+
     /// Snapshot storers and accessors
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error>;
     /// Manifest storers and accessors

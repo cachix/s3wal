@@ -68,7 +68,12 @@ impl ExponentialBackoff {
         }
     }
 
+    /// Sample a retry delay. A nonpositive reserve passed directly to
+    /// the low-level constructor disables the delay.
     pub fn next(&self) -> Duration {
+        if self.reserve_capacity <= 0.0 {
+            return Duration::ZERO;
+        }
         // Figure out the recovery window
         let elapsed = self.start.elapsed();
         // The units on throughput_ops_sec and reserve_capacity cancel out, so we simply scale
@@ -93,6 +98,17 @@ impl ExponentialBackoff {
             backoff
         }
     }
+
+    /// Metadata reads get three retries. Even a very high throughput
+    /// to headroom ratio must not put a reader to sleep indefinitely.
+    pub(crate) async fn wait_for_read_retry(&self, retries: &mut usize) -> bool {
+        if *retries >= 3 {
+            return false;
+        }
+        *retries += 1;
+        tokio::time::sleep(self.next_capped(Duration::from_secs(60))).await;
+        true
+    }
 }
 
 /////////////////////////////////////////////// tests //////////////////////////////////////////////
@@ -100,6 +116,13 @@ impl ExponentialBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_reserve_does_not_produce_an_unbounded_delay() {
+        let mut backoff = ExponentialBackoff::new(2_000.0, 0.0);
+        backoff.start -= Duration::from_secs(1);
+        assert_eq!(backoff.next(), Duration::ZERO);
+    }
 
     #[test]
     fn test_with_exponential_backoff() {

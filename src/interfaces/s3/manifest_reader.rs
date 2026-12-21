@@ -30,6 +30,11 @@ pub struct ManifestReader {
 }
 
 impl ManifestReader {
+    #[cfg(test)]
+    pub(crate) fn throttle(&self) -> ThrottleOptions {
+        self.options.throttle
+    }
+
     pub fn new(
         options: LogReaderOptions,
         storage: Arc<Storage>,
@@ -56,6 +61,10 @@ impl ManifestReader {
 
 #[async_trait::async_trait]
 impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
+    fn set_throttle(&mut self, throttle: ThrottleOptions) {
+        self.options.throttle = throttle;
+    }
+
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error> {
         super::snapshot_load(
             self.options.throttle,

@@ -212,10 +212,7 @@ async fn uncached_snapshot_load(
     prefix: &str,
     pointer: &SnapshotPointer,
 ) -> Result<Option<Snapshot>, Error> {
-    let exp_backoff = crate::backoff::ExponentialBackoff::new(
-        throttle.throughput as f64,
-        throttle.headroom as f64,
-    );
+    let exp_backoff = crate::ExponentialBackoff::from(throttle);
     let mut retries = 0;
     let path = format!("{}/{}", prefix, pointer.path_to_snapshot);
     loop {
@@ -230,12 +227,9 @@ async fn uncached_snapshot_load(
             Err(err) => match &*err {
                 StorageError::NotFound { path: _, source: _ } => return Ok(None),
                 _ => {
-                    let backoff = exp_backoff.next();
-                    tokio::time::sleep(backoff).await;
-                    if retries >= 3 {
+                    if !exp_backoff.wait_for_read_retry(&mut retries).await {
                         return Err(Error::StorageError(err));
                     }
-                    retries += 1;
                 }
             },
         }
@@ -372,8 +366,7 @@ pub async fn manifest_load(
     prefix: &str,
 ) -> Result<Option<(Manifest, ETag)>, Error> {
     crate::storage::validate_prefix(prefix)?;
-    let exp_backoff =
-        crate::backoff::ExponentialBackoff::new(options.throughput as f64, options.headroom as f64);
+    let exp_backoff = crate::ExponentialBackoff::from(*options);
     let mut retries = 0;
     let path = crate::manifest::manifest_path(prefix);
     loop {
@@ -391,12 +384,9 @@ pub async fn manifest_load(
             Err(err) => match &*err {
                 StorageError::NotFound { path: _, source: _ } => return Ok(None),
                 _ => {
-                    let backoff = exp_backoff.next();
-                    tokio::time::sleep(backoff).await;
-                    if retries >= 3 {
+                    if !exp_backoff.wait_for_read_retry(&mut retries).await {
                         return Err(Error::StorageError(err));
                     }
-                    retries += 1;
                 }
             },
         }
@@ -411,8 +401,7 @@ pub async fn manifest_refresh(
     e_tag: &ETag,
 ) -> Result<ManifestRefresh, Error> {
     crate::storage::validate_prefix(prefix)?;
-    let exp_backoff =
-        crate::backoff::ExponentialBackoff::new(options.throughput as f64, options.headroom as f64);
+    let exp_backoff = crate::ExponentialBackoff::from(*options);
     let mut retries = 0;
     let path = crate::manifest::manifest_path(prefix);
     loop {
@@ -438,12 +427,9 @@ pub async fn manifest_refresh(
             Err(err) => match &*err {
                 StorageError::NotFound { .. } => return Ok(ManifestRefresh::Missing),
                 _ => {
-                    let backoff = exp_backoff.next();
-                    tokio::time::sleep(backoff).await;
-                    if retries >= 3 {
+                    if !exp_backoff.wait_for_read_retry(&mut retries).await {
                         return Err(Error::StorageError(err));
                     }
-                    retries += 1;
                 }
             },
         }

@@ -38,6 +38,7 @@ struct FaultStore {
     attempts: std::sync::Mutex<Vec<(Path, PutPayload)>>,
     fault: Fault,
     fail_readback: AtomicBool,
+    fail_manifest_reads: AtomicUsize,
     stored: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -149,6 +150,17 @@ impl ObjectStore for FaultStore {
         self.inner.put_multipart_opts(k, o).await
     }
     async fn get_opts(&self, k: &Path, o: GetOptions) -> Result<GetResult> {
+        if k.as_ref().ends_with("/MANIFEST")
+            && self
+                .fail_manifest_reads
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(Error::Generic {
+                store: "manifest offline",
+                source: std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+            });
+        }
         if k.as_ref().ends_with(".s3wal") && self.fail_readback.swap(false, Ordering::SeqCst) {
             return Err(Error::Generic {
                 store: "example",
@@ -193,6 +205,27 @@ impl ObjectStore for FaultStore {
         self.inner.copy_opts(a, b, o).await
     }
 }
+
+#[tokio::test]
+async fn manifest_reads_and_refreshes_retry_at_most_three_times() {
+    let store = Arc::new(FaultStore::default());
+    let log = s3wal::open(store.clone(), "test").await.unwrap();
+    let reader = log.reader(Default::default()).await.unwrap();
+    store.fail_manifest_reads.store(3, Ordering::SeqCst);
+    let view = reader.manifest_and_witness().await.unwrap().unwrap();
+    store.fail_manifest_reads.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        reader.refresh_manifest(&view).await.unwrap(),
+        s3wal::ManifestRefresh::Unchanged
+    ));
+    store.fail_manifest_reads.store(5, Ordering::SeqCst);
+    assert!(matches!(
+        reader.manifest().await,
+        Err(s3wal::Error::StorageError(_))
+    ));
+    assert_eq!(store.fail_manifest_reads.load(Ordering::SeqCst), 1);
+}
+
 async fn check_append(conditional: bool, fault: Fault) {
     let store = Arc::new(FaultStore {
         fault,
