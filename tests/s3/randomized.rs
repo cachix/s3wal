@@ -147,20 +147,25 @@ fn pos(n: usize) -> LogPosition {
     LogPosition::from_offset(n as u64)
 }
 
-fn entry(id: u8) -> (String, Vec<u8>) {
+pub(super) fn entry(id: u8) -> (String, Vec<u8>) {
     (format!("key-{id}"), vec![id])
 }
 
 // No assumptions about which concurrent operation wins. Index by both
 // position and logical key. Retain the entire history across collections.
 #[derive(Default)]
-struct Model {
+pub(super) struct Model {
     positions: Vec<Option<LogPosition>>,
     records: Vec<Option<u8>>,
 }
 
 impl Model {
-    fn observe(&mut self, id: u8, at: LogPosition) {
+    pub(super) fn resize(&mut self, end: usize) {
+        self.positions.resize(end, None);
+        self.records.resize(end, None);
+    }
+
+    pub(super) fn observe(&mut self, id: u8, at: LogPosition) {
         let index = usize::try_from(at.offset())
             .unwrap()
             .checked_sub(1)
@@ -173,8 +178,15 @@ impl Model {
         }
     }
 
-    async fn check(&mut self, disk: &Arc<InMemory>, lower: usize, upper: usize, complete: bool) {
-        let reader = s3wal::open_reader(disk.clone(), PREFIX).await.unwrap();
+    pub(super) async fn check(
+        &mut self,
+        disk: Arc<dyn ObjectStore>,
+        prefix: &str,
+        lower: usize,
+        upper: usize,
+        complete: bool,
+    ) {
+        let reader = s3wal::open_reader(disk, prefix).await.unwrap();
         let start = reader.oldest_timestamp().await.unwrap().offset() as usize;
         assert!(
             (lower..=upper).contains(&start),
@@ -219,8 +231,7 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
     for round in 0..5 {
         let base = model.records.len();
         let end = base + rng.gen_range(5..=12);
-        model.positions.resize(end, None);
-        model.records.resize(end, None);
+        model.resize(end);
         let collector_link = Link::new(&disk, &mut rng, counts);
         let collector = open(&Arc::new(Storage::new(collector_link.clone())), "gc").await;
         collector
@@ -325,7 +336,9 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
         drop(collector);
         // Opening a writer can publish an orphan. Check acknowledgements
         // against the visible log before either recovery or retries.
-        model.check(&disk, first, cutoff, false).await;
+        model
+            .check(disk.clone(), PREFIX, first, cutoff, false)
+            .await;
         let audit = open(&clean, "audit").await;
         audit.garbage_collect(&options, None).await.unwrap();
         let mut ids: Vec<_> = (0..end as u8).collect();
@@ -340,7 +353,9 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
             audit.append_once(&key, vec![255]).await,
             Err(WalError::IdempotencyConflict)
         ));
-        model.check(&disk, cutoff, cutoff, true).await;
+        model
+            .check(disk.clone(), PREFIX, cutoff, cutoff, true)
+            .await;
         first = cutoff;
         // Retire only a fully retried prefix at a fragment boundary.
         // Expiration of unresolved receipts is tested in receipt_gc.
@@ -360,18 +375,24 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
     for (id, at) in ids.zip(positions) {
         model.observe(id, at);
     }
-    model.check(&disk, first, first, true).await;
+    model.check(disk.clone(), PREFIX, first, first, true).await;
+}
+
+pub(super) fn seeds(default: u64) -> Vec<u64> {
+    let seeds = match std::env::var("S3WAL_SEED") {
+        Ok(value) => vec![value.parse().unwrap()],
+        Err(_) => {
+            (0..std::env::var("S3WAL_SEEDS").map_or(default, |n| n.parse().unwrap())).collect()
+        }
+    };
+    assert!(!seeds.is_empty());
+    seeds
 }
 
 #[tokio::test]
 async fn overlapping_writers() {
-    let seeds = match std::env::var("S3WAL_SEED") {
-        Ok(value) => vec![value.parse().unwrap()],
-        Err(_) => (0..std::env::var("S3WAL_SEEDS").map_or(8, |n| n.parse().unwrap())).collect(),
-    };
-    assert!(!seeds.is_empty());
     let counts = Arc::default();
-    for seed in seeds {
+    for seed in seeds(8) {
         eprintln!("S3WAL_SEED={seed}");
         tokio::time::timeout(std::time::Duration::from_secs(30), run(seed, &counts))
             .await

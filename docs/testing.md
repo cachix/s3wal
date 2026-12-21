@@ -393,6 +393,34 @@ the test compares replay against the accepted uploads and the outcomes
 reported to callers. It checks for gaps, duplicates and changes to earlier
 records. Contention makes the number of records vary across runs.
 
+The randomized crash test runs three to five writer processes on a private
+RustFS server. Each writer first records an acknowledged position. They
+then race overlapping keyed batches. The parent kills one writer and
+stops RustFS while a second writer is paused. The seed selects the
+batches, profiles and two different stopping points among receipt
+creation, receipt update, fragment upload and manifest publication.
+The test holds a successful PUT response at each stopping point. When a
+peer publishes all of a writer's fragments, that writer can finish without
+winning a manifest PUT. In that case the publication stop happens just
+after the batch returns.
+
+After restarting RustFS, the parent checks fragment ETags and compares
+acknowledgements with read-only replay. Opening a writer must then publish
+any orphan before the parent retries individual keys. The test checks
+positions and scrubs the log again after a second hard restart. These
+are process crashes on a running host. The test does not simulate loss
+of the host's filesystem cache.
+
+CI runs four seeds. To run more or repeat the workload for one seed,
+put `rustfs` and `curl` on PATH and run
+
+```sh
+S3WAL_SEEDS=32 cargo test --locked --test s3 randomized_process_crashes -- --ignored --nocapture
+S3WAL_SEED=3 cargo test --locked --test s3 randomized_process_crashes -- --ignored --nocapture
+```
+
+The seed fixes the inputs. Scheduling and the winning writer can vary.
+
 The garbage collection test interrupts a writer and collector together
 after saving the collection plan, publishing the manifest, deleting one
 fragment, and completing a bulk delete. Before recovery it checks which
@@ -401,7 +429,7 @@ collector to recover an unpublished fragment and append new records.
 The test verifies replay, the retention boundary and physical deletion
 after each round and one final restart.
 
-To run all four server crash tests, put `rustfs` and `curl` on PATH and run
+To run all five server crash tests, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 rustfs_restart -- --ignored
