@@ -375,6 +375,40 @@ impl ManifestManager {
         }
     }
 
+    // A peer may have published all the records the cursor now covers.
+    // Planning against an older tail can report no work indefinitely.
+    async fn refresh_for_gc(
+        &self,
+        cutoff: LogPosition,
+        snapshots_changed: bool,
+    ) -> Result<(), Error> {
+        let witness = {
+            let staging = self.staging.lock().unwrap();
+            if !snapshots_changed && cutoff <= staging.stable.manifest.next_write_timestamp() {
+                return Ok(());
+            }
+            staging.stable.witness.clone()
+        };
+        match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
+            .instrument(tracing::debug_span!("gc_refresh"))
+            .await?
+        {
+            ManifestRefresh::Changed(latest) => {
+                let required = cutoff.min(latest.manifest.next_write_timestamp());
+                self.observe_publication(*latest);
+                // An in-flight append can prevent adoption. Leave its slot
+                // intact and let the caller retry instead of using a stale tail.
+                let staging = self.staging.lock().unwrap();
+                if staging.stable.manifest.next_write_timestamp() < required {
+                    return Err(Error::Backoff);
+                }
+            }
+            ManifestRefresh::Unchanged => {}
+            ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+        }
+        Ok(())
+    }
+
     /// Return the latest stable manifest
     pub fn latest(&self) -> ManifestAndWitness {
         let staging = self.staging.lock().unwrap();
@@ -768,20 +802,12 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     // Given garbage that has already been written to S3, apply the garbage collection to this
     // manifest.
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
-        // Snapshot traversal can outlive several appends. Refresh only
-        // these plans and only adopt a newer view on an idle manager.
-        // pull_work still checks the plan and install still uses If-Match.
-        if !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty() {
-            let witness = self.staging.lock().unwrap().stable.witness.clone();
-            match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
-                .instrument(tracing::debug_span!("gc_refresh"))
-                .await?
-            {
-                ManifestRefresh::Changed(latest) => self.observe_publication(*latest),
-                ManifestRefresh::Unchanged => {}
-                ManifestRefresh::Missing => return Err(Error::UninitializedLog),
-            }
-        }
+        // A saved plan may come from another collector. Snapshot traversal
+        // can also outlive several appends. Publication still uses If-Match.
+        let snapshots_changed =
+            !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty();
+        self.refresh_for_gc(garbage.first_to_keep, snapshots_changed)
+            .await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {
@@ -816,11 +842,8 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         _options: &GarbageCollectionOptions,
         first_to_keep: LogPosition,
     ) -> Result<Option<Garbage>, Error> {
-        // SAFETY(rescrv):  Mutex poisoning.
-        let stable = {
-            let staging = self.staging.lock().unwrap();
-            staging.stable.manifest.clone()
-        };
+        self.refresh_for_gc(first_to_keep, false).await?;
+        let stable = self.staging.lock().unwrap().stable.manifest.clone();
         // Route cache hits through snapshot_load so they get the same
         // pointer and layout checks as objects fetched from storage.
         Garbage::new(&stable, &(), self, first_to_keep).await
@@ -925,6 +948,36 @@ mod tests {
         let manager = factory.open_publisher().await.unwrap();
         manager.staging.lock().unwrap().last_batch -= Duration::from_secs(2);
         assert!(manager.fork_for_append().is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_refresh_preserves_an_active_reservation() {
+        let disk = Arc::new(object_store::memory::InMemory::new());
+        let peer = crate::open(disk.clone(), "log").await.unwrap();
+        let (_, factory) = create_s3_factories(
+            Default::default(),
+            Default::default(),
+            Arc::new(Storage::new(disk)),
+            "log".into(),
+            "collector".into(),
+            Arc::new(()),
+            Arc::new(()),
+        );
+        let manager = factory.open_publisher().await.unwrap();
+        let (_, reserved) = manager.assign_timestamp(1).unwrap();
+        let before = manager.latest();
+        assert_eq!(peer.append(vec![42]).await.unwrap(), reserved);
+        assert!(matches!(
+            manager
+                .compute_garbage(&Default::default(), reserved + 1u64)
+                .await,
+            Err(Error::Backoff)
+        ));
+        assert_eq!(manager.latest(), before);
+        assert_eq!(
+            manager.staging.lock().unwrap().next_log_position,
+            reserved + 1u64
+        );
     }
 
     #[tokio::test]

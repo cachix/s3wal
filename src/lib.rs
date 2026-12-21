@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 #![doc = include_str!("../README.md")]
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -737,15 +738,16 @@ pub struct LogReaderOptions {
 /// CursorStoreOptions control the behavior of the cursor store.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CursorStoreOptions {
-    /// Number of concurrent cursor operations per cursor store.
+    /// Concurrent cursor reads and writes per store. Defaults to 10 and
+    /// is capped at [`tokio::sync::Semaphore::MAX_PERMITS`].
     #[serde(default = "CursorStoreOptions::default_concurrency")]
-    pub concurrency: usize,
+    pub concurrency: NonZeroUsize,
 }
 
 impl CursorStoreOptions {
     /// Default concurrency for cursor store operations.
-    fn default_concurrency() -> usize {
-        10
+    fn default_concurrency() -> NonZeroUsize {
+        NonZeroUsize::new(10).unwrap()
     }
 }
 

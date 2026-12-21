@@ -13,7 +13,20 @@ pub static INTRINSIC_CURSOR: CursorName =
 //////////////////////////////////////////// CursorName ////////////////////////////////////////////
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
 pub struct CursorName<'a>(Cow<'a, str>);
+
+impl TryFrom<String> for CursorName<'_> {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if Self::validate(&name) {
+            Ok(Self(Cow::Owned(name)))
+        } else {
+            Err("expected a nonempty cursor name of ASCII letters, digits or underscores")
+        }
+    }
+}
 
 impl CursorName<'_> {
     /// # Safety
@@ -108,8 +121,11 @@ impl CursorStore {
         prefix: String,
         writer: String,
     ) -> Self {
-        // This semaphore keeps the cursor store to a percentage of all traffic.
-        let semaphore = tokio::sync::Semaphore::new(options.concurrency);
+        let permits = options
+            .concurrency
+            .get()
+            .min(tokio::sync::Semaphore::MAX_PERMITS);
+        let semaphore = tokio::sync::Semaphore::new(permits);
         Self {
             storage,
             prefix,
@@ -232,6 +248,53 @@ mod tests {
         assert!(CursorName::new("__valid_cursor9__").is_some());
         assert!(CursorName::new("some-cursor").is_none());
         assert!(CursorName::new("").is_none());
+    }
+
+    #[test]
+    fn cursor_names_validate_during_deserialization() {
+        for name in [
+            "orders_reader9",
+            "compaction",
+            "",
+            "orders-reader",
+            "a/b",
+            "é",
+        ] {
+            let encoded = serde_json::to_string(name).unwrap();
+            let decoded = serde_json::from_str::<CursorName>(&encoded);
+            assert_eq!(decoded.ok(), CursorName::new(name), "{name:?}");
+        }
+        let name = CursorName::new("orders_reader9").unwrap();
+        assert_eq!(serde_json::to_string(&name).unwrap(), r#""orders_reader9""#);
+    }
+
+    #[test]
+    fn cursor_concurrency_rejects_zero() {
+        assert!(serde_json::from_str::<CursorStoreOptions>(r#"{"concurrency":0}"#).is_err());
+        let defaults: CursorStoreOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, CursorStoreOptions::default());
+        assert_eq!(
+            serde_json::to_string(&defaults).unwrap(),
+            r#"{"concurrency":10}"#
+        );
+    }
+
+    #[test]
+    fn cursor_concurrency_fits_the_semaphore() {
+        for limit in [1, usize::MAX] {
+            let options =
+                serde_json::from_value(serde_json::json!({"concurrency": limit})).unwrap();
+            let store = CursorStore::new(
+                options,
+                Arc::new(Storage::in_memory()),
+                "log".into(),
+                "reader".into(),
+            );
+            assert_eq!(
+                store.semaphore.available_permits(),
+                limit.min(tokio::sync::Semaphore::MAX_PERMITS)
+            );
+        }
     }
 
     #[test]
