@@ -2,10 +2,9 @@
 use std::{
     collections::HashSet,
     env, fs,
-    io::{Read, Write},
+    io::Write,
     net::SocketAddr,
     path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -20,11 +19,13 @@ use object_store::client::{
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use s3wal::{open_with_profile, Error, Limits, LogPosition, Profile, Storage};
 
-use super::{RustFs, BUCKET};
+use super::{
+    process::{pause, Process, WORKER},
+    RustFs, BUCKET,
+};
 use crate::randomized::{entry, seeds, Model};
 
 const TEST: &str = "rustfs_restart::keyed::randomized_process_crashes";
-const WORKER: &str = "S3WAL_RUSTFS_WORKER";
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum Cut {
@@ -63,14 +64,6 @@ impl HttpConnector for Hook {
 struct Client {
     http: HttpClient,
     hook: Hook,
-}
-
-// Each child has its own directory and a current-thread runtime. Block
-// the whole process here, including other PUTs waiting for their replies.
-fn pause(event: &str, value: &str) {
-    fs::write("pending", value).unwrap();
-    fs::rename("pending", event).unwrap();
-    std::io::stdin().read_exact(&mut [0]).unwrap();
 }
 
 #[async_trait::async_trait]
@@ -163,56 +156,7 @@ async fn worker(plan: Plan) {
     }
 }
 
-struct Writer {
-    child: Child,
-    dir: PathBuf,
-    plan: Plan,
-}
-
-impl Writer {
-    fn spawn(server: &RustFs, plan: Plan) -> Self {
-        let dir = server
-            .work
-            .path()
-            .join(format!("{}-{}", plan.prefix, plan.id));
-        fs::create_dir(&dir).unwrap();
-        let child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", TEST, "--ignored", "--nocapture"])
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .env(WORKER, serde_json::to_string(&plan).unwrap())
-            .env("S3WAL_PRIVATE_SECRET", &server.secret)
-            .spawn()
-            .unwrap();
-        Self { child, dir, plan }
-    }
-
-    async fn wait_for(&mut self, event: &str) {
-        while !self.dir.join(event).exists() {
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "missed {event}: {:?}",
-                self.plan
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    }
-
-    fn resume(&mut self) {
-        self.child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
-    }
-
-    async fn finish(&mut self) {
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "{status}: {:?}", self.plan);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    }
-
+impl Process<Plan> {
     async fn audit(&self, storage: &Storage, model: &mut Model, accepted: &mut HashSet<String>) {
         let at = fs::read_to_string(self.dir.join("ready")).unwrap();
         model.observe(self.plan.id, LogPosition::from_offset(at.parse().unwrap()));
@@ -233,13 +177,6 @@ impl Writer {
             assert_eq!(tag.unwrap().0, expected, "changed upload {key}");
             assert!(accepted.insert(key.to_owned()), "stored twice: {key}");
         }
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -278,7 +215,12 @@ async fn exercise(server: &mut RustFs, seed: u64) {
             batch,
             cut: cuts[..2].get(id as usize).copied(),
         };
-        writers.push(Writer::spawn(server, plan));
+        writers.push(Process::spawn(
+            server,
+            TEST,
+            &format!("{prefix}-{id}"),
+            plan,
+        ));
     }
     for writer in &mut writers {
         writer.wait_for("ready").await;
@@ -287,8 +229,7 @@ async fn exercise(server: &mut RustFs, seed: u64) {
         writer.resume();
     }
     writers[0].wait_for("accepted").await;
-    writers[0].child.kill().unwrap();
-    assert!(!writers[0].child.wait().unwrap().success());
+    writers[0].kill();
     writers[1].wait_for("accepted").await;
     fs::write(server.work.path().join(format!("{prefix}-offline")), []).unwrap();
     server.kill();
