@@ -593,10 +593,7 @@ impl ManifestManager {
     /// Install a manifest to object storage.
     #[tracing::instrument(skip(self, new))]
     pub async fn install(&self, current: Option<&ETag>, new: &Manifest) -> Result<ETag, Error> {
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            self.throttle.throughput as f64,
-            self.throttle.headroom as f64,
-        );
+        let exp_backoff = crate::ExponentialBackoff::from(self.throttle);
         tracing::info!(
             "installing manifest at {} {:?} {:?}",
             self.prefix,
@@ -873,10 +870,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         let payload = bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
             Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
         })?);
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            self.throttle.throughput as f64,
-            self.throttle.headroom as f64,
-        );
+        let exp_backoff = crate::ExponentialBackoff::from(self.throttle);
         let mut retry_count = 0;
         loop {
             match self.storage.create_snapshot(&path, payload.clone()).await {

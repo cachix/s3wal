@@ -472,9 +472,9 @@ pub struct ThrottleOptions {
     /// The maximum number of operations per second to allow.  Defaults to 2_000.
     #[serde(default = "ThrottleOptions::default_throughput")]
     pub throughput: usize,
-    /// The number of operations per second to reserve for backoff/retry.  Defaults to 1_500.
+    /// Operations per second reserved for retries. Must be positive. Defaults to 1,500.
     #[serde(default = "ThrottleOptions::default_headroom")]
-    pub headroom: usize,
+    pub headroom: NonZeroUsize,
 }
 
 impl ThrottleOptions {
@@ -490,8 +490,8 @@ impl ThrottleOptions {
         2_000
     }
 
-    fn default_headroom() -> usize {
-        1_500
+    fn default_headroom() -> NonZeroUsize {
+        NonZeroUsize::new(1_500).unwrap()
     }
 }
 
@@ -508,7 +508,7 @@ impl Default for ThrottleOptions {
 
 impl From<ThrottleOptions> for ExponentialBackoff {
     fn from(options: ThrottleOptions) -> Self {
-        ExponentialBackoff::new(options.throughput as f64, options.headroom as f64)
+        ExponentialBackoff::new(options.throughput as f64, options.headroom.get() as f64)
     }
 }
 
@@ -725,10 +725,10 @@ impl LogWriterOptions {
 
 ///////////////////////////////////////// LogReaderOptions /////////////////////////////////////////
 
-/// LogReaderOptions control the behavior of the log writer.
+/// Options for one log reader.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct LogReaderOptions {
-    /// Default throttling options for manifest.
+    /// Retry settings for manifest and snapshot reads.
     #[serde(default)]
     pub throttle: ThrottleOptions,
 }
@@ -1283,6 +1283,17 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_headroom_must_be_positive() {
+        let zero = r#"{"throttle":{"headroom":0}}"#;
+        assert!(serde_json::from_str::<LogReaderOptions>(zero).is_err());
+        assert!(serde_json::from_str::<GarbageCollectionOptions>(zero).is_err());
+        let defaults: ThrottleOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(serde_json::to_value(defaults).unwrap()["headroom"], 1500);
+        let positive: ThrottleOptions = serde_json::from_str(r#"{"headroom":1}"#).unwrap();
+        assert_eq!(serde_json::to_value(positive).unwrap()["headroom"], 1);
+    }
 
     #[test]
     fn fragment_pacing_defaults_match_deserialized_options() {

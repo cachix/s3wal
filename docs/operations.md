@@ -199,6 +199,14 @@ for trade-offs.
 cursor reads and writes. The store caps larger values at Tokio's
 `Semaphore::MAX_PERMITS`.
 
+`writer.reader(options)` applies `LogReaderOptions::throttle` to that
+reader's manifest and snapshot reads. Other readers keep their own settings.
+For example, `{"throttle":{"throughput":500,"headroom":25}}` reserves
+25 operations per second for retries. `ThrottleOptions::headroom` defaults
+to 1,500 and takes a `NonZeroUsize` in Rust or a positive integer in JSON.
+Metadata reads allow up to three retries with at most 60 seconds of
+backoff before each retry. Storage client timeouts apply separately.
+
 ## Retry a write safely
 
 When you need to retry after a timeout or restart, choose a stable key

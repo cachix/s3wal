@@ -177,13 +177,17 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> std::fmt
 }
 
 impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReader<P, FC, MC> {
-    pub fn new(options: LogReaderOptions, fragment_consumer: FC, manifest_consumer: MC) -> Self {
-        let cache = None;
+    pub fn new(
+        options: LogReaderOptions,
+        fragment_consumer: FC,
+        mut manifest_consumer: MC,
+    ) -> Self {
+        manifest_consumer.set_throttle(options.throttle);
         Self {
             _options: options,
             fragment_consumer,
             manifest_consumer,
-            cache,
+            cache: None,
             replay_cache: Default::default(),
             _phantom_p: std::marker::PhantomData,
         }
@@ -194,15 +198,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         fragment_consumer: FC,
         manifest_consumer: MC,
     ) -> Result<Self, Error> {
-        let cache = None;
-        Ok(Self {
-            _options: options,
-            fragment_consumer,
-            manifest_consumer,
-            cache,
-            replay_cache: Default::default(),
-            _phantom_p: std::marker::PhantomData,
-        })
+        Ok(Self::new(options, fragment_consumer, manifest_consumer))
     }
 
     // Only the stream clone opts in. Scrub and receipt reconciliation
@@ -650,6 +646,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn reader_throttle_is_local_to_each_manifest_consumer() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let writer = crate::open(store, "log").await.unwrap();
+        let options: LogReaderOptions =
+            serde_json::from_str(r#"{"throttle":{"throughput":500,"headroom":25}}"#).unwrap();
+        let custom = writer.reader(options.clone()).await.unwrap();
+        let standard = writer.reader(Default::default()).await.unwrap();
+        assert_eq!(custom.manifest_consumer.throttle(), options.throttle);
+        assert_eq!(
+            standard.manifest_consumer.throttle(),
+            crate::ThrottleOptions::default()
+        );
+        let opened = LogReader::open(
+            options.clone(),
+            standard.fragment_consumer,
+            standard.manifest_consumer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.manifest_consumer.throttle(), options.throttle);
+    }
 
     struct TestFragmentConsumer;
 

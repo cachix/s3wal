@@ -144,10 +144,7 @@ impl Garbage {
         options: &ThrottleOptions,
         fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
     ) -> Result<Option<(Garbage, Option<ETag>)>, Error> {
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            options.throughput as f64,
-            options.headroom as f64,
-        );
+        let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retries = 0;
         loop {
             match fragment_publisher.read_json_file(GARBAGE_PATH).await {
@@ -163,12 +160,9 @@ impl Garbage {
                             return Ok(None);
                         }
                     }
-                    let backoff = exp_backoff.next();
-                    tokio::time::sleep(backoff).await;
-                    if retries >= 3 {
+                    if !exp_backoff.wait_for_read_retry(&mut retries).await {
                         return Err(err);
                     }
-                    retries += 1;
                 }
             }
         }

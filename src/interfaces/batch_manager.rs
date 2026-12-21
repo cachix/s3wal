@@ -690,10 +690,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         existing: Option<&ETag>,
         garbage: &crate::Garbage,
     ) -> Result<Option<ETag>, Error> {
-        let exp_backoff = crate::backoff::ExponentialBackoff::new(
-            options.throughput as f64,
-            options.headroom as f64,
-        );
+        let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retry_count = 0;
         loop {
             let path = Garbage::path(self.prefix());
@@ -1869,7 +1866,7 @@ mod tests {
         let options = LogWriterOptions {
             throttle_fragment: ThrottleOptions {
                 throughput: 100,
-                headroom: 1,
+                headroom: std::num::NonZeroUsize::MIN,
                 batch_size_bytes: 4,
                 batch_interval_us: 1_000_000,
             },
