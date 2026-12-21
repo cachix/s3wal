@@ -42,6 +42,31 @@ stale member indices and compaction during receipt completion. It uses
 the in-memory store by default. Prefix it with `bash benchmarks/rustfs.sh`
 to exercise the same cases against RustFS.
 
+## Stress overlapping batches and maintenance
+
+The [randomized test](../tests/s3/randomized.rs) runs eight seeds by
+default. To run a longer check or repeat one workload, use
+
+```sh
+S3WAL_SEEDS=256 cargo test --locked --test s3 randomized:: -- --nocapture
+S3WAL_SEED=42 cargo test --locked --test s3 randomized:: -- --nocapture
+```
+
+Each seed runs five rounds on a fresh in-memory store. Three to five
+writers use `Latency`, `MultiWriter` or a mix of both. They submit
+overlapping keyed batches while two compactors, archive
+cleanup and garbage collection run. The test delays GETs and PUTs, fails
+some PUTs before sending them, loses successful replies and cancels calls.
+It prints the seed before each workload and total fault counts at the end.
+The seed selects the workload. Exact request timing can vary.
+
+A reference log checks each acknowledgement against replay before a
+writer can recover an orphan or retry a key. After reopening, the test
+retries every key, checks that positions and payloads still agree, and
+scrubs the retained log. Collection only retires fully retried rounds.
+After final compaction and cleanup, one batch retries all keys in reverse
+order, including keys whose records were collected.
+
 ## Reproduce a simulated failure
 
 ```sh

@@ -239,5 +239,6 @@ The single-key and batch checks do not enumerate all combinations of their
 respective transitions.
 
 Run the [recovery checks](testing.md#check-the-recovery-model) alongside
-the [I/O simulation](../tests/simulation.rs), [ambiguous upload tests](../tests/s3/ambiguity.rs)
+the [randomized maintenance races](testing.md#stress-overlapping-batches-and-maintenance),
+[I/O simulation](../tests/simulation.rs), [ambiguous upload tests](../tests/s3/ambiguity.rs)
 and [collection restart tests](../tests/s3/gc_recovery.rs).
