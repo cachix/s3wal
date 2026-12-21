@@ -25,6 +25,48 @@ They also corrupt copies of individual objects to test rejection. The unit
 tests compare the writer's fragment bytes and JSON manifest fields with
 the same capture.
 
+## Check the recovery model
+
+The [recovery specification](recovery.md#bounded-model) covers a single
+key and a pair of independently retryable keys. Each model enumerates its
+reachable states. Five negative controls require counterexamples when
+individual checks are disabled in the models.
+
+```sh
+cargo test --locked --test recovery_model -- --nocapture
+cargo test --locked --test s3 receipt_gc::
+```
+
+The second command exercises the real writer, including partial moves,
+stale member indices and compaction during receipt completion. It uses
+the in-memory store by default. Prefix it with `bash benchmarks/rustfs.sh`
+to exercise the same cases against RustFS.
+
+## Stress overlapping batches and maintenance
+
+The [randomized test](../tests/s3/randomized.rs) runs eight seeds by
+default. To run a longer check or repeat one workload, use
+
+```sh
+S3WAL_SEEDS=256 cargo test --locked --test s3 randomized:: -- --nocapture
+S3WAL_SEED=42 cargo test --locked --test s3 randomized:: -- --nocapture
+```
+
+Each seed runs five rounds on a fresh in-memory store. Three to five
+writers use `Latency`, `MultiWriter` or a mix of both. They submit
+overlapping keyed batches while two compactors, archive
+cleanup and garbage collection run. The test delays GETs and PUTs, fails
+some PUTs before sending them, loses successful replies and cancels calls.
+It prints the seed before each workload and total fault counts at the end.
+The seed selects the workload. Exact request timing can vary.
+
+A reference log checks each acknowledgement against replay before a
+writer can recover an orphan or retry a key. After reopening, the test
+retries every key, checks that positions and payloads still agree, and
+scrubs the retained log. Collection only retires fully retried rounds.
+After final compaction and cleanup, one batch retries all keys in reverse
+order, including keys whose records were collected.
+
 ## Reproduce a simulated failure
 
 ```sh
@@ -351,6 +393,34 @@ the test compares replay against the accepted uploads and the outcomes
 reported to callers. It checks for gaps, duplicates and changes to earlier
 records. Contention makes the number of records vary across runs.
 
+The randomized crash test runs three to five writer processes on a private
+RustFS server. Each writer first records an acknowledged position. They
+then race overlapping keyed batches. The parent kills one writer and
+stops RustFS while a second writer is paused. The seed selects the
+batches, profiles and two different stopping points among receipt
+creation, receipt update, fragment upload and manifest publication.
+The test holds a successful PUT response at each stopping point. When a
+peer publishes all of a writer's fragments, that writer can finish without
+winning a manifest PUT. In that case the publication stop happens just
+after the batch returns.
+
+After restarting RustFS, the parent checks fragment ETags and compares
+acknowledgements with read-only replay. Opening a writer must then publish
+any orphan before the parent retries individual keys. The test checks
+positions and scrubs the log again after a second hard restart. These
+are process crashes on a running host. The test does not simulate loss
+of the host's filesystem cache.
+
+CI runs four seeds. To run more or repeat the workload for one seed,
+put `rustfs` and `curl` on PATH and run
+
+```sh
+S3WAL_SEEDS=32 cargo test --locked --test s3 randomized_process_crashes -- --ignored --nocapture
+S3WAL_SEED=3 cargo test --locked --test s3 randomized_process_crashes -- --ignored --nocapture
+```
+
+The seed fixes the inputs. Scheduling and the winning writer can vary.
+
 The garbage collection test interrupts a writer and collector together
 after saving the collection plan, publishing the manifest, deleting one
 fragment, and completing a bulk delete. Before recovery it checks which
@@ -359,7 +429,7 @@ collector to recover an unpublished fragment and append new records.
 The test verifies replay, the retention boundary and physical deletion
 after each round and one final restart.
 
-To run all four server crash tests, put `rustfs` and `curl` on PATH and run
+To run all five server crash tests, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 rustfs_restart -- --ignored

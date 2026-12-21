@@ -20,6 +20,7 @@ use crate::common::assert_numbered_replay;
 
 mod collection;
 mod concurrent;
+mod keyed;
 mod receipts;
 
 const ACCESS: &str = "s3wal-local";
@@ -127,10 +128,14 @@ impl RustFs {
     }
 
     fn builder(&self, address: SocketAddr) -> AmazonS3Builder {
+        Self::client(address, &self.secret)
+    }
+
+    fn client(address: SocketAddr, secret: &str) -> AmazonS3Builder {
         AmazonS3Builder::new()
             .with_endpoint(format!("http://{address}"))
             .with_access_key_id(ACCESS)
-            .with_secret_access_key(&self.secret)
+            .with_secret_access_key(secret)
             .with_region("us-east-1")
             .with_bucket_name(BUCKET)
             // One request per connection. Expose disconnects directly to s3wal.
