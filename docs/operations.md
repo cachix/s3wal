@@ -176,6 +176,11 @@ are `{"profile":"latency"}`, `{"profile":"throughput"}` or
 rejected. See [profile benchmarks](../benchmarks/results.md#profile-benchmarks)
 for trade-offs.
 
+`CursorStoreOptions::concurrency` defaults to 10. Set it to a
+`NonZeroUsize` in Rust or a positive integer in JSON. Use 1 to serialize
+cursor reads and writes. The store caps larger values at Tokio's
+`Semaphore::MAX_PERMITS`.
+
 ## Retry a write safely
 
 When you need to retry after a timeout or restart, choose a stable key
@@ -469,6 +474,11 @@ A new cursor cannot restore records already removed from the manifest.
 For a log bootstrapped at offset 0, the first intrinsic cursor can start
 at 0 with `allow_rollback` set to `false`. The rollback check applies
 only once a cursor exists.
+
+Cursor names must contain at least one character and use only ASCII
+letters, digits and underscores. Deserialization follows the same rules as
+`CursorName::new`. If an existing cursor has an invalid name, collection
+stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
 When the cutoff exceeds the end of the collector's cached manifest, the
 collector checks the latest manifest before planning or applying a saved
