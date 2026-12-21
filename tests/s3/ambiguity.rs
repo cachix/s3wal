@@ -1,4 +1,4 @@
-use futures::stream::BoxStream;
+use futures::{stream::BoxStream, TryStreamExt};
 use s3wal::object_store::{memory::InMemory, path::Path, *};
 use s3wal::{
     open_or_initialize, AppendContention, AppendOptions, AppendOutcome, Limits, LogPosition,
@@ -20,6 +20,8 @@ enum Fault {
     ManifestTimeout,
     SnapshotUnavailable,
     DelayFragmentAck,
+    DelayFragmentTimeout,
+    DelayFragmentConflict,
     DeleteUnavailable,
     SecondDeleteUnavailable,
     BlockSecondBatch,
@@ -28,7 +30,7 @@ enum Fault {
 
 #[derive(Debug, Default)]
 struct FaultStore {
-    inner: InMemory,
+    inner: Arc<InMemory>,
     triggered: AtomicBool,
     delete_calls: AtomicUsize,
     attempts: std::sync::Mutex<Vec<(Path, PutPayload)>>,
@@ -108,12 +110,22 @@ impl ObjectStore for FaultStore {
             if self.fault == Fault::ReadbackUnavailable {
                 self.fail_readback.store(true, Ordering::SeqCst);
             }
-            if self.fault == Fault::DelayFragmentAck {
+            if matches!(
+                self.fault,
+                Fault::DelayFragmentAck
+                    | Fault::DelayFragmentTimeout
+                    | Fault::DelayFragmentConflict
+            ) {
                 self.stored.notify_one();
                 self.resume.notified().await;
-                return r;
+                if self.fault == Fault::DelayFragmentAck {
+                    return r;
+                }
             }
-            if self.fault == Fault::FragmentConflict {
+            if matches!(
+                self.fault,
+                Fault::FragmentConflict | Fault::DelayFragmentConflict
+            ) {
                 // A retry inside the object store reports a conditional failure.
                 return Err(Error::AlreadyExists {
                     path: k.to_string(),
@@ -438,6 +450,81 @@ async fn failed_snapshot_after_upload_cannot_invite_a_duplicate() {
         reopened.append(vec![3]).await.unwrap(),
         LogPosition::from_offset(3)
     );
+}
+
+#[tokio::test]
+async fn conflicting_readback_after_collection_cannot_invite_a_duplicate() {
+    for fault in [Fault::DelayFragmentTimeout, Fault::DelayFragmentConflict] {
+        for conditional in [false, true] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                retired_conflict(fault, conditional),
+            )
+            .await
+            .expect("writers stalled");
+        }
+    }
+}
+
+async fn retired_conflict(fault: Fault, conditional: bool) {
+    let disk = Arc::new(InMemory::new());
+    let client = |fault| {
+        Arc::new(FaultStore {
+            inner: disk.clone(),
+            fault,
+            ..Default::default()
+        })
+    };
+    let a = client(fault);
+    let b = client(Fault::DelayFragmentAck);
+    let first = open_or_initialize(a.clone(), "log", "first").await.unwrap();
+    let stale = open_or_initialize(b.clone(), "log", "stale").await.unwrap();
+    let start = LogPosition::from_offset(1);
+    let options = conditional.then(|| AppendOptions::default().with_required_fragment_start(start));
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let append = async {
+        let outcome = first.append_with_options_outcome(vec![11], options).await;
+        done.send(()).unwrap();
+        outcome.unwrap()
+    };
+    let race = async {
+        // Publish, consume and retire the first upload before its reply arrives.
+        a.stored.notified().await;
+        let recover = open_or_initialize(disk.clone(), "log", "recover")
+            .await
+            .unwrap();
+        let reader = recover.reader(Default::default()).await.unwrap();
+        let original = reader.replay_from(start).try_next().await.unwrap().unwrap();
+        assert_eq!(original.data, [11]);
+        let next = original.checkpoint();
+        reader
+            .update_intrinsic_cursor(next, 1, "consumer", false)
+            .await
+            .unwrap();
+        recover
+            .garbage_collect(&Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(reader.oldest_timestamp().await.unwrap(), next);
+
+        // A stale writer can now recreate the deleted key. Hold it there
+        // until the first writer has compared its upload with these bytes.
+        let release = async {
+            b.stored.notified().await;
+            a.resume.notify_one();
+            finished.await.unwrap();
+            b.resume.notify_one();
+        };
+        let (stale_result, ()) =
+            tokio::join!(stale.append_with_options_outcome(vec![22], None), release);
+        (stale_result.unwrap(), reader, next)
+    };
+    let (outcome, (stale_result, reader, next)) = tokio::join!(append, race);
+    let ambiguous = AppendOutcome::Contended(AppendContention::Indeterminate);
+    assert_eq!(outcome, ambiguous);
+    assert_eq!(stale_result, ambiguous);
+    assert!(reader.replay_from(next).try_next().await.unwrap().is_none());
+    assert_eq!(first.append(vec![33]).await.unwrap(), next);
 }
 
 #[tokio::test]

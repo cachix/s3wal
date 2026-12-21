@@ -415,8 +415,14 @@ leaves the next position available for other appends.
 
 If a conditional fragment upload returns an ambiguous error, the writer
 reads that key and compares its bytes, including the upload ID. A match lets
-publication continue. A different fragment means another writer took the
-slot. If the store reports a generic PUT error and the read returns
+publication continue. If the bytes differ, the writer reads the latest
+manifest to check whether the slot has been retired. A stale writer can
+recreate a deleted key after the original record was consumed and
+collected. A retired slot or an unavailable manifest makes the result
+`Indeterminate`. Only a slot at or above the retention boundary permits
+a retry after a mismatch.
+
+If the store reports a generic PUT error and the read returns
 `NotFound`, the writer repeats the conditional create once at the same
 key with identical bytes and upload ID. A late original request competes
 for that same slot. If readback still cannot resolve the upload, the
