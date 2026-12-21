@@ -745,6 +745,298 @@ the timing of races changes. These runs made 97 more manifest PUTs
 and 233 more reads. The counts measure requests under forced rollover
 and do not establish an overall speedup.
 
+### Competing manifest writes
+
+A writer that loses a keyed fragment create can race to publish the
+same fragment as the winner. `MultiWriter` now waits up to 50 ms and
+checks the manifest ETag before helping. On a conditional conflict this
+HEAD replaces an immediate fragment GET. The writer still checks the
+receipt and verifies which upload won before moving a pending claim.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_independent_clients -- --nocapture
+```
+
+Four writers and one collector used five separate RustFS clients for
+one log. Each run checked 108 keys, including retries after collection.
+Both rollover thresholds were two. We ran four pairs on loopback RustFS
+1.0.6 with each version going first twice. Counts include setup and
+audit. Reads count GET and HEAD requests. Conflicts count rejected
+conditional manifest PUTs, including those from collection.
+
+| Version | Manifest PUTs | Conflicts | Snapshot PUTs | All PUTs | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before (`a24a8b2`) | 1,468 | 1,005 | 1,375 | 7,370 | 14,754 |
+| Check ETag after a conflict | 795 | 339 | 779 | 5,921 | 12,718 |
+
+Manifest conflicts fell 66%. The workload finished faster in two pairs
+and slower in two. Total time for the write and collection loop rose
+from 26.4 to 30.4 seconds. Batch retries rose from 18 to 20 and collection
+retries fell from 15 to 5. The extra wait can cost latency even when
+there are fewer requests.
+
+As a control we ran two more 12-round pairs with
+`continuous_keyed_default_snapshots`, which shares one client. Neither
+version uploaded snapshots. Manifest conflicts fell from 597 to 117,
+total PUTs from 3,180 to 2,389 and reads from 6,362 to 5,014. The loop
+took 13.8 seconds in total before the change and 15.9 seconds after it.
+
+### Network delay during collection
+
+Checking the ETag reduced manifest conflicts in every pair. It saved
+18–19% of HTTP requests at 0 and 5 ms, but less than 1% at 30 ms.
+Each version finished faster in two of four pairs at every delay.
+At 30 ms, three pairs had higher p95 batch latency with the check.
+These runs show no consistent throughput improvement.
+
+We repeated the [competing manifest writes](#competing-manifest-writes)
+workload with a fixed delay on each HTTP attempt. To reproduce a run,
+use the same test and benchmark files for both versions and switch only
+the library under `src/` between `a24a8b2` and `66bee1b`.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_independent_clients -- --nocapture
+```
+
+Four writers and one collector used separate clients on loopback
+RustFS 1.0.6. Each run verified 108 keys after collection. At each
+delay we ran four pairs across two fresh servers, with each version
+going first twice. The [individual runs](collection-rtt.csv) include
+the measured delay and retry counts.
+
+| Added RTT (ms) | Version | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Before | 1,021 | 49.63 | 19.85 | 337 | 834 |
+| 0 | ETag check | 327 | 40.60 | 19.65 | 337 | 791 |
+| 5 | Before | 685 | 35.60 | 10.42 | 595 | 1,002 |
+| 5 | ETag check | 104 | 28.89 | 11.27 | 514 | 1,145 |
+| 30 | Before | 471 | 28.13 | 3.41 | 1,194 | 4,367 |
+| 30 | ETag check | 62 | 27.92 | 3.47 | 1,772 | 4,604 |
+
+Conflicts are rejected manifest writes summed over four runs. HTTP
+attempts per key and keys/s use the combined write, replay and
+collection loops, excluding setup and audit. Each latency column is
+the median of four per-run percentiles. Each run timed 48 three-key
+batches, including contention retries. The simulated delay adds to
+the local service time. The measured mean additions were 5.32 and
+30.51 ms. These tests do not model remote service times, bandwidth
+limits or variable network delay.
+
+### Waiting before the ETag check
+
+Skipping the wait increased manifest conflicts in all 12 pairs.
+At 5 ms, checking immediately lowered p95 batch latency in all four
+pairs but used 12% more HTTP requests. One slow delayed run accounted
+for 4.8 of the 5.3 seconds saved across those four pairs.
+
+At 30 ms, the immediate check cut median batch latency sharply, but
+p95 rose in three pairs. Individual run medians ranged from 324 ms
+to 2.3 seconds across the two builds. These results support keeping
+the current wait when limiting conflicts is a priority.
+
+Both builds used `12a8803` and the [same independent-client workload](#network-delay-during-collection).
+The delayed build waits twice the failed create duration, capped at
+50 ms. The immediate build computed the same delay and skipped only
+`tokio::time::sleep(delay).await` in `src/writer/once.rs`. Both still
+check the manifest ETag and use the same conditional write to recover
+an unpublished fragment.
+
+| Added RTT (ms) | ETag check | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Delayed | 321 | 39.73 | 20.14 | 333 | 699 |
+| 0 | Immediate | 799 | 47.82 | 19.29 | 402 | 754 |
+| 5 | Delayed | 141 | 29.62 | 10.39 | 562 | 1,126 |
+| 5 | Immediate | 548 | 33.26 | 11.89 | 570 | 994 |
+| 30 | Delayed | 83 | 27.66 | 3.33 | 1,658 | 4,175 |
+| 30 | Immediate | 292 | 27.26 | 3.40 | 335 | 4,506 |
+
+We ran four pairs at each added round-trip time across two fresh
+RustFS 1.0.6 servers. Each build went first twice. Conflicts are totals
+over four runs. HTTP attempts per key and throughput cover the timed
+loop across 432 keys per row. Batch latencies are medians of the four
+per-run percentiles, each based on 48 batches including contention
+retries. See the [individual runs](etag-wait.csv) for the measured
+delays, request counts and retry counts.
+
+### Halving the wait before the ETag check
+
+The shorter wait lowered p95 batch latency in all four pairs at 5 ms
+but raised it in three of four pairs at both 0 and 30 ms. At 30 ms,
+the shorter wait lowered median latency by 18% while more than
+doubling manifest conflicts. We kept the current delay.
+
+Two slow runs with the current wait accounted for 31 of the 35 seconds
+saved at 5 ms. With no added delay, the short wait finished faster in
+three pairs but took 10.4 seconds longer in the fourth. That one run
+brought aggregate throughput down by 11%.
+
+Both builds used `b072512` and the [same workload](#network-delay-during-collection).
+The current policy waits twice as long as the failed fragment PUT,
+up to 50 ms. The short policy waits for one PUT duration, up to 25 ms.
+Only the delay expression in `src/writer/once.rs` changed. Both builds
+check the ETag before recovery.
+
+| Added RTT (ms) | Wait | Conflicts | HTTP/key | Keys/s | Batch p50 (ms) | Batch p95 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Current | 434 | 43.99 | 6.86 | 929 | 2,115 |
+| 0 | Short | 658 | 46.76 | 6.09 | 929 | 2,948 |
+| 5 | Current | 362 | 36.76 | 3.97 | 1,028 | 5,081 |
+| 5 | Short | 472 | 35.67 | 5.83 | 899 | 1,942 |
+| 30 | Current | 129 | 27.24 | 2.62 | 2,199 | 4,763 |
+| 30 | Short | 287 | 28.47 | 2.72 | 1,814 | 6,450 |
+
+Each row combines four runs of 108 keys. Conflicts are totals, and
+latencies are medians of four per-run percentiles. Each build ran
+first twice across two fresh RustFS 1.0.6 servers. Host load varied.
+At 5 ms the [measured delay per HTTP attempt](etag-short-wait.csv)
+ranged from 5.37 to 8.44 ms, so the size of the gain is uncertain.
+
+### Keyed writer fairness
+
+Grouped retries reduced HTTP attempts in all eight final pairs, from
+22,141 to 15,454 in total. Caller retries fell from 21 to one. Both
+p95 and the longest wait fell in seven pairs. In the other pair, with
+30 ms of added delay and continuous collection, the worst wait rose
+from 5.64 to 8.58 seconds.
+
+Faster batches did not consistently improve fairness. Other writers
+finished more batches during a single wait in five pairs. The collector
+usually limits how far a fast writer can get ahead, which makes the
+unpaced case especially useful.
+
+We ran [four independent writers](../docs/testing.md#keep-writers-and-collection-running-together)
+for 12 rounds on RustFS 1.0.6. Each run checked 108 distinct keys in
+replay and again after collection. The unpaced case deferred replay
+and collection until all batches had finished. The other case ran
+collection throughout. Both used the same small snapshots.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=30 \
+  bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_unpaced -- --nocapture
+```
+
+The baseline (`cec3a51`, labeled `reload` in the data) rereads
+the receipt and manifest after moving a pending key to a new slot.
+The first experiment reused the successful
+update's ETag and the manifest just checked during recovery. At 30 ms
+it lowered p95 in all four pairs, but reduced throughput in both
+unpaced pairs. At 5 ms, p95 rose in two pairs.
+
+The second experiment kept two or more displaced keys together for up
+to four moves. It first verified that neither the batch nor any member
+won the old slot, then updated every receipt conditionally. This reduced
+requests and p95 in all four pairs, yet in the 30 ms unpaced run the
+longest wait rose from 7.76 to 13.23 seconds. Peers finished 29 batches
+during a single wait, up from 15.
+
+Resolving a pending shared key separately kept the other claims
+together. Even so, the unpaced peer count rose from 10 to 21 at 5 ms
+and from 17 to 19 at 30 ms. We kept grouped retries with the same
+16-attempt limit as single keys before falling back to individual retries.
+
+| Collection | Added RTT (ms) | Policy | Peer batches | Longest (s) | p95 (s) | HTTP/key | Keys/s |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| At end | 5 | Baseline | 12, 14 | 2.92 | 1.29 | 29.3 | 9.00 |
+| At end | 5 | Grouped | 11, 18 | 2.32 | 0.84 | 16.6 | 17.01 |
+| At end | 30 | Baseline | 17, 16 | 7.12 | 5.28 | 19.1 | 3.65 |
+| At end | 30 | Grouped | 15, 9 | 4.22 | 2.19 | 13.8 | 5.78 |
+| Continuous | 5 | Baseline | 7, 6 | 5.27 | 2.61 | 26.9 | 8.86 |
+| Continuous | 5 | Grouped | 10, 7 | 1.21 | 0.91 | 20.7 | 17.42 |
+| Continuous | 30 | Baseline | 6, 8 | 5.64 | 4.70 | 27.2 | 2.89 |
+| Continuous | 30 | Grouped | 7, 9 | 8.58 | 4.39 | 20.4 | 3.40 |
+
+Each row combines two runs in opposite execution orders. Peer counts
+show each run's maximum number of peer completions during one batch.
+Longest is the worst wait across both runs. The p95 column takes the
+median of the two run percentiles. Throughput and requests include
+replay and collection.
+
+The [run data](keyed-fairness.csv) includes per-writer times, peer counts
+and caller retries in execution order. Servers A and B tested receipt
+reuse, C tested group moves, D added separate handling of pending keys
+and E and F tested 16 attempts. Host load varied. Some builds and tests
+overlapped the runs, including the 30 ms collection pair on E. These
+short runs cannot establish a bound on how long a writer may wait.
+
+### Sustained keyed writers
+
+All writers made progress, but one went **109.3 seconds** without a
+completion in a two-minute run. With 32 writers and 30 ms of added
+delay, the slowest writer finished two batches while the fastest
+finished 21. In each 32-writer run, 30 of the 32 writers had at
+least one gap of 30 seconds or more. Seven writers waited at least
+a minute at 5 ms, and nine did at 30 ms.
+
+We ran the [timed soak](../docs/testing.md#soak-independent-writers)
+on RustFS 1.0.6 with the grouped retry policy from `b9bf810`. Each writer
+had its own S3 client. All producers competed on one log for 120 seconds
+before finishing their outstanding work. Replay verified all 4,842
+distinct keys across the six logs. After collection, a fresh writer
+recovered every original position from the receipts.
+
+| Added RTT (ms) | Writers | Batches | Per writer (min / median / max) | Longest gap (s) | Peer batches | Retries | HTTP attempts | Keys verified |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | 875 | 96 / 106.5 / 123 | 21.4 | 133 | 247 | 70,471 | 1,890 |
+| 5 | 16 | 182 | 6 / 11 / 17 | 72.3 | 86 | 193 | 36,215 | 414 |
+| 5 | 32 | 160 | 2 / 5 / 8 | 77.6 | 114 | 786 | 80,213 | 393 |
+| 30 | 8 | 355 | 28 / 42.5 / 73 | 42.8 | 122 | 51 | 24,720 | 800 |
+| 30 | 16 | 346 | 12 / 24 / 26 | 39.8 | 108 | 251 | 47,921 | 751 |
+| 30 | 32 | 254 | 2 / 7 / 21 | 109.3 | 230 | 792 | 82,801 | 594 |
+
+Batches and gaps cover the timed window. The peer count is the most
+batches that other writers finished during one append. That count, caller
+retries, HTTP attempts and keys include the final in-flight batch per
+writer. HTTP counts exclude setup, replay, collection and receipt checks.
+See the [per-writer results](keyed-soak.csv) for the full distribution.
+
+At 30 ms, going from eight to 32 writers raised HTTP attempts per
+verified key from 31 to 139. The same trend appeared at 5 ms, from
+37 to 204. Host load varied substantially, especially during the 5 ms
+sweep. Each combination ran once on a shared machine, so these numbers
+cannot isolate the effect of network delay or establish a safe writer
+limit.
+
+### Backoff after repeated slot losses
+
+[Randomizing the next retry](../docs/operations.md#retry-a-write-safely)
+reduced requests per key in every comparison. The longest gap between
+completions fell in five of six cases. At 32 writers with 30 ms of
+added delay, 13 writers went at least 30 seconds without a completion,
+down from 30. The worst gap fell from 109.3 to 43.0 seconds.
+
+There was a tradeoff at 32 writers with 5 ms of added delay. Fewer
+writers stalled for 30 seconds, but throughput fell 10% and the longest
+gap grew from 58.1 to 61.2 seconds.
+
+| Added RTT (ms) | Writers | Policy | Batches | Writers with 30 s gaps | Longest gap (s) | Retries/batch | HTTP/key |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | 8 | Baseline | 894 | 0 | 16.3 | 0.26 | 35.9 |
+| 5 | 8 | Backoff | 915 | 0 | 7.4 | 0.03 | 29.8 |
+| 5 | 16 | Baseline | 537 | 0 | 27.5 | 1.17 | 83.5 |
+| 5 | 16 | Backoff | 569 | 0 | 20.3 | 0.55 | 70.6 |
+| 5 | 32 | Baseline | 354 | 22 | 58.1 | 4.12 | 203.2 |
+| 5 | 32 | Backoff | 319 | 17 | 61.2 | 2.81 | 168.5 |
+| 30 | 8 | Baseline | 355 | 3 | 42.8 | 0.14 | 30.9 |
+| 30 | 8 | Backoff | 483 | 0 | 13.3 | 0.01 | 21.2 |
+| 30 | 16 | Baseline | 346 | 6 | 39.8 | 0.69 | 63.8 |
+| 30 | 16 | Backoff | 406 | 0 | 25.1 | 0.28 | 47.2 |
+| 30 | 32 | Baseline | 254 | 30 | 109.3 | 2.77 | 139.4 |
+| 30 | 32 | Backoff | 368 | 13 | 43.0 | 1.40 | 102.3 |
+
+We used the [two-minute soak](../docs/testing.md#soak-independent-writers)
+on RustFS 1.0.6. Compare `1064c37` with the same test and backoff enabled
+in the library. Each row represents one run. We repeated the 5 ms
+baseline after the backoff runs because the original had much higher
+host load. The 30 ms baseline comes from the earlier sweep. Load still
+varied, so treat the differences as local observations.
+
+Batches and gaps cover the common two-minute window. Caller retries
+per batch and HTTP attempts per distinct key include the final
+in-flight work. Replay and post-collection checks passed for all
+6,632 keys with backoff and 6,025 baseline keys. See the
+[per-writer results](keyed-backoff.csv) for the distribution.
+
 ### Refresh before publishing a snapshot plan
 
 The collector now conditionally reads the manifest before publishing a

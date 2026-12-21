@@ -596,7 +596,9 @@ pub enum Profile {
     /// for returning producers when multiple append calls were active.
     Throughput,
     /// Periodically let competing writers catch up after a burst of writes.
-    /// Refresh the manifest before claiming an idempotency key.
+    /// Refresh the manifest before claiming an idempotency key. After a
+    /// keyed slot conflict, briefly wait and check for publication before
+    /// attempting recovery.
     MultiWriter,
 }
 

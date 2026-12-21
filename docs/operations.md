@@ -136,6 +136,22 @@ it reads a fresh manifest before claiming a key. Choose `MultiWriter`
 for independent writers sharing a log. This profile always refreshes
 the manifest before a claim, at the cost of one additional GET.
 
+If another upload occupies the same slot, `MultiWriter` gives the owner
+time to publish a snapshot and manifest. It waits twice the duration of
+the failed create, capped at 50 ms per conflict, then checks the manifest
+ETag with HEAD. A change sends the writer back to the receipt. If the
+ETag still matches, the writer tries to publish the fragment with a
+conditional write. This can [reduce redundant requests](../benchmarks/results.md#competing-manifest-writes)
+at the cost of a delay when the other writer has stopped.
+
+If a keyed append has already moved to another slot and loses again,
+a changed manifest ETag triggers a [random pause](../benchmarks/results.md#backoff-after-repeated-slot-losses)
+before `MultiWriter` reads fresh state. The writer samples from zero to
+twice the duration of the failed fragment PUT after one move. Each
+additional move doubles the window up to 16 times the PUT duration,
+with a ceiling of 250 ms per pause. The first conflict and recovery
+of an orphan with an unchanged ETag incur no extra delay.
+
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
 The stored receipt always determines the result. A recent completed key
@@ -203,6 +219,14 @@ For an active, uncontended writer, one batch key takes four PUTs. With
 `n` fresh independent keys, the writer claims each key, publishes one
 fragment and its manifest, then completes each receipt. That takes
 `2n + 2` PUTs. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
+
+With `MultiWriter`, losing a slot can trigger a [group retry](../benchmarks/results.md#keyed-writer-fairness).
+The writer checks the published fragment against the batch upload ID and
+every member's individual upload ID. Only an unrelated winner lets it
+move the group. Every moved receipt must pass its ETag check before the
+new upload. If only some receipts move, each key remains independently
+recoverable. The writer can also finish a pending shared key separately
+while keeping other new records together.
 
 Each pending key in a shared fragment identifies the upload and its
 record index. Two identical records can therefore have different keys

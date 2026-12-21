@@ -816,3 +816,26 @@ async fn cancelling_after_one_delete_batch_preserves_the_plan() {
     );
     assert_eq!(replay(&storage, 1_002).await, [1_002u64 as u8]);
 }
+
+#[tokio::test]
+async fn multi_writer_resolves_its_own_hidden_fragment_retry() {
+    let store = Arc::new(FaultStore {
+        fault: Fault::FragmentConflict,
+        ..Default::default()
+    });
+    let writer =
+        s3wal::open_with_profile(store.clone(), "test", "writer", s3wal::Profile::MultiWriter)
+            .await
+            .unwrap();
+    let records = || vec![vec![1], vec![2]];
+    let first = writer.append_many_once("batch", records()).await.unwrap();
+    assert!(store.triggered.load(Ordering::SeqCst));
+    assert_eq!(first, LogPosition::from_offset(1));
+    writer.close().await.unwrap();
+    let audit = open_or_initialize(store, "test", "audit").await.unwrap();
+    assert_eq!(
+        audit.append_many_once("batch", records()).await.unwrap(),
+        first
+    );
+    assert_eq!(audit.append(vec![3]).await.unwrap(), first + 2usize);
+}

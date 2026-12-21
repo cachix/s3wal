@@ -40,6 +40,14 @@ pub(crate) fn validate_prefix(prefix: &str) -> std::result::Result<(), crate::Er
         .map_err(|_| crate::Error::InvalidPrefix(prefix.to_owned()))
 }
 
+/// A conditional conflict can be a retry of our own successful upload.
+pub(crate) enum FragmentConflict {
+    /// Compare the entire object, including the upload ID, immediately.
+    VerifyUpload,
+    /// The caller resolves the slot through its durable receipt.
+    ReconcileReceipt,
+}
+
 /// A shared handle to a single bucket.
 #[derive(Clone, Debug)]
 pub struct Storage(Arc<dyn ObjectStore>);
@@ -100,13 +108,12 @@ impl Storage {
         Ok(result.e_tag.map(ETag))
     }
 
-    /// Reconcile even a first-attempt conflict. The client itself may
-    /// have retried a completed PUT after losing the server's acknowledgement.
     pub(crate) async fn create_fragment(
         &self,
         key: &str,
         data: Vec<u8>,
         attributes: Option<object_store::Attributes>,
+        conflict: FragmentConflict,
     ) -> std::result::Result<(), crate::Error> {
         let path = object_path(key).map_err(Arc::new)?;
         let payload = bytes::Bytes::from(data);
@@ -126,6 +133,11 @@ impl Storage {
                     | StorageError::NotSupported { .. }
                     | StorageError::NotImplemented { .. }),
                 ) if !retried => return Err(Arc::new(err).into()),
+                Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. })
+                    if matches!(conflict, FragmentConflict::ReconcileReceipt) =>
+                {
+                    return Err(crate::Error::LogContentionRetry);
+                }
                 Err(err) => err,
             };
             // Compare the entire fragment, including its unique upload ID.

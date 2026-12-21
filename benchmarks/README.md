@@ -9,6 +9,8 @@ Run these commands from the repository root.
 | [Sustained producers](results.md#sustained-producers) | Continuous appends on a shared writer |
 | [Mixed traffic](results.md#mixed-traffic) | The first append after a burst |
 | [Writer contention](results.md#writer-contention) | Independent writers competing for one log |
+| [Keyed writer fairness](results.md#keyed-writer-fairness) | How many batches other writers finish while one batch waits |
+| [Sustained keyed writers](results.md#sustained-keyed-writers) | Progress per writer with 8, 16 and 32 independent clients |
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
 
@@ -49,7 +51,8 @@ To model a slower network, set `S3WAL_BENCH_RTT_MS` with `--idempotency`.
 The S3 transport waits half the requested delay before each HTTP call
 and half after it. The `added_ms` column reports the measured mean delay
 per request. Concurrent requests can overlap. The delay adds to the
-backend's own response time.
+backend's own response time. The same setting works with the
+[concurrent writer and collection tests](../docs/testing.md#keep-writers-and-collection-running-together).
 
 The suite also measures conditional appends, a 64-record batch, 16
 concurrent appends on one writer, changed and unchanged manifest refreshes,

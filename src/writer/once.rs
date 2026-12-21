@@ -3,18 +3,35 @@
 
 mod batch;
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{digest, Context, SHA256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::interfaces::{ManifestManagerFactory, ManifestPublisher};
-use crate::storage::{ETag, PutMode, Storage, StorageError};
+use crate::storage::{ETag, FragmentConflict, PutMode, Storage, StorageError};
 use crate::{
     now_micros, prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
+
+const CLAIM_ATTEMPTS: usize = 16;
+
+// Scale the retry window with store latency and prior displacements.
+// Cap the window before sampling so slow clients stay spread out.
+fn slot_backoff(put: Duration, moves: usize, sample: u64) -> Duration {
+    if moves == 0 {
+        return Duration::ZERO;
+    }
+    let window = put
+        .saturating_mul(1 << moves.min(4))
+        .min(Duration::from_millis(250));
+    window.mul_f64(sample as f64 / u64::MAX as f64)
+}
 
 fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
@@ -68,6 +85,12 @@ struct Receipt {
     // The original upload_id remains available for a standalone retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member: Option<Member>,
+}
+
+struct PublishedSlot {
+    bytes: Arc<Vec<u8>>,
+    decoded: crate::fragment::Decoded,
+    limit: LogPosition,
 }
 
 impl Receipt {
@@ -175,6 +198,7 @@ impl S3LogWriter {
         let read_first = self.inner.lock().unwrap().touch_recent(&key_hash);
 
         let mut claim = None;
+        let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
             match self.try_claim(&path, &payload, records.len()).await {
@@ -184,10 +208,10 @@ impl S3LogWriter {
             }
         }
 
-        // Only speculate for a fresh claim. A stale tail is fenced by
-        // fragment creation and manifest CAS. After any conflict, read
-        // the authoritative receipt and reconcile with a fresh manifest.
-        for _ in 0..16 {
+        // A successful create or move gives us the receipt and its ETag.
+        // Fragment creation and manifest CAS fence a stale tail. After a
+        // conflict, reload the receipt and reconcile with a fresh manifest.
+        for _ in 0..CLAIM_ATTEMPTS {
             let (publisher, mut receipt, tag) = if let Some(new) = claim.take() {
                 new
             } else {
@@ -247,9 +271,14 @@ impl S3LogWriter {
                 let Some(actual_position) = matched else {
                     // Only a different, published fragment can fence all late
                     // PUTs to this slot. CAS moves the claim to the new tail.
-                    Receipt::pending(payload.clone(), &current.manifest, records.len())?
-                        .save(storage, &path, tag.update())
-                        .await?;
+                    let moved =
+                        Receipt::pending(payload.clone(), &current.manifest, records.len())?;
+                    if let Some(tag) = moved.save(storage, &path, tag.update()).await? {
+                        // Start at the tail verified by identify_slot, which
+                        // may have advanced since the original lookup.
+                        claim = Some((publisher.fork_at(current)?, moved, tag));
+                        moves += 1;
+                    }
                     continue;
                 };
                 receipt.position = actual_position;
@@ -261,7 +290,7 @@ impl S3LogWriter {
                     return Err(Error::InvalidReceipt);
                 }
                 let Some(view) = self
-                    .publish_once(publisher, &receipt, bytes, sum, records.len())
+                    .publish_once(publisher, &receipt, bytes, sum, records.len(), moves)
                     .await?
                 else {
                     continue;
@@ -334,6 +363,38 @@ impl S3LogWriter {
         receipt: &Receipt,
         bytes: &[u8],
     ) -> Result<(Option<LogPosition>, ManifestAndWitness), Error> {
+        let position = receipt.position;
+        let (slot, current) = self.read_slot(manifest, receipt).await?;
+        let matched = if slot.bytes.as_slice() == bytes {
+            Some(position)
+        } else if let Some(member) = receipt
+            .member
+            .as_ref()
+            .filter(|m| m.upload_id == slot.decoded.upload_id)
+        {
+            // A batch may have won while an individual retry was in flight.
+            // Verify membership by upload identity, index and payload. Equal
+            // bytes alone cannot identify two operations with different keys.
+            let (at, data) = slot
+                .decoded
+                .records
+                .get(member.index as usize)
+                .ok_or(Error::InvalidReceipt)?;
+            if hash(data) != receipt.payload || *at >= slot.limit {
+                return Err(Error::InvalidReceipt);
+            }
+            Some(*at)
+        } else {
+            None
+        };
+        Ok((matched, current))
+    }
+
+    async fn read_slot(
+        &self,
+        manifest: &Manifest,
+        receipt: &Receipt,
+    ) -> Result<(PublishedSlot, ManifestAndWitness), Error> {
         let slot = receipt.slot;
         let position = receipt.position;
         // Publication won the race, possibly via orphan recovery.
@@ -369,28 +430,14 @@ impl S3LogWriter {
                 "receipt slot checksum mismatch".into(),
             ));
         }
-        let matched = if actual.as_slice() == bytes {
-            Some(position)
-        } else if let Some(member) = receipt
-            .member
-            .as_ref()
-            .filter(|m| m.upload_id == decoded.upload_id)
-        {
-            // A batch may have won while an individual retry was in flight.
-            // Verify membership by upload identity, index and payload. Equal
-            // bytes alone cannot identify two operations with different keys.
-            let (at, data) = decoded
-                .records
-                .get(member.index as usize)
-                .ok_or(Error::InvalidReceipt)?;
-            if hash(data) != receipt.payload || *at >= fragment.limit {
-                return Err(Error::InvalidReceipt);
-            }
-            Some(*at)
-        } else {
-            None
-        };
-        Ok((matched, current))
+        Ok((
+            PublishedSlot {
+                bytes: actual,
+                decoded,
+                limit: fragment.limit,
+            },
+            current,
+        ))
     }
 
     async fn publish_once(
@@ -400,6 +447,7 @@ impl S3LogWriter {
         bytes: Vec<u8>,
         sum: Setsum,
         count: usize,
+        moves: usize,
     ) -> Result<Option<ManifestAndWitness>, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
@@ -407,12 +455,41 @@ impl S3LogWriter {
         let position = receipt.position;
         let len = bytes.len() as u64;
         let fragment = prefixed_fragment_path(&factory.prefix, slot);
+        let started = (self.options.profile == crate::Profile::MultiWriter).then(Instant::now);
+        let conflict = if started.is_some() {
+            FragmentConflict::ReconcileReceipt
+        } else {
+            FragmentConflict::VerifyUpload
+        };
         match storage
-            .create_fragment(&fragment, bytes, self.fragment_attributes.clone())
+            .create_fragment(&fragment, bytes, self.fragment_attributes.clone(), conflict)
             .await
         {
             Ok(()) => (),
             Err(Error::LogContentionRetry) => {
+                if let Some(started) = started {
+                    // The owner may still need to write a snapshot and the
+                    // manifest. Allow two observed PUT times, but bound the
+                    // delay if the owner crashed or the store is slow.
+                    let put = started.elapsed();
+                    let delay = (put * 2).min(Duration::from_millis(50));
+                    tokio::time::sleep(delay).await;
+                    // A change can also be GC. Reconcile from the receipt
+                    // without inferring which upload won. Recovery still
+                    // uses a conditional write if the ETag matches.
+                    if !publisher.manifest_unchanged().await? {
+                        // Only stagger repeat contenders. Wait before the
+                        // fresh lookup, never while holding the next tail.
+                        if moves > 0 {
+                            let sample = RandomState::new().hash_one(started);
+                            let pause = slot_backoff(put, moves, sample);
+                            if !pause.is_zero() {
+                                tokio::time::sleep(pause).await;
+                            }
+                        }
+                        return Ok(None);
+                    }
+                }
                 // Help publish an orphan before deciding who owns this slot.
                 match publisher.recover().await {
                     Ok(()) | Err(Error::LogContentionRetry) => return Ok(None),
@@ -442,5 +519,23 @@ impl S3LogWriter {
             Err(e) => return Err(e),
         }
         Ok(Some(publisher.latest()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_backoff_scales_with_moves_and_caps_before_sampling() {
+        let ms = Duration::from_millis;
+        assert_eq!(slot_backoff(ms(10), 0, u64::MAX), Duration::ZERO);
+        assert_eq!(slot_backoff(ms(10), 1, u64::MAX), ms(20));
+        assert_eq!(slot_backoff(ms(10), 2, u64::MAX), ms(40));
+        assert_eq!(slot_backoff(ms(10), 4, u64::MAX), ms(160));
+        assert_eq!(slot_backoff(ms(10), 15, u64::MAX), ms(160));
+        assert_eq!(slot_backoff(ms(50), 4, u64::MAX), ms(250));
+        assert_eq!(slot_backoff(ms(50), 4, u64::MAX / 2), ms(125));
+        assert_eq!(slot_backoff(ms(50), 4, 0), Duration::ZERO);
     }
 }
