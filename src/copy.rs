@@ -1,17 +1,20 @@
 use object_store::Attributes;
 use setsum::Setsum;
 
-use crate::interfaces::{FragmentPointer, FragmentPublisher, ManifestManagerFactory};
+use crate::interfaces::s3::ManifestReservation;
+use crate::interfaces::{FragmentPointer, FragmentPublisher, ImportTarget};
 use crate::{Error, Limits, LogPosition, LogReaderTrait, Manifest};
 
 /// Copy a log from one prefix to another.
 ///
-/// The `manifest_factory` is used to initialize the target manifest. The target prefix is taken
-/// from the factory.
+/// Use a fresh destination prefix and a publisher and factory from the same
+/// call to [`crate::create_s3_factories`]. A nonempty copy reserves the
+/// destination before uploading. If interrupted, check for a completed
+/// manifest before retrying with a fresh prefix.
 pub async fn copy<
     P: FragmentPointer,
     FP: FragmentPublisher<FragmentPointer = P>,
-    MF: ManifestManagerFactory<FragmentPointer = P>,
+    MF: ImportTarget<FragmentPointer = P>,
 >(
     reader: &dyn LogReaderTrait,
     offset: LogPosition,
@@ -32,6 +35,8 @@ pub async fn copy<
         return Err(Error::internal(file!(), line!()));
     }
     if !fragments.is_empty() {
+        let reservation =
+            ManifestReservation::reserve(&manifest_factory, fragment_publisher).await?;
         let mut futures = vec![];
         for fragment in fragments.into_iter() {
             let pointer: P = P::try_create(fragment.seq_no, fragment.start)
@@ -69,7 +74,7 @@ pub async fn copy<
             initial_offset,
             initial_seq_no,
         };
-        manifest_factory.init_manifest(&manifest).await?;
+        reservation.publish(&manifest).await?;
     } else {
         let setsum = Setsum::default();
         let collected = Setsum::default();

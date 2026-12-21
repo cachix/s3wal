@@ -731,14 +731,34 @@ pub async fn upload_fragment(
     crate::storage::validate_prefix(prefix)?;
     let (buffer, setsum) = crate::fragment::encode(log_position, &messages, epoch_micros)?;
     let size = buffer.len();
-    storage
+    match storage
         .create_fragment(
             &path,
             buffer,
             fragment_attributes,
             crate::storage::FragmentConflict::VerifyUpload,
         )
-        .await?;
+        .await
+    {
+        Err(Error::LogContentionRetry) => {
+            // A stale PUT can recreate a deleted key after our original upload
+            // was published and collected. Only a fresh manifest read *after*
+            // seeing different bytes can rule out retirement of this slot.
+            let (manifest, _) = super::s3::manifest_load(&Default::default(), storage, prefix)
+                .await
+                .map_err(|_| Error::LogContentionFailure)?
+                .ok_or(Error::LogContentionFailure)?;
+            if manifest
+                .initial_seq_no
+                .is_some_and(|first| fragment_identifier < first)
+                || log_position < manifest.oldest_timestamp()
+            {
+                return Err(Error::LogContentionFailure);
+            }
+            return Err(Error::LogContentionRetry);
+        }
+        other => other?,
+    }
     Ok((unprefixed_path, setsum, size))
 }
 
@@ -1737,38 +1757,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_upload_fragment_returns_retry_on_already_exists() {
+    async fn conflicting_upload_requires_a_live_slot_to_retry() {
         let storage = crate::storage::Storage::in_memory();
         let prefix = "test-upload-bytes-retry";
-        let fragment_identifier = FragmentSeqNo::from_u64(42);
-        let unprefixed_path = crate::unprefixed_fragment_path(fragment_identifier);
-        let path = format!("{prefix}/{unprefixed_path}");
-        // Pre-populate the path so that IfNotExist triggers AlreadyExists.
+        let upload = || {
+            upload_fragment(
+                &storage,
+                prefix,
+                FragmentSeqNo::BEGIN,
+                LogPosition::from_offset(1),
+                vec![vec![1, 2, 3]],
+                None,
+                1_000_000,
+            )
+        };
+        upload().await.unwrap();
+        // Even identical records have different upload IDs. Without a
+        // manifest the conflicting object alone cannot establish a winner.
+        assert!(matches!(upload().await, Err(Error::LogContentionFailure)));
+        ManifestManager::initialize(&Default::default(), &storage, prefix, "test")
+            .await
+            .unwrap();
+        assert!(matches!(upload().await, Err(Error::LogContentionRetry)));
         storage
             .put_bytes(
-                &path,
-                b"pre-existing data".to_vec(),
-                crate::storage::PutOptions::default(),
+                &crate::manifest::manifest_path(prefix),
+                b"invalid".to_vec(),
+                Default::default(),
             )
             .await
-            .expect("pre-population should succeed");
-        let messages = vec![vec![1, 2, 3]];
-        let result = upload_fragment(
-            &storage,
-            prefix,
-            fragment_identifier,
-            LogPosition::from_offset(1),
-            messages,
-            None,
-            1_000_000,
-        )
-        .await;
-        let err = result.expect_err("upload_fragment should fail with LogContentionRetry");
-        println!("upload_fragment_returns_retry_on_already_exists: err={err:?}");
-        assert!(
-            matches!(err, Error::LogContentionRetry),
-            "expected LogContentionRetry, got {err:?}"
-        );
+            .unwrap();
+        assert!(matches!(upload().await, Err(Error::LogContentionFailure)));
     }
 
     #[tokio::test]

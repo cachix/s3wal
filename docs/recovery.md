@@ -98,6 +98,14 @@ ordinary upload, the writer compares the entire object including its
 upload ID. A missing read alone cannot rule out late delivery. A repeated
 create uses the same path and bytes.
 
+Different bytes at `F[s]` exclude the original upload only if the slot
+has not been retired. Read `M` **after** observing the mismatch. If
+`first <= s` and `low <= start`, monotonic retention proves the competing
+object was still protected from deletion at the time of the comparison.
+Otherwise a stale writer could have recreated the key after the original
+upload was published and collected. Return `Indeterminate` in that case
+or if the fresh manifest cannot be read.
+
 The [collector](../src/writer.rs) installs replacement snapshots before
 saving `G`. A saved plan alone cannot authorize deletion. On restart the
 collector verifies the plan against the manifest, finishes committed

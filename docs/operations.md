@@ -44,6 +44,23 @@ Use `s3wal::open_reader(store, prefix).await?` for replay with read-only
 credentials. It returns `Error::UninitializedLog` for a missing manifest.
 Only opening a writer can recover an unpublished upload.
 
+### Copy or bootstrap a log
+
+Use a fresh destination prefix and the paired factories returned by
+`create_s3_factories`. For a nonempty import, `copy` and
+`LogWriter::bootstrap` reserve the destination by creating
+`manifest/MANIFEST` with a unique `s3wal-initializing` marker. If the
+key already exists, the import returns `Error::AlreadyInitialized`
+before uploading any fragments. Empty imports create the final manifest
+directly.
+
+Readers and writers see `Error::InitializationIncomplete` until the
+importer replaces the marker using its ETag. If an import is interrupted,
+check the destination with `open_reader`. The final update may have
+succeeded even if its reply was lost. If the importer has stopped and
+the marker remains, retry with a fresh prefix. Leave the marker in place
+so delayed uploads cannot be recovered as ordinary appends.
+
 ### Drain a shared writer
 
 `log.flush().await?` waits for previously admitted calls and detached
@@ -415,8 +432,14 @@ leaves the next position available for other appends.
 
 If a conditional fragment upload returns an ambiguous error, the writer
 reads that key and compares its bytes, including the upload ID. A match lets
-publication continue. A different fragment means another writer took the
-slot. If the store reports a generic PUT error and the read returns
+publication continue. If the bytes differ, the writer reads the latest
+manifest to check whether the slot has been retired. A stale writer can
+recreate a deleted key after the original record was consumed and
+collected. A retired slot or an unavailable manifest makes the result
+`Indeterminate`. Only a slot at or above the retention boundary permits
+a retry after a mismatch.
+
+If the store reports a generic PUT error and the read returns
 `NotFound`, the writer repeats the conditional create once at the same
 key with identical bytes and upload ID. A late original request competes
 for that same slot. If readback still cannot resolve the upload, the
