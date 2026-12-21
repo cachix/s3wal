@@ -22,6 +22,7 @@ enum Fault {
     DelayFragmentAck,
     DeleteUnavailable,
     SecondDeleteUnavailable,
+    BlockSecondBatch,
     FlatListingOnly,
 }
 
@@ -47,7 +48,10 @@ impl ObjectStore for FaultStore {
     async fn put_opts(&self, k: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
         if matches!(
             self.fault,
-            Fault::DeleteUnavailable | Fault::SecondDeleteUnavailable | Fault::FlatListingOnly
+            Fault::DeleteUnavailable
+                | Fault::SecondDeleteUnavailable
+                | Fault::BlockSecondBatch
+                | Fault::FlatListingOnly
         ) {
             return self.inner.put_opts(k, p, o).await;
         }
@@ -144,6 +148,10 @@ impl ObjectStore for FaultStore {
         x: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let call = self.delete_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fault == Fault::BlockSecondBatch && call == 2 {
+            self.stored.notify_one();
+            return Box::pin(futures::stream::pending());
+        }
         if (self.fault == Fault::DeleteUnavailable && self.triggered.load(Ordering::SeqCst))
             || (self.fault == Fault::SecondDeleteUnavailable && call == 2)
         {
@@ -773,4 +781,61 @@ async fn recovery_survives_a_failed_probe_then_a_lost_manifest_ack() {
     let audit = open_or_initialize(store, "test", "audit").await.unwrap();
     crate::common::assert_numbered_replay(&audit, 3).await;
     audit.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_after_one_delete_batch_preserves_the_plan() {
+    use super::gc_recovery::{open, replay, seed, PREFIX};
+    let store = Arc::new(FaultStore {
+        fault: Fault::BlockSecondBatch,
+        ..Default::default()
+    });
+    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let writer = seed(&storage, 1_002).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    // Cancel after one successful batch, while the second is in flight.
+    tokio::select! {
+        result = writer.garbage_collect(&gc, None) => panic!("unexpected completion: {result:?}"),
+        _ = store.stored.notified() => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("second batch never started"),
+    }
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    let resumed = open(&storage, "resumed").await;
+    resumed
+        .garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        storage
+            .list_prefix(&format!("{PREFIX}/log"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(replay(&storage, 1_002).await, [1_002u64 as u8]);
+}
+
+#[tokio::test]
+async fn multi_writer_resolves_its_own_hidden_fragment_retry() {
+    let store = Arc::new(FaultStore {
+        fault: Fault::FragmentConflict,
+        ..Default::default()
+    });
+    let writer =
+        s3wal::open_with_profile(store.clone(), "test", "writer", s3wal::Profile::MultiWriter)
+            .await
+            .unwrap();
+    let records = || vec![vec![1], vec![2]];
+    let first = writer.append_many_once("batch", records()).await.unwrap();
+    assert!(store.triggered.load(Ordering::SeqCst));
+    assert_eq!(first, LogPosition::from_offset(1));
+    writer.close().await.unwrap();
+    let audit = open_or_initialize(store, "test", "audit").await.unwrap();
+    assert_eq!(
+        audit.append_many_once("batch", records()).await.unwrap(),
+        first
+    );
+    assert_eq!(audit.append(vec![3]).await.unwrap(), first + 2usize);
 }

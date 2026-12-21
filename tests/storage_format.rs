@@ -196,6 +196,7 @@ fn rejects_bad_v2_roots_and_unsupported_versions() {
         original["s3wal-v2"].clone(),
         json!({"s3wal-v1":original["s3wal-v2"]}),
         json!({"s3wal-v3":original["s3wal-v2"]}),
+        json!({"s3wal-v4":original["s3wal-v2"]}),
     ] {
         assert!(matches!(
             decode_manifest(&serde_json::to_vec(&bad).unwrap()),

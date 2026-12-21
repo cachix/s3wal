@@ -161,17 +161,29 @@ pub async fn destroy<P: FragmentPointer>(
     destroy_garbage(&storage, prefix).await?;
     destroy_dangling_snapshots(&storage, prefix).await?;
     destroy_dangling_fragments(&storage, prefix).await?;
-    let root = format!("{prefix}/idempotency/v1/");
-    for path in storage.list_prefix(&root).await.map_err(Arc::new)? {
-        let hash = path.strip_prefix(&root).ok_or(Error::InvalidReceipt)?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    let admission = format!("{prefix}/admission/");
+    for path in storage.list_prefix(&admission).await.map_err(Arc::new)? {
+        if path
+            .strip_prefix(&admission)
+            .is_some_and(crate::writer::valid_ticket)
         {
-            return Err(Error::InvalidReceipt);
+            delete_file(
+                &storage,
+                prefix,
+                path.strip_prefix(&format!("{prefix}/")).unwrap(),
+            )
+            .await?;
         }
-        delete_file(&storage, prefix, &format!("idempotency/v1/{hash}")).await?;
+    }
+    for folder in ["v1", "archive"] {
+        let root = format!("{prefix}/idempotency/{folder}/");
+        for path in storage.list_prefix(&root).await.map_err(Arc::new)? {
+            let hash = path
+                .strip_prefix(&root)
+                .filter(|s| crate::writer::valid_hash(s))
+                .ok_or(Error::InvalidReceipt)?;
+            delete_file(&storage, prefix, &format!("idempotency/{folder}/{hash}")).await?;
+        }
     }
     manifest_publisher.destroy().await?;
     let possible_files = storage.list_prefix(prefix).await.map_err(Arc::new)?;

@@ -2,13 +2,19 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
-use futures::stream::BoxStream;
+use futures::{stream::BoxStream, StreamExt};
 use object_store::{path::Path, *};
-use s3wal::{prefixed_fragment_path, FragmentSeqNo, LogPosition, S3LogWriter, Storage};
-use tokio::sync::Notify;
+use s3wal::{
+    prefixed_fragment_path, FragmentSeqNo, LogPosition, ManifestManager, ManifestPublisher,
+    S3LogWriter, Snapshot, Storage,
+};
+use tokio::sync::{Barrier, Notify};
 
 use crate::gc_recovery::{open, replay, PREFIX};
 
@@ -19,19 +25,48 @@ enum At {
     Published,
     ReceiptRead,
     BeforeSnapshot,
+    BeforeSnapshotPut,
+    BeforeManifest,
+    BeforeReceiptUpdate,
+    BeforeTicketHead,
+    BeforeCreate,
     BeforeFragment,
     FragmentRead,
 }
 
 #[derive(Debug)]
-struct Gate {
+pub(super) struct Gate {
     disk: Arc<dyn ObjectStore>,
     at: Mutex<Option<At>>,
+    puts: AtomicUsize,
+    manifest_conflicts: AtomicUsize,
+    reads: AtomicUsize,
+    manifest_puts: AtomicUsize,
+    maintenance_reads: AtomicUsize,
+    fail_next_snapshot: AtomicBool,
+    snapshot_puts: AtomicUsize,
+    snapshot_creates: AtomicUsize,
     paused: Notify,
     resume: Notify,
+    handoff: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Gate {
+    pub(super) fn report(clients: &[Arc<Gate>]) {
+        let total = |counter: fn(&Gate) -> &AtomicUsize| {
+            clients
+                .iter()
+                .map(|g| counter(g).load(Ordering::Relaxed))
+                .sum::<usize>()
+        };
+        eprintln!(
+            "clients={} snapshot_puts={} snapshot_creates={} manifest_puts={} manifest_conflicts={} puts={} reads={}",
+            clients.len(), total(|g| &g.snapshot_puts), total(|g| &g.snapshot_creates),
+            total(|g| &g.manifest_puts), total(|g| &g.manifest_conflicts),
+            total(|g| &g.puts), total(|g| &g.reads)
+        );
+    }
+
     // Drop the returned future to simulate a crash, or resume and await
     // it after the collector has changed the manifest.
     async fn hold<F: Future>(&self, at: At, operation: F) -> Pin<Box<F>>
@@ -69,8 +104,41 @@ impl std::fmt::Display for Gate {
 #[async_trait::async_trait]
 impl ObjectStore for Gate {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        if path.as_ref().ends_with("/MANIFEST") {
+            self.manifest_puts.fetch_add(1, Ordering::Relaxed);
+            self.pause(At::BeforeManifest).await;
+        }
+        if path.as_ref().ends_with(".s3wal") {
+            self.pause(At::BeforeCreate).await;
+        }
         let create = matches!(opts.mode, PutMode::Create);
-        let result = self.disk.put_opts(path, data, opts).await?;
+        if !create && path.as_ref().contains("/idempotency/") {
+            self.pause(At::BeforeReceiptUpdate).await;
+        }
+        if path.as_ref().contains("/snapshot/") {
+            self.snapshot_puts.fetch_add(1, Ordering::Relaxed);
+            self.pause(At::BeforeSnapshotPut).await;
+            if self.fail_next_snapshot.swap(false, Ordering::Relaxed) {
+                return Err(Error::Generic {
+                    store: "gate",
+                    source: "injected snapshot failure".into(),
+                });
+            }
+            let result = self.disk.put_opts(path, data, opts).await?;
+            self.snapshot_creates.fetch_add(1, Ordering::Relaxed);
+            return Ok(result);
+        }
+        let result = self.disk.put_opts(path, data, opts).await;
+        if path.as_ref().ends_with("/MANIFEST")
+            && matches!(
+                &result,
+                Err(Error::Precondition { .. } | Error::AlreadyExists { .. })
+            )
+        {
+            self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = result?;
         if path.as_ref().contains("/idempotency/") {
             self.pause(if create { At::Claimed } else { At::Updated })
                 .await;
@@ -82,7 +150,21 @@ impl ObjectStore for Gate {
     }
 
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let key = path.as_ref();
+        if key.contains("/admission/") && opts.head {
+            self.pause(At::BeforeTicketHead).await;
+        }
+        if key.ends_with("/manifest/MANIFEST") {
+            let handoff = self.handoff.lock().unwrap().clone();
+            if let Some(barrier) = handoff {
+                barrier.wait().await;
+                self.handoff.lock().unwrap().take();
+            }
+        }
+        if key.ends_with("/gc/GARBAGE") || key.ends_with("/manifest/MANIFEST") {
+            self.maintenance_reads.fetch_add(1, Ordering::Relaxed);
+        }
         if key.contains("/snapshot/") {
             self.pause(At::BeforeSnapshot).await;
         } else if key.ends_with(".s3wal") {
@@ -111,7 +193,18 @@ impl ObjectStore for Gate {
         self.disk.delete_stream(paths)
     }
     fn list(&self, path: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.disk.list(path)
+        let entries = self.disk.list(path);
+        if path.is_some_and(|p| p.as_ref().ends_with("/admission")) {
+            if let Some(barrier) = self.handoff.lock().unwrap().clone() {
+                return futures::stream::once(async move {
+                    barrier.wait().await;
+                    entries
+                })
+                .flatten()
+                .boxed();
+            }
+        }
+        entries
     }
     async fn list_with_delimiter(&self, path: Option<&Path>) -> Result<ListResult> {
         self.disk.list_with_delimiter(path).await
@@ -142,11 +235,24 @@ async fn collect(log: &S3LogWriter, cutoff: u64) {
 }
 
 fn network() -> (Arc<Gate>, Arc<Storage>) {
+    measured(crate::support::store())
+}
+
+pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
-        disk: crate::support::store(),
+        disk,
         at: Mutex::new(None),
+        puts: AtomicUsize::new(0),
+        manifest_conflicts: AtomicUsize::new(0),
+        reads: AtomicUsize::new(0),
+        manifest_puts: AtomicUsize::new(0),
+        maintenance_reads: AtomicUsize::new(0),
+        fail_next_snapshot: AtomicBool::new(false),
+        snapshot_puts: AtomicUsize::new(0),
+        snapshot_creates: AtomicUsize::new(0),
         paused: Notify::new(),
         resume: Notify::new(),
+        handoff: Mutex::new(None),
     });
     let store = Arc::new(Storage::new(gate.clone()));
     (gate, store)
@@ -244,6 +350,21 @@ async fn collection_after_fragment_read() {
     for complete in [false, true] {
         race(At::FragmentRead, complete, 4).await;
     }
+}
+
+#[tokio::test]
+async fn retry_follows_a_receipt_compacted_during_fragment_read() {
+    let (gate, store, peer) = setup().await;
+    let client = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::FragmentRead, client.append_once("b", vec![7]))
+        .await;
+    assert_eq!(peer.append_once("b", vec![7]).await.unwrap(), pos(3));
+    collect(&peer, 4).await;
+    assert_eq!(s3wal::compact_receipts(&store, PREFIX).await.unwrap(), 1);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 4).await, [4]);
 }
 
 #[tokio::test]
@@ -381,4 +502,579 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
         Err(s3wal::Error::IdempotencyExpired)
     ));
     assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn refreshed_collection_still_requires_a_conditional_write() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 3).await;
+    let collector = open(&store, "collector").await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            collector.garbage_collect(&gc, Some(pos(2))),
+        )
+        .await;
+    writer.append(vec![4]).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionDurable)
+    ));
+    assert_eq!(crate::gc_recovery::replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn delayed_cleanup_cannot_reset_a_successors_plan() {
+    use crate::gc_recovery::{replay, seed};
+    let (gate, store) = network();
+    let writer = seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    // Hold the acknowledgement of the first collector's manifest PUT.
+    let pending = gate
+        .hold(At::Published, writer.garbage_collect(&gc, Some(pos(3))))
+        .await;
+    let next = open(&store, "next").await;
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert!(next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    let before = gate.maintenance_reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    // The original collector has both the committed plan and the
+    // manifest that acknowledged it. It must not reload either one.
+    assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), before);
+    assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
+    next.garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(replay(&store, 6).await, [6, 7, 8]);
+}
+
+#[tokio::test]
+async fn snapshot_rollover_with_a_moving_cursor() {
+    let (gate, store) = network();
+    let writer = open(&store, "writer").await;
+    // Keep nine records at each cutoff. The cutoff repeatedly
+    // splits a leaf as the writer rolls up pairs of snapshots.
+    for i in 1..=64u8 {
+        assert_eq!(writer.append(vec![i]).await.unwrap(), pos(i.into()));
+        if i >= 16 && i % 4 == 0 {
+            collect(&writer, u64::from(i - 8)).await;
+        }
+    }
+    assert_eq!(replay(&store, 56).await, (56..=64).collect::<Vec<_>>());
+    collect(&writer, 65).await;
+    let puts = gate.snapshot_puts.load(Ordering::Relaxed);
+    let creates = gate.snapshot_creates.load(Ordering::Relaxed);
+    eprintln!("64 appends, {puts} snapshot PUT attempts, {creates} snapshots created");
+    assert!(creates > 0);
+    assert_eq!(
+        puts, creates,
+        "a single writer attempted duplicate snapshots"
+    );
+    assert!(store
+        .list_prefix(&format!("{PREFIX}/snapshot"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+async fn publisher(gate: &Arc<Gate>, prefix: &str) -> ManifestManager {
+    // Match independent open calls that wrap the same bucket client.
+    ManifestManager::new(
+        Default::default(),
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+        Arc::new(Storage::new(gate.clone())),
+        prefix.into(),
+        "publisher".into(),
+        Arc::new(()),
+        Arc::new(()),
+    )
+    .await
+    .unwrap()
+}
+
+async fn pending_snapshot() -> (Arc<Gate>, ManifestManager, ManifestManager, Snapshot) {
+    let (gate, store) = network();
+    let writer = open(&store, "seed").await;
+    writer.append(vec![1]).await.unwrap();
+    writer.append(vec![2]).await.unwrap();
+    let manifest = writer.manifest_and_witness().await.unwrap().manifest;
+    let snapshot = manifest
+        .generate_snapshot(
+            s3wal::SnapshotOptions {
+                fragment_rollover_threshold: 1,
+                ..Default::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    let owner = publisher(&gate, PREFIX).await;
+    let peer = publisher(&gate, PREFIX).await;
+    (gate, owner, peer, snapshot)
+}
+
+#[tokio::test]
+async fn overlapping_snapshot_creates_share_only_the_current_put() {
+    let (gate, owner, peer, snapshot) = pending_snapshot().await;
+    let blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let mut copy = snapshot.clone();
+    copy.writer = "helper".into();
+    let mut helper = std::pin::pin!(peer.snapshot_install(&copy));
+    assert!(futures::poll!(&mut helper).is_pending());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+    gate.resume.notify_one();
+    let (first, second) = tokio::join!(blocked, helper);
+    assert_eq!(first.unwrap(), snapshot.to_pointer());
+    assert_eq!(second.unwrap(), snapshot.to_pointer());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+
+    // Collection can retire this key before it is needed again.
+    let path = Path::from(format!("{PREFIX}/{}", snapshot.path));
+    gate.disk.delete(&path).await.unwrap();
+    peer.snapshot_install(&copy).await.unwrap();
+    assert_eq!(gate.snapshot_creates.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn cancelled_snapshot_upload_releases_waiters() {
+    check_takeover(false).await;
+}
+
+#[tokio::test]
+async fn failed_snapshot_upload_releases_waiters_before_backoff() {
+    check_takeover(true).await;
+}
+
+async fn check_takeover(fail: bool) {
+    let (gate, owner, peer, snapshot) = pending_snapshot().await;
+    let mut blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let mut helper = std::pin::pin!(peer.snapshot_install(&snapshot));
+    assert!(futures::poll!(&mut helper).is_pending());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+    if fail {
+        gate.fail_next_snapshot.store(true, Ordering::Relaxed);
+        gate.resume.notify_one();
+        // Keep the owner alive but stop polling it during retry backoff.
+        assert!(futures::poll!(&mut blocked).is_pending());
+    } else {
+        drop(blocked);
+    }
+    let pointer = tokio::time::timeout(std::time::Duration::from_secs(10), helper)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pointer, snapshot.to_pointer());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 2);
+    assert_eq!(gate.snapshot_creates.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn snapshot_uploads_are_isolated_by_client_and_prefix() {
+    let (gate, owner, _, snapshot) = pending_snapshot().await;
+    let blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let (other, _) = network();
+    for (client, prefix) in [(&other, PREFIX), (&gate, "another")] {
+        let store = Storage::new(client.clone());
+        ManifestManager::initialize(&Default::default(), &store, prefix, "seed")
+            .await
+            .unwrap();
+        let writer = publisher(client, prefix).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            writer.snapshot_install(&snapshot),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        store
+            .get(&format!("{prefix}/{}", snapshot.path))
+            .await
+            .unwrap();
+    }
+    drop(blocked);
+}
+
+async fn competing_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store) = network();
+    let owner = open(&store, "owner").await;
+    let peer = crate::gc_recovery::open_with_profile(
+        &store,
+        "peer",
+        s3wal::Profile::MultiWriter,
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+    )
+    .await;
+    (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn pending_shared_key_keeps_private_claims_together() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, owner.append_once("shared", vec![1]))
+            .await,
+    );
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    let batch = vec![("shared", vec![1]), ("a", vec![2]), ("b", vec![3])];
+    let positions = peer.append_keyed(batch.clone()).await.unwrap();
+    assert_eq!(positions, [pos(1), pos(2), pos(3)]);
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 2);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_keyed(batch).await.unwrap(), positions);
+}
+
+#[tokio::test]
+async fn displaced_batch_moves_as_one_fragment_and_keeps_member_positions() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let mut batch = Box::pin(peer.append_keyed(vec![("a", vec![7]), ("b", vec![7])]));
+    // Repeatedly displace both keys with unrelated uploads of identical bytes.
+    for index in 1..=5 {
+        let paused = gate.hold(At::BeforeCreate, batch.as_mut()).await;
+        assert_eq!(
+            owner
+                .append_once(&format!("other-{index}"), vec![7])
+                .await
+                .unwrap(),
+            pos(index)
+        );
+        gate.resume.notify_one();
+        drop(paused);
+    }
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    assert_eq!(batch.await.unwrap(), [pos(6), pos(7)]);
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(7));
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(6));
+    assert_eq!(replay(&store, 1).await, [7; 7]);
+}
+
+#[tokio::test]
+async fn displaced_batch_never_moves_a_member_that_won_alone() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let batch = gate
+        .hold(
+            At::BeforeCreate,
+            peer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]),
+        )
+        .await;
+    // Leave the winning member pending, so its receipt ETag still matches.
+    drop(
+        gate.hold(At::Published, owner.append_once("b", vec![2]))
+            .await,
+    );
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(2), pos(1)]);
+    assert_eq!(replay(&store, 1).await, [2, 1]);
+}
+
+#[tokio::test]
+async fn losing_one_member_update_prevents_the_entire_batch_upload() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let batch = gate
+        .hold(
+            At::BeforeCreate,
+            peer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]),
+        )
+        .await;
+    assert_eq!(owner.append_once("other", vec![0]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    // Between checking the winning fragment and moving both receipts,
+    // a solo retry moves and commits b. Its old ETag can no longer match.
+    let batch = gate.hold(At::FragmentRead, batch).await;
+    assert_eq!(owner.append_once("b", vec![2]).await.unwrap(), pos(2));
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(3), pos(2)]);
+    assert_eq!(replay(&store, 1).await, [0, 2, 1]);
+}
+
+#[tokio::test]
+async fn interrupted_batch_move_is_recoverable_by_individual_keys() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    // Force a second chunk so that the last member is still at slot 1
+    // when the first move is interrupted.
+    let entries: Vec<_> = (1..=17u8).map(|id| (id.to_string(), vec![id])).collect();
+    let batch = gate
+        .hold(At::BeforeCreate, peer.append_keyed(entries.clone()))
+        .await;
+    assert_eq!(owner.append_once("other", vec![0]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    drop(gate.hold(At::Updated, batch).await);
+    drop(peer);
+    let audit = open(&store, "audit").await;
+    for (key, data) in entries {
+        let expected = pos(u64::from(data[0]) + 1);
+        assert_eq!(audit.append_once(&key, data).await.unwrap(), expected);
+    }
+    assert_eq!(replay(&store, 1).await, (0..=17).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn moved_claim_can_publish_without_rereading_the_receipt_or_manifest() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![2]))
+            .await,
+    );
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    let moved = gate
+        .hold(At::Updated, peer.append_once("peer", vec![2]))
+        .await;
+    let before = gate.reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(2));
+    assert_eq!(gate.reads.load(Ordering::Relaxed), before);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![3]))
+            .await,
+    );
+    assert_eq!(owner.append_once("first", vec![1]).await.unwrap(), pos(1));
+    // The move to slot 2 is durable but the response is delayed. Another
+    // writer wins that slot and finishes the pending key at slot 3.
+    let moved = gate
+        .hold(At::Updated, peer.append_once("peer", vec![3]))
+        .await;
+    assert_eq!(owner.append_once("second", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(owner.append_once("peer", vec![3]).await.unwrap(), pos(3));
+    collect(&owner, 3).await;
+    let stable = owner.manifest_and_witness().await.unwrap();
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(3));
+    assert_eq!(owner.manifest_and_witness().await.unwrap(), stable);
+    // A delayed PUT can recreate a retired key. The sweep must preserve
+    // the live fragment, including across restart.
+    owner.cleanup_retired_fragments().await.unwrap();
+    assert_eq!(replay(&store, 3).await, [3]);
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("peer", vec![3]).await.unwrap(), pos(3));
+}
+
+#[tokio::test]
+async fn published_slot_skips_stale_recovery_write() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let delayed = gate
+        .hold(At::Claimed, peer.append_once("peer", vec![2]))
+        .await;
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    let before = gate.manifest_puts.load(Ordering::Relaxed);
+    let reads = gate.reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(delayed.await.unwrap(), pos(2));
+    // Generation fence, conditional GET, winning fragment and retention check.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 4);
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
+    assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
+            .await,
+    );
+    drop(owner);
+    assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(peer.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+async fn queued_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store, owner, peer) = competing_writers().await;
+    // Lose the first slot to put the independent writer into the queue.
+    let first = gate
+        .hold(At::Claimed, peer.append_once("first", vec![2]))
+        .await;
+    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    assert_eq!(first.await.unwrap(), pos(2));
+    (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn final_ticket_list_overlaps_the_manifest_read() {
+    let (gate, store, _owner, peer) = queued_writers().await;
+    let predecessor = format!("{PREFIX}/admission/{:048x}", 0);
+    store
+        .put_bytes(&predecessor, vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let waiting = gate
+        .hold(
+            At::BeforeTicketHead,
+            peer.append_keyed(vec![("a", vec![3]), ("b", vec![4])]),
+        )
+        .await;
+    store.delete(&predecessor).await.unwrap();
+
+    // Neither request can complete before the other starts.
+    *gate.handoff.lock().unwrap() = Some(Arc::new(Barrier::new(2)));
+    gate.resume.notify_one();
+    let positions = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("serialized LIST and manifest GET")
+        .unwrap();
+    assert!(gate.handoff.lock().unwrap().is_none());
+    assert_eq!(positions, [pos(3), pos(4)]);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn released_ticket_allows_a_peer_to_finish_the_receipt() {
+    let (gate, store, owner, peer) = queued_writers().await;
+    let queue = format!("{PREFIX}/admission");
+    let publishing = gate
+        .hold(At::BeforeManifest, peer.append_once("last", vec![3]))
+        .await;
+    assert_eq!(store.list_prefix(&queue).await.unwrap().len(), 1);
+    gate.resume.notify_one();
+    let mut committing = gate.hold(At::BeforeReceiptUpdate, publishing).await;
+    // Drive the real DELETE even while the receipt PUT is paused.
+    tokio::select! {
+        result = &mut committing => panic!("acknowledged before receipt update: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !store.list_prefix(&queue).await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }) => result.expect("ticket held during receipt update"),
+    }
+    assert_eq!(owner.append_once("last", vec![3]).await.unwrap(), pos(3));
+    gate.resume.notify_one();
+    assert_eq!(committing.await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn displaced_writer_still_recovers_an_orphan_at_the_next_slot() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    drop(
+        gate.hold(At::Claimed, peer.append_once("peer", vec![3]))
+            .await,
+    );
+    assert_eq!(owner.append_once("one", vec![1]).await.unwrap(), pos(1));
+
+    // The peer has moved to slot 2. Crash the owner between its fragment
+    // and manifest PUTs so the peer must recover it before moving again.
+    let moved = gate
+        .hold(At::BeforeCreate, peer.append_once("peer", vec![3]))
+        .await;
+    drop(
+        gate.hold(At::BeforeManifest, owner.append_once("two", vec![2]))
+            .await,
+    );
+    gate.resume.notify_one();
+    assert_eq!(moved.await.unwrap(), pos(3));
+    assert_eq!(peer.append_once("two", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn publication_after_etag_check_still_fences_recovery() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let original = gate
+        .hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
+        .await;
+    // The conditional GET finds an unchanged manifest. Stop the helper
+    // as it reads the unpublished fragment and let the owner win.
+    let helper = gate
+        .hold(At::BeforeFragment, peer.append_once("peer", vec![2]))
+        .await;
+    gate.resume.notify_one();
+    assert_eq!(original.await.unwrap(), pos(1));
+    gate.resume.notify_one();
+    assert_eq!(helper.await.unwrap(), pos(2));
+    assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 1);
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn cancelled_coalescing_leader_does_not_strand_its_followers() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::open_with_profile(
+        &store,
+        "shared",
+        s3wal::Profile::Throughput,
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+    )
+    .await;
+    let mut leader = Box::pin(writer.append_once("leader", vec![1]));
+    assert!(futures::poll!(&mut leader).is_pending());
+    let mut follower = Box::pin(writer.append_once("follower", vec![2]));
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(gate.hold(At::BeforeCreate, leader).await);
+    let at = tokio::time::timeout(std::time::Duration::from_secs(10), follower)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(writer.append_once("follower", vec![2]).await.unwrap(), at);
+    let other = writer.append_once("leader", vec![1]).await.unwrap();
+    assert_ne!(other, at);
+    assert_eq!(
+        writer
+            .reader(Default::default())
+            .await
+            .unwrap()
+            .next_write_timestamp()
+            .await
+            .unwrap(),
+        pos(3)
+    );
+}
+
+#[tokio::test]
+async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
+    use futures::TryStreamExt;
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 12).await;
+    let mut stream = writer.replay_from(pos(1));
+    let blocked = gate.hold(At::BeforeFragment, stream.try_next()).await;
+    collect(&writer, 9).await;
+    gate.resume.notify_one();
+    assert!(blocked.await.is_err());
+    assert_eq!(replay(&store, 9).await, [9, 10, 11, 12]);
+}
+
+#[tokio::test]
+async fn scale_recovery_requests() {
+    for cut in [At::Claimed, At::BeforeManifest, At::Published, At::Updated] {
+        let requests = crate::requests::Requests::default();
+        let (gate, store) = measured(crate::support::store_with_connector(requests.clone()));
+        let log = open(&store, "writer").await;
+        requests.take();
+        drop(gate.hold(cut, log.append_once("key", vec![42])).await);
+        log.close().await.unwrap();
+        let interrupted = requests.take();
+        let peer = open(&store, "peer").await;
+        let reopen = requests.take();
+        assert_eq!(peer.append_once("key", vec![42]).await.unwrap(), pos(1));
+        eprintln!(
+            "recovery cut={cut:?} interrupted={interrupted:?} reopen={reopen:?} retry={:?}",
+            requests.take()
+        );
+        assert_eq!(replay(&store, 1).await, [42]);
+    }
 }

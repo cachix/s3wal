@@ -34,7 +34,7 @@ pub fn snapshot_setsum(path: &str) -> Result<Setsum, Error> {
     let setsum = path
         .strip_prefix("snapshot/SNAPSHOT.")
         .ok_or_else(|| Error::CorruptManifest(format!("unparseable snapshot path: {}", path,)))?;
-    let setsum = Setsum::from_hexdigest(setsum).ok_or_else(|| {
+    let setsum = crate::parse_setsum(setsum).ok_or_else(|| {
         Error::CorruptManifest(format!("unparseable snapshot setsum in {}", path,))
     })?;
     Ok(setsum)
@@ -290,6 +290,9 @@ impl Snapshot {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Manifest {
+    /// Digest of the immutable receipt index on a compacted log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_archive: Option<String>,
     #[serde(
         deserialize_with = "super::deserialize_setsum",
         serialize_with = "super::serialize_setsum"
@@ -315,6 +318,7 @@ impl Manifest {
     /// Generate a new manifest that's empty and suitable for initialization.
     pub fn new_empty(writer: &str) -> Self {
         Self {
+            receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
             acc_bytes: 0,
@@ -368,45 +372,27 @@ impl Manifest {
                 fragments: vec![],
             });
         }
-        if self.fragments.len() >= snapshot_options.fragment_rollover_threshold {
-            let mut setsum = Setsum::default();
-            let mut fragments = vec![];
-            for fragment in self.fragments.iter() {
-                // NOTE(rescrv):  When taking a snapshot, it's important that we keep around
-                // one fragment so that the max seq no is always calculable.
-                //
-                // Otherwise, a low-traffic log could be compacted into a state where all of
-                // its fragments have been compacted and therefore the implicit fragment seq no
-                // for each fragment is zero.  This wedges the manifest manager.
-                //
-                // The fix is to keep around the last fragment.
-                if fragments.len() < snapshot_options.fragment_rollover_threshold
-                    && self
-                        .fragments
-                        .iter()
-                        .map(|f| f.seq_no)
-                        .max()
-                        .unwrap_or(FragmentSeqNo::from_u64(0))
-                        != fragment.seq_no
-                {
-                    setsum += fragment.setsum;
-                    fragments.push(fragment.clone());
-                }
-            }
-            if fragments.len() >= snapshot_options.fragment_rollover_threshold {
-                let path = unprefixed_snapshot_path(setsum);
-                tracing::info!("generating snapshot {path}");
-                return Some(Snapshot {
-                    path,
-                    depth: 1,
-                    setsum,
-                    writer,
-                    snapshots: vec![],
-                    fragments,
-                });
-            }
+        // Fragments are in sequence order. Leave the newest one in the
+        // manifest so the next sequence number is always recoverable.
+        let count = snapshot_options.fragment_rollover_threshold;
+        if count == 0 || self.fragments.len() <= count {
+            return None;
         }
-        None
+        let fragments = self.fragments[..count].to_vec();
+        let mut setsum = Setsum::default();
+        for fragment in &fragments {
+            setsum += fragment.setsum;
+        }
+        let path = unprefixed_snapshot_path(setsum);
+        tracing::info!("generating snapshot {path}");
+        Some(Snapshot {
+            path,
+            depth: 1,
+            setsum,
+            writer,
+            snapshots: vec![],
+            fragments,
+        })
     }
 
     /// Given a snapshot, apply it to the manifest.  This modifies the manifest to refer to the
@@ -836,6 +822,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -878,6 +865,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
                 "307d93deb6b3e91525dc277027bc34958d8f1e74965e4c027820c3596e0f2847",
@@ -892,6 +880,7 @@ mod tests {
         };
         assert!(manifest.scrub().is_ok());
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
                 "6c5b5ee2c5e741a8d190d215d6cb2802a57ce0d3bb5a1a0223964e97acfa8083",
@@ -932,6 +921,7 @@ mod tests {
             .unwrap(),
         };
         let mut manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -948,6 +938,7 @@ mod tests {
         manifest.apply_fragment(fragment2);
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
                     "307d93deb6b3e91525dc277027bc34958d8f1e74965e4c027820c3596e0f2847",
@@ -1023,6 +1014,7 @@ mod tests {
             .unwrap(),
         };
         let mut manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: fragment1.setsum + fragment2.setsum,
             collected: Setsum::default(),
@@ -1043,6 +1035,7 @@ mod tests {
         manifest.apply_fragment(fragment3.clone());
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
                     "70ff5599703548d61cc7fa9d53d66d61be4e52ff4bf84b07ad45d6d96b174af4"
@@ -1069,6 +1062,7 @@ mod tests {
     #[test]
     fn manifest_limiting_log_position_with_initial_offset() {
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1101,6 +1095,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest_with_fragment = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1127,6 +1122,7 @@ mod tests {
     #[test]
     fn manifest_minimum_log_position_with_initial_offset() {
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1155,6 +1151,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest_with_fragment = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1194,6 +1191,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1214,6 +1212,7 @@ mod tests {
     #[test]
     fn manifest_serialization_with_initial_offset() {
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1237,6 +1236,7 @@ mod tests {
         );
 
         let manifest_none = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1256,6 +1256,7 @@ mod tests {
     #[test]
     fn manifest_fragment_operations_with_initial_offset() {
         let mut manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1282,6 +1283,7 @@ mod tests {
         manifest.apply_fragment(fragment.clone());
 
         let expected_manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: fragment.setsum,
             collected: Setsum::default(),
@@ -1319,6 +1321,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1359,6 +1362,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1394,6 +1398,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1411,6 +1416,7 @@ mod tests {
         );
 
         let empty_manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1456,6 +1462,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "test_writer".to_string(),
             setsum: Setsum::from_hexdigest(
                 "307d93deb6b3e91525dc277027bc34958d8f1e74965e4c027820c3596e0f2847",
@@ -1550,6 +1557,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
                 "307d93deb6b3e91525dc277027bc34958d8f1e74965e4c027820c3596e0f2847",
@@ -1597,6 +1605,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "snapshot-writer".to_string(),
             setsum: snapshot_setsum + fragment.setsum,
             collected: Setsum::default(),
@@ -1618,6 +1627,7 @@ mod tests {
     #[test]
     fn manifest_and_witness_serde_round_trip_with_initial_offset() {
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1651,6 +1661,7 @@ mod tests {
         )
         .unwrap();
         let manifest = Manifest {
+            receipt_archive: None,
             writer: "gc-writer".to_string(),
             setsum: Setsum::default(),
             collected: collected_setsum,
@@ -1669,4 +1680,14 @@ mod tests {
         assert_eq!(original, deserialized);
         assert_eq!(deserialized.manifest.collected, collected_setsum);
     }
+}
+
+#[test]
+fn rejects_multibyte_digests_without_slicing_inside_a_character() {
+    let digest = format!("0é{}", "0".repeat(61));
+    assert_eq!(digest.len(), 64);
+    assert!(snapshot_setsum(&format!("snapshot/SNAPSHOT.{digest}")).is_err());
+    let mut m = serde_json::to_value(Manifest::new_empty("test")).unwrap();
+    m["setsum"] = serde_json::Value::String(digest);
+    assert!(serde_json::from_value::<Manifest>(m).is_err());
 }

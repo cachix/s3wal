@@ -182,6 +182,11 @@ async fn snapshot_load(
             None
         }
     };
+    crate::metrics::event(if cached.is_some() {
+        "snapshot_hit"
+    } else {
+        "snapshot_miss"
+    });
     let snapshot = match cached {
         Some(snapshot) => Some(snapshot),
         None => uncached_snapshot_load(throttle, storage, prefix, pointer).await?,
@@ -206,6 +211,7 @@ async fn uncached_snapshot_load(
     let mut retries = 0;
     let path = format!("{}/{}", prefix, pointer.path_to_snapshot);
     loop {
+        tracing::trace!(name: "snapshot_get", "reading snapshot");
         match storage.get_with_e_tag(&path).await.map_err(Arc::new) {
             Ok((ref snapshot, _)) => {
                 let snapshot: Snapshot = serde_json::from_slice(snapshot).map_err(|e| {
@@ -259,6 +265,15 @@ pub(crate) fn validate_paths(
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
+    if manifest
+        .receipt_archive
+        .as_deref()
+        .is_some_and(|s| !crate::writer::valid_hash(s))
+    {
+        return Err(Error::CorruptManifest(
+            "invalid receipt archive digest".into(),
+        ));
+    }
     manifest
         .scrub()
         .map_err(|e| Error::CorruptManifest(e.to_string()))?;
@@ -438,4 +453,14 @@ fn writer_preserves_the_frozen_v2_manifest_fields() {
     let encoded = encode_manifest(&manifest).unwrap();
     let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
     assert_eq!(json(&encoded), json(bytes));
+}
+
+#[test]
+fn compaction_keeps_the_same_manifest_format() {
+    let mut manifest = Manifest::new_empty("test");
+    manifest.receipt_archive = Some("ab".repeat(32));
+    let encoded = encode_manifest(&manifest).unwrap();
+    let root: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(root["s3wal-v2"]["receipt_archive"], "ab".repeat(32));
+    assert_eq!(decode_manifest(&encoded).unwrap(), manifest);
 }

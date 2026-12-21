@@ -7,6 +7,7 @@ use crate::storage::{Storage, StorageError};
 use crate::interfaces::FragmentConsumer;
 use crate::{Error, Fragment, LogPosition, LogReaderOptions};
 
+#[derive(Clone)]
 pub struct S3FragmentPuller {
     storage: Arc<Storage>,
     prefix: String,

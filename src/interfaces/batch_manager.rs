@@ -37,6 +37,27 @@ impl BatchWindow {
     }
 }
 
+// Include spare Vec capacity so tiny slices of large allocations and
+// empty records cannot accumulate indefinitely behind a slow upload.
+const QUEUE_LIMIT: usize = 8192;
+const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+fn retained_bytes(work: &AppendWork) -> usize {
+    let vectors = work
+        .messages
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<u8>>());
+    let data = work
+        .messages
+        .iter()
+        .map(Vec::capacity)
+        .fold(vectors, usize::saturating_add);
+    work.options
+        .iter()
+        .flat_map(|o| &o.admission_metadata)
+        .fold(data, |sum, m| sum.saturating_add(m.len()))
+}
+
 /// ManagerState captures the state necessary to batch manifests.
 #[derive(Debug)]
 #[allow(clippy::type_complexity)]
@@ -50,6 +71,7 @@ struct ManagerState {
     pin_generation: u64,
     fragment_pins: usize,
     pinned_bytes: usize,
+    queued_bytes: usize,
     enqueued: Vec<AppendWork>,
     admission_metadata: Vec<Vec<Arc<[u8]>>>,
     tearing_down: bool,
@@ -138,6 +160,7 @@ struct BatchCoordination {
 /// validation failures and cancelled requests to make progress without an explicit cleanup call.
 #[must_use = "dropping the pin allows its fragment generation to publish"]
 pub struct FragmentPin {
+    pub(crate) permit: Option<crate::writer::Permit>,
     coordination: Option<Arc<BatchCoordination>>,
     generation: u64,
     reserved_bytes: usize,
@@ -253,6 +276,9 @@ fn count_compatible_required_fragment_starts(
 fn take_selected_work(state: &mut ManagerState, split_off: usize) -> Vec<AppendWork> {
     let mut work = std::mem::take(&mut state.enqueued);
     state.enqueued = work.split_off(split_off);
+    for selected in &work {
+        state.queued_bytes = state.queued_bytes.saturating_sub(retained_bytes(selected));
+    }
     let mut admission_metadata = std::mem::take(&mut state.admission_metadata);
     state.admission_metadata = admission_metadata.split_off(split_off);
     debug_assert_eq!(work.len(), admission_metadata.len());
@@ -317,6 +343,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
                     pin_generation: 0,
                     fragment_pins: 0,
                     pinned_bytes: 0,
+                    queued_bytes: 0,
                     enqueued: Vec::new(),
                     admission_metadata: Vec::new(),
                     tearing_down: false,
@@ -384,6 +411,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     state.fragment_pins += 1;
                     state.pinned_bytes = state.pinned_bytes.saturating_add(reserved_bytes);
                     return Ok(FragmentPin {
+                        permit: None,
                         coordination: Some(Arc::clone(&self.coordination)),
                         generation: state.pin_generation,
                         reserved_bytes,
@@ -396,6 +424,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
 
     /// Enqueue work to be published.
     async fn push_work(&self, work: AppendWork, pin: Option<FragmentPin>) {
+        let bytes = retained_bytes(&work);
         let is_pinned = pin.is_some();
         if pin.as_ref().is_some_and(|pin| {
             !pin.belongs_to(&self.coordination) || !pin.reserves(work.byte_count())
@@ -421,6 +450,10 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             let _ = work.tx.send(Err(Error::LogContentionRetry));
             self.coordination.writable.notify_one();
         } else if state.backoff
+            // Preserve reservations and let a single oversized append
+            // make progress when the queue drains.
+            || (!is_pinned && !state.enqueued.is_empty() &&
+                (state.enqueued.len()>=QUEUE_LIMIT || state.queued_bytes.saturating_add(bytes)>QUEUE_BYTES))
             || (!is_pinned
                 && state.fragment_pins > 0
                 && !state.can_reserve(
@@ -428,6 +461,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     self.options.throttle_fragment.batch_size_bytes,
                 ))
         {
+            crate::metrics::event("backpressure");
             let _ = work.tx.send(Err(Error::Backoff));
             self.coordination.writable.notify_one();
         } else {
@@ -443,7 +477,9 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                 }
             }
             state.admission_metadata.push(work.admission_metadata());
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
             state.enqueued.push(work);
+            crate::metrics::queue("ordinary", state.enqueued.len());
             // Throughput callers yield before trying to claim the batch.
             // Retain a wakeup even if the submitting future is cancelled.
             if self.options.profile == crate::Profile::Throughput {
@@ -463,6 +499,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
         // We're shutting down.  Throw the work away.
         if state.tearing_down {
             state.enqueued.clear();
+            state.queued_bytes = 0;
             state.admission_metadata.clear();
             self.coordination.writable.notify_one();
             return Ok(None);
@@ -593,6 +630,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
             let mut state = self.coordination.state.lock().unwrap();
             state.tearing_down = true;
             state.admission_metadata.clear();
+            state.queued_bytes = 0;
             std::mem::take(&mut state.enqueued)
         };
         for work in enqueued {
@@ -694,7 +732,12 @@ pub async fn upload_fragment(
     let (buffer, setsum) = crate::fragment::encode(log_position, &messages, epoch_micros)?;
     let size = buffer.len();
     storage
-        .create_fragment(&path, buffer, fragment_attributes)
+        .create_fragment(
+            &path,
+            buffer,
+            fragment_attributes,
+            crate::storage::FragmentConflict::VerifyUpload,
+        )
         .await?;
     Ok((unprefixed_path, setsum, size))
 }
@@ -1297,6 +1340,24 @@ mod tests {
             .expect("second waiter should acquire a pin");
         drop(first_pin);
         drop(second_pin);
+    }
+
+    #[tokio::test]
+    async fn stalled_queue_bounds_empty_records_and_shutdown_releases_waiters() {
+        let batch = immediate_s3_batch_manager();
+        let mut queued = Vec::new();
+        for _ in 0..QUEUE_LIMIT {
+            queued.push(enqueue_s3(&batch, Vec::new(), None).await);
+        }
+        assert!(matches!(
+            enqueue_s3(&batch, Vec::new(), None).await.await.unwrap(),
+            Err(Error::Backoff)
+        ));
+        batch.shutdown_prepare();
+        batch.shutdown_finish();
+        for rx in queued {
+            assert!(matches!(rx.await.unwrap(), Err(Error::LogContentionRetry)));
+        }
     }
 
     #[tokio::test]

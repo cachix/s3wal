@@ -282,14 +282,20 @@ impl ManifestManager {
     /// behind retention. This age check is only an optimization. The
     /// conditional writes still decide whether the slot can be published.
     pub(crate) fn fork_for_append(&self) -> Option<Self> {
-        let staging = {
+        let view = {
             let current = self.staging.lock().unwrap();
             if current.tearing_down || current.last_batch.elapsed() >= Duration::from_secs(1) {
                 return None;
             }
-            Staging::new(current.stable.clone()).ok()?
+            current.stable.clone()
         };
-        Some(Self {
+        self.fork_at(view).ok()
+    }
+
+    /// Build an independent publisher at a verified manifest and ETag.
+    pub(crate) fn fork_at(&self, view: ManifestAndWitness) -> Result<Self, Error> {
+        let staging = Staging::new(view)?;
+        Ok(Self {
             refresh_before_recovery: self.refresh_before_recovery,
             throttle: self.throttle,
             snapshot: self.snapshot,
@@ -348,9 +354,9 @@ impl ManifestManager {
         Err(Error::LogContentionRetry)
     }
 
-    // A keyed append publishes with a separate manager. Keep subsequent
-    // regular appends and GC on this handle current, but never move an
-    // assigned slot, replace queued work, or interfere with an active PUT.
+    // A keyed append or GC refresh can observe a newer manifest.
+    // Never move an assigned slot, replace queued work or interfere
+    // with an active PUT.
     pub(crate) fn observe_publication(&self, view: ManifestAndWitness) {
         let Ok(_guard) = self.do_work_mutex.try_lock() else {
             return;
@@ -395,8 +401,14 @@ impl ManifestManager {
                 let mut staging = self.staging.lock().unwrap();
                 staging.pull_work(self)
             };
-            if let Some((_, old_e_tag, new_manifest, next_seq_no_to_apply, snapshot, notifiers)) =
-                work
+            if let Some((
+                mut base,
+                old_e_tag,
+                mut new_manifest,
+                next_seq_no_to_apply,
+                snapshot,
+                notifiers,
+            )) = work
             {
                 if let Some(snapshot) = snapshot {
                     if let Err(err) = self.snapshot_install(&snapshot).await {
@@ -406,7 +418,26 @@ impl ManifestManager {
                         continue;
                     }
                 }
-                match self.install(Some(&old_e_tag), &new_manifest).await {
+                let mut installed = self.install(Some(&old_e_tag), &new_manifest).await;
+                // Compaction can advance just the archive pointer. Rebase
+                // only when the entire remaining manifest is identical.
+                // Any other change requires the normal recovery protocol.
+                if matches!(installed, Err(Error::LogContentionDurable)) {
+                    if let Ok(ManifestRefresh::Changed(view)) =
+                        Self::refresh(&self.throttle, &self.storage, &self.prefix, &old_e_tag).await
+                    {
+                        let generation = &view.manifest.receipt_archive;
+                        if generation.is_some() && generation != &base.receipt_archive {
+                            base.receipt_archive = generation.clone();
+                            if view.manifest == base {
+                                crate::metrics::event("publication_rebase");
+                                new_manifest.receipt_archive = generation.clone();
+                                installed = self.install(Some(&view.witness), &new_manifest).await;
+                            }
+                        }
+                    }
+                }
+                match installed {
                     Ok(e_tag) => {
                         // SAFETY(rescrv):  Mutex poisoning.
                         {
@@ -467,6 +498,7 @@ impl ManifestManager {
     ) -> Result<(), Error> {
         let writer = writer.to_string();
         let initial = Manifest {
+            receipt_archive: None,
             writer,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -576,6 +608,7 @@ impl ManifestManager {
                 }
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
+                    tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
                     // NOTE(rescrv):  This is "durable" because it's a manifest failure.  See the
                     // comment in the Error enum for why this makes sense.
                     return Err(Error::LogContentionDurable);
@@ -624,6 +657,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         };
         // The refresh is only a hint. The conditional PUT still protects
         // against a writer that wins after our read.
+        crate::metrics::event("orphan_recovery");
         let fragment_seq_no = fragment.seq_no;
         self.mark_dirty
             .mark_dirty(fragment.start, (fragment.limit - fragment.start) as usize)
@@ -745,6 +779,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     // Given garbage that has already been written to S3, apply the garbage collection to this
     // manifest.
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
+        // Snapshot traversal can outlive several appends. Refresh only
+        // these plans and only adopt a newer view on an idle manager.
+        // pull_work still checks the plan and install still uses If-Match.
+        if !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty() {
+            let witness = self.staging.lock().unwrap().stable.witness.clone();
+            match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
+                .instrument(tracing::debug_span!("gc_refresh"))
+                .await?
+            {
+                ManifestRefresh::Changed(latest) => self.observe_publication(*latest),
+                ManifestRefresh::Unchanged => {}
+                ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+            }
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {
@@ -805,34 +853,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             .scrub()
             .map_err(|e| Error::CorruptManifest(e.to_string()))?;
         super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+        let path = format!("{}/{}", self.prefix, snapshot.path);
+        let payload = bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
+            Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
+        })?);
         let exp_backoff = crate::backoff::ExponentialBackoff::new(
             self.throttle.throughput as f64,
             self.throttle.headroom as f64,
         );
         let mut retry_count = 0;
         loop {
-            let path = format!("{}/{}", self.prefix, snapshot.path);
-            let payload = serde_json::to_string(&snapshot)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
-                })?
-                .into_bytes();
-            let options = PutOptions::from(PutMode::Create);
-            match self.storage.put_bytes(&path, payload, options).await {
-                Ok(_) => {
-                    return Ok(snapshot.to_pointer());
-                }
-                Err(StorageError::AlreadyExists { path: _, source: _ })
-                | Err(StorageError::Precondition { path: _, source: _ }) => {
-                    // NOTE(rescrv):  This is something of a lie.  We know that someone put the
-                    // file before us, and we know the setsum of the file is embedded in the path.
-                    // Because the setsum is only calculable if you have the file and we assume
-                    // non-malicious code, anyone who puts the same setsum as us has, in all
-                    // likelihood, put something referencing the same content as us.
-                    return Ok(snapshot.to_pointer());
-                }
+            match self.storage.create_snapshot(&path, payload.clone()).await {
+                Ok(()) => return Ok(snapshot.to_pointer()),
                 Err(e) => {
-                    tracing::error!("error uploading manifest: {e:?}");
+                    tracing::error!("error uploading snapshot: {e:?}");
                     let backoff = exp_backoff.next();
                     if backoff > Duration::from_secs(60) || retry_count >= 3 {
                         return Err(Arc::new(e).into());
@@ -975,6 +1009,7 @@ mod tests {
         assert!(staging.fragments.is_empty());
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "init in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),
@@ -988,6 +1023,7 @@ mod tests {
         );
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "manager in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),

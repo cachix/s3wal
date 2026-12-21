@@ -1,14 +1,17 @@
+mod coalesce;
 mod once;
+pub use once::archive::{cleanup_receipt_archive, compact_receipts};
+pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::Attributes;
 use opentelemetry::trace::TraceContextExt;
-use tracing::{Instrument, Level};
+use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::interfaces::s3::fragment_uploader::S3FragmentUploader;
@@ -16,6 +19,7 @@ use crate::interfaces::{
     FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,
     ManifestPublisher,
 };
+use crate::storage::ETag;
 use crate::{
     classify_append_result, AppendOptions, AppendOutcome, AppendWork, BatchManager, CursorStore,
     CursorStoreOptions, Error, ExponentialBackoff, Fragment, FragmentPin, FragmentSeqNo, Garbage,
@@ -37,9 +41,11 @@ pub struct EpochWriter<
     MP: ManifestPublisher<P> = ManifestManager,
 > {
     epoch: u64,
+    closed: bool,
     // These hashes only decide whether to try GET or conditional PUT first.
     recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
+    admission: once::Admission,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
@@ -50,8 +56,10 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     fn default() -> Self {
         Self {
             epoch: 0,
+            closed: false,
             recent_keys: Default::default(),
             writer: None,
+            admission: Default::default(),
             pending: None,
         }
     }
@@ -73,6 +81,10 @@ impl MarkDirty for () {
 
 ///////////////////////////////////////////// LogWriter ////////////////////////////////////////////
 
+// Shared by the submitter and any detached upload. A pin carries its
+// admission through submission so a waiting flush cannot block its owner.
+pub(crate) type Permit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
 pub struct LogWriter<
     P: FragmentPointer,
     FP: FragmentManagerFactory<FragmentPointer = P>,
@@ -84,6 +96,10 @@ pub struct LogWriter<
     new_manifest_publisher: MP,
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
+    archive: once::archive::Archive,
+    snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
+    keyed: coalesce::Keyed,
+    lifecycle: Arc<tokio::sync::RwLock<()>>,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
 }
@@ -92,11 +108,13 @@ impl crate::S3LogWriter {
     // Both factories have already validated the prefix when opening this
     // writer. The stream can own a reader without borrowing the writer.
     pub(crate) fn stream_reader(&self) -> LogReader {
-        LogReader::new(
+        let mut reader = LogReader::new(
             self.new_manifest_publisher.read.clone(),
             self.new_fragment_publisher.build_fragment_puller(),
             self.new_manifest_publisher.build_manifest_reader(),
-        )
+        );
+        reader.replay_cache = self.snapshots.clone();
+        reader
     }
 }
 
@@ -131,6 +149,10 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
+            snapshots: Default::default(),
+            keyed: Default::default(),
+            lifecycle: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -157,6 +179,10 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
+            snapshots: Default::default(),
+            keyed: Default::default(),
+            lifecycle: Default::default(),
             reopen_protection,
             fragment_attributes,
         };
@@ -264,7 +290,44 @@ impl<
         Ok(())
     }
 
-    /// This will close the log.
+    async fn admit(&self) -> Result<Permit, Error> {
+        let permit = self.lifecycle.clone().read_owned().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
+        Ok(Arc::new(permit))
+    }
+
+    /// Wait for earlier appends and detached uploads on this handle to finish.
+    /// Drop or submit outstanding fragment pins first. This is a barrier.
+    /// Individual append results still determine durability. Reconcile
+    /// cancelled or ambiguous requests separately.
+    pub async fn flush(&self) -> Result<(), Error> {
+        let _exclusive = self.lifecycle.write().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
+        Ok(())
+    }
+
+    /// Drain as in [Self::flush], then stop the writer, including all shared
+    /// references to this handle. Safe to repeat. Readers remain independent.
+    pub async fn shutdown(&self) -> Result<(), Error> {
+        let _exclusive = self.lifecycle.write().await;
+        let writer = {
+            let _guard = self.reopen_protection.lock().await;
+            let mut inner = self.inner.lock().unwrap();
+            inner.closed = true;
+            inner.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.close().await?;
+        }
+        Ok(())
+    }
+
+    /// Consume the writer and stop its worker. Use [Self::shutdown] to
+    /// first drain work whose submitting future was dropped.
     pub async fn close(self) -> Result<(), Error> {
         // SAFETY(rescrv):  Mutex poisoning.
         let writer = { self.inner.lock().unwrap().writer.take() };
@@ -320,6 +383,19 @@ impl<
         options: Option<AppendOptions>,
         pin: Option<FragmentPin>,
     ) -> Result<LogPosition, Error> {
+        let _timer = crate::metrics::timer("append");
+        let permit = match pin.as_ref().and_then(|pin| pin.permit.as_ref()) {
+            Some(permit)
+                if Arc::ptr_eq(
+                    tokio::sync::OwnedRwLockReadGuard::rwlock(permit),
+                    &self.lifecycle,
+                ) =>
+            {
+                permit.clone()
+            }
+            Some(_) => return Err(Error::LogContentionRetry),
+            None => self.admit().await?,
+        };
         let retry_contention_internally = pin.is_none()
             && match options.as_ref() {
                 Some(options) => options.required_fragment_start.is_none(),
@@ -332,7 +408,8 @@ impl<
                 let options = options.clone();
                 let pin = pin.take();
                 let log = Arc::clone(log);
-                async move { log.append(messages, options, pin).await }
+                let permit = permit.clone();
+                async move { log.append(messages, options, pin, permit).await }
             };
         self.handle_errors_and_contention(once_log_append_many, retry_contention_internally)
             .await
@@ -347,11 +424,14 @@ impl<
     ///
     /// Returns an error when the writer cannot open or is shutting down.
     pub async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
+        let permit = self.admit().await?;
         let (writer, _) = self.ensure_open().await?;
-        writer
+        let mut pin = writer
             .batch_manager
             .acquire_fragment_pin(reserved_bytes)
-            .await
+            .await?;
+        pin.permit = Some(permit);
+        Ok(pin)
     }
 
     pub async fn reader(
@@ -360,11 +440,9 @@ impl<
     ) -> Option<LogReader<P, FP::Consumer, MP::Consumer>> {
         let fragment_consumer = self.new_fragment_publisher.make_consumer().await.ok()?;
         let manifest_consumer = self.new_manifest_publisher.make_consumer().await.ok()?;
-        Some(LogReader::new(
-            options,
-            fragment_consumer,
-            manifest_consumer,
-        ))
+        let mut reader = LogReader::new(options, fragment_consumer, manifest_consumer);
+        reader.replay_cache = self.snapshots.clone();
+        Some(reader)
     }
 
     pub async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error> {
@@ -387,6 +465,7 @@ impl<
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<bool, Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -404,6 +483,7 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -411,6 +491,7 @@ impl<
                 async move {
                     log.garbage_collect_phase2_update_manifest(&options, None)
                         .await
+                        .map(|_| ())
                 }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
@@ -421,11 +502,15 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
                 let log = Arc::clone(log);
-                async move { log.garbage_collect_phase3_delete_garbage(&options).await }
+                async move {
+                    log.garbage_collect_phase3_delete_garbage(&options, None)
+                        .await
+                }
             };
         self.handle_errors_and_contention(once_log_garbage_collect, true)
             .await
@@ -436,6 +521,7 @@ impl<
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
+        let _timer = crate::metrics::timer("gc");
         let once_log_garbage_collect =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let options = options.clone();
@@ -512,6 +598,7 @@ impl<
                     return Err(Error::LogContentionFailure);
                 }
                 Err(Error::LogContentionRetry) => {
+                    crate::metrics::event("contention");
                     self.shutdown_epoch(epoch);
                     if !retry_contention_internally {
                         return Err(Error::LogContentionRetry);
@@ -556,6 +643,9 @@ impl<
         uploaded: Option<&Fragment>,
     ) -> Result<Option<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64)>, Error> {
         let _guard = self.reopen_protection.lock().await;
+        if self.inner.lock().unwrap().closed {
+            return Err(Error::LogClosed);
+        }
         for _ in 0..3 {
             let (epoch, pending) = {
                 // SAFETY(rescrv):  Mutex poisoning.
@@ -777,6 +867,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         messages: Vec<Vec<u8>>,
         options: Option<AppendOptions>,
         pin: Option<FragmentPin>,
+        permit: Permit,
     ) -> Result<LogPosition, Error> {
         if messages.is_empty() {
             return Err(Error::EmptyBatch);
@@ -785,7 +876,8 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let append_span_clone = append_span.clone();
         async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let work = AppendWork::new(messages, options, tx, append_span);
+            let mut work = AppendWork::new(messages, options, tx, append_span);
+            work.permit = Some(permit);
             self.batch_manager.push_work(work, pin).await;
             // Let other ready producers enqueue before claiming the batch.
             // Keep the normal claim path for custom publishers and idle writers.
@@ -823,6 +915,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         required_fragment_start: Option<LogPosition>,
         work: Vec<AppendWork>,
     ) {
+        crate::metrics::batch("ordinary", work.iter().map(AppendWork::record_count).sum());
         let append_batch_span = tracing::info_span!("append_batch");
         let mut messages = Vec::with_capacity(work.len());
         let mut notifies = Vec::with_capacity(work.len());
@@ -832,8 +925,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 options: _,
                 tx,
                 span,
+                permit,
             } = work;
-            notifies.push((work_messages.len(), tx));
+            notifies.push((work_messages.len(), tx, permit));
             messages.extend(work_messages);
             // NOTE(rescrv):  This returns a context that returns a reference to the span, from
             // which we get a span context that we clone.  My initial read of this was to interpret
@@ -850,7 +944,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 .await
             {
                 Ok(mut log_position) => {
-                    for (num_messages, notify) in notifies.into_iter() {
+                    for (num_messages, notify, _permit) in notifies.into_iter() {
                         if notify.send(Ok(log_position)).is_err() {
                             // TODO(rescrv):  Counter this.
                         }
@@ -858,7 +952,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                     }
                 }
                 Err(e) => {
-                    for (_, notify) in notifies.into_iter() {
+                    for (_, notify, _permit) in notifies.into_iter() {
                         if notify.send(Err(e.clone())).is_err() {
                             // TODO(rescrv):  Counter this.
                         }
@@ -1071,6 +1165,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     }
 
     /// Return the actual retention boundary of the plan we agreed to publish.
+    #[tracing::instrument(level = "debug", skip_all)]
     async fn prepare_garbage(
         &self,
         options: &GarbageCollectionOptions,
@@ -1103,12 +1198,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                                 .await?
                         };
                         if reusable {
+                            tracing::debug!(name: "gc_reuse", "resuming saved GC plan");
                             return Ok(Some(garbage.first_to_keep));
                         }
                         let tag = tag.ok_or_else(|| {
                             Error::GarbageCollection("non-empty garbage without ETag".into())
                         })?;
-                        tracing::info!("recomputing garbage after a snapshot or retention change");
+                        tracing::info!(name: "gc_replan", "recomputing stale GC plan");
                         self.batch_manager
                             .reset_garbage(&self.options.throttle_manifest, &tag)
                             .await?;
@@ -1143,6 +1239,20 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
     }
 
+    async fn pending_garbage(&self) -> Result<Option<(Garbage, ETag)>, Error> {
+        let Some((garbage, tag)) =
+            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
+        else {
+            return Ok(None);
+        };
+        if garbage.is_empty() {
+            return Ok(None);
+        }
+        let tag =
+            tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
+        Ok(Some((garbage, tag)))
+    }
+
     /// Perform phase 2 of garbage collection.
     ///
     /// Pre-conditions:
@@ -1156,26 +1266,25 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         &self,
         _options: &GarbageCollectionOptions,
         prepared_bound: Option<LogPosition>,
-    ) -> Result<(), Error> {
-        let Some((garbage, _)) =
-            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
-        else {
-            return Ok(());
+    ) -> Result<Option<(Garbage, ETag)>, Error> {
+        let Some((garbage, tag)) = self.pending_garbage().await? else {
+            return Ok(None);
         };
-        if !garbage.is_empty() {
-            // Another collector may have replaced our plan between phases.
-            if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
-                return Err(Error::GarbageCollectionPrecondition(
-                    garbage.fragments_to_drop_limit.into(),
-                ));
-            }
-            self.manifest_manager.apply_garbage(garbage.clone()).await.inspect_err(|err| {
-                if let Error::GarbageCollectionPrecondition(err) = err {
-                    tracing::event!(Level::ERROR, name = "garbage collection precondition failed", error =? err, garbage =? garbage);
+        // Another collector may have replaced our plan between phases.
+        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
+            return Err(Error::GarbageCollectionPrecondition(
+                garbage.fragments_to_drop_limit.into(),
+            ));
+        }
+        self.manifest_manager
+            .apply_garbage(garbage.clone())
+            .await
+            .inspect_err(|err| {
+                if let Error::GarbageCollectionPrecondition(reason) = err {
+                    tracing::debug!(?reason, "garbage collection plan no longer applies");
                 }
             })?;
-        }
-        Ok(())
+        Ok(Some((garbage, tag)))
     }
 
     /// Perform phase 3 of garbage collection.
@@ -1186,66 +1295,47 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     /// - manifest/MANIFEST does not reference any part of gc/GARBAGE
     ///
     /// Post-condition:
-    /// - gc/GARBAGE and the files it references get deleted.
-    #[tracing::instrument(skip(self, options))]
+    /// - Retired files are deleted. The saved plan is cleared only if
+    ///   its ETag still matches.
+    #[tracing::instrument(skip_all)]
     pub(crate) async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        applied: Option<(Garbage, ETag)>,
     ) -> Result<(), Error> {
-        async fn delete_paths_in_batches<I, F, Fut>(
-            paths: I,
-            exp_backoff: ExponentialBackoff,
-            delete_batch: F,
-        ) -> Result<(), Error>
-        where
-            I: IntoIterator<Item = String>,
-            F: Fn(Vec<String>, ExponentialBackoff) -> Fut,
-            Fut: Future<Output = Result<(), Error>>,
-        {
-            let mut batch = vec![];
-            for path in paths {
-                batch.push(path);
-                if batch.len() == DELETE_BATCH_SIZE {
-                    let batch = std::mem::take(&mut batch);
-                    delete_batch(batch, exp_backoff.clone()).await?;
-                }
-            }
-            if !batch.is_empty() {
-                delete_batch(batch, exp_backoff).await?;
-            }
-            Ok(())
-        }
-
         let exp_backoff: ExponentialBackoff = options.throttle.into();
         let start = Instant::now();
-        let Some((garbage, e_tag)) =
-            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
-        else {
-            return Ok(());
+        let (garbage, e_tag, manifest) = if let Some((garbage, tag)) = applied {
+            // Phase 2 acknowledged this exact plan. A published retention
+            // boundary never retreats, so the stable view can prove the
+            // deletion safe even if another writer has since advanced it.
+            let manifest = self.manifest_and_witness().await?.manifest;
+            manifest.scrub()?;
+            (garbage, tag, manifest)
+        } else {
+            // On restart a successor may have staged an unpublished plan.
+            // Check the persisted bounds for the exact deletion list we read.
+            let Some((garbage, tag)) = self.pending_garbage().await? else {
+                return Ok(());
+            };
+            (garbage, tag, self.checked_manifest().await?)
         };
-        if garbage.is_empty() {
-            return Ok(());
-        }
-        // Another collector may have finished our plan and staged a new
-        // one since phase 2. Check the persisted bounds for this exact
-        // deletion list. A conditional reset alone is too late to protect it.
-        if !self.garbage_already_applied(&garbage).await? {
+        if !manifest.garbage_applied(&garbage) {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
             ));
         }
-        let Some(e_tag) = e_tag.as_ref() else {
-            return Err(Error::GarbageCollection(
-                "loaded garbage without e_tag".to_string(),
-            ));
-        };
         let storage = self.batch_manager.storage();
-        let delete_batch = |batch: Vec<String>, exp_backoff: ExponentialBackoff| {
+        let delete_batch = |batch: Vec<String>| {
+            let exp_backoff = exp_backoff.clone();
             let storage = storage.clone();
             async move {
                 loop {
                     match storage.delete_many(&batch).await {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            crate::metrics::progress("gc", batch.len());
+                            break;
+                        }
                         Err(err) => {
                             tracing::error!("could not cleanup garbage: {err:?}");
                             if start.elapsed() > Duration::from_secs(600) {
@@ -1266,14 +1356,17 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             }
         };
         let prefix = self.batch_manager.prefix();
-        delete_paths_in_batches(
-            garbage.prefixed_paths_to_delete(prefix),
-            exp_backoff.clone(),
-            &delete_batch,
-        )
-        .await?;
+        // A failed or cancelled batch leaves the plan for recovery.
+        // Never reset it until every batch has acknowledged deletion.
+        futures::stream::iter(garbage.prefixed_paths_to_delete(prefix))
+            .chunks(DELETE_BATCH_SIZE)
+            .map(Ok)
+            .try_for_each(delete_batch)
+            .instrument(tracing::debug_span!("gc_delete_objects"))
+            .await?;
         self.batch_manager
-            .reset_garbage(&self.options.throttle_manifest, e_tag)
+            .reset_garbage(&self.options.throttle_manifest, &e_tag)
+            .instrument(tracing::debug_span!("gc_reset"))
             .await?;
         Ok(())
     }
@@ -1287,9 +1380,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let Some(bound) = self.prepare_garbage(options, keep_at_least).await? else {
             return Ok(());
         };
-        self.garbage_collect_phase2_update_manifest(options, Some(bound))
-            .await?;
-        self.garbage_collect_phase3_delete_garbage(options).await?;
+        if let Some(plan) = self
+            .garbage_collect_phase2_update_manifest(options, Some(bound))
+            .await?
+        {
+            self.garbage_collect_phase3_delete_garbage(options, Some(plan))
+                .await?;
+        }
         Ok(())
     }
 
