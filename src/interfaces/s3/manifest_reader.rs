@@ -93,17 +93,15 @@ impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
             writer.to_string(),
         );
         let witness = cursor_store.load(&INTRINSIC_CURSOR).await?;
-        let default = Cursor::default();
-        let current = witness.as_ref().map(|w| w.cursor()).unwrap_or(&default);
-        if !allow_rollback && current.position.offset() > position.offset() {
-            return Ok(None);
-        }
         let cursor = Cursor {
             position,
             epoch_us,
             writer: writer.to_string(),
         };
         let new_witness = if let Some(witness) = witness.as_ref() {
+            if !allow_rollback && witness.cursor().position > position {
+                return Ok(None);
+            }
             cursor_store
                 .save(&INTRINSIC_CURSOR, &cursor, witness)
                 .await?

@@ -314,6 +314,32 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
 }
 
 #[tokio::test]
+async fn empty_scan_skips_snapshot_reads() {
+    let (_, storage) = restore().await;
+    let reader = reader(&storage).await;
+    let manifest = decode_manifest(ROOT).unwrap();
+    // Position 4 is inside both the first snapshot and its first batch.
+    // A zero-length range needs neither object.
+    let key = format!("log/{}", manifest.snapshots[0].path_to_snapshot);
+    storage.delete(&key).await.unwrap();
+    let limits = Limits {
+        max_records: Some(0),
+        ..Limits::UNLIMITED
+    };
+    let mut short = false;
+    let fragments = reader
+        .scan_with_cache(&manifest, pos(4), limits, &mut short)
+        .await
+        .unwrap();
+    assert!(fragments.is_empty());
+    assert!(short);
+    assert_eq!(
+        s3wal::scan_from_manifest(&manifest, pos(4), limits),
+        Some(vec![])
+    );
+}
+
+#[tokio::test]
 async fn bounded_scrub_only_reports_verified_bytes_and_keeps_corruption_errors() {
     let (_, storage) = restore().await;
     let reader = reader(&storage).await;
