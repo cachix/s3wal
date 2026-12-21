@@ -291,6 +291,14 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
     async fn recover(&mut self) -> Result<(), Error>;
     /// Return a possibly-stale version of the manifest.
     async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error>;
+    /// Local start for a pin acquired after the previous upload finished.
+    async fn next_fragment_start(&self) -> Result<LogPosition, Error> {
+        Ok(self
+            .manifest_and_witness()
+            .await?
+            .manifest
+            .next_write_timestamp())
+    }
     /// Assign a timestamp for the next fragment that's going to be published on this manifest.
     fn assign_timestamp(&self, record_count: usize) -> Option<FP>;
     /// Reserve a fragment only if it can start at the requested position.

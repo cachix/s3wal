@@ -65,6 +65,19 @@ succeeded even if its reply was lost. If the importer has stopped and
 the marker remains, retry with a fresh prefix. Leave the marker in place
 so delayed uploads cannot be recovered as ordinary appends.
 
+### Validate an append with a fragment pin
+
+Call `log.acquire_fragment_pin(reserved_bytes).await?` before validating
+an ordinary append. Reserve enough bytes for all its records. Submit the pin
+with `append_many_with_options` or drop it to let the batch proceed.
+
+The pin captures the local fragment start. Keyed appends and other writers
+can still publish. If the writer observes a later start before assigning
+the batch, submission returns `Error::LogContentionRetry`. Acquire a fresh
+pin and repeat validation. An incompatible start during pin acquisition
+or admission returns `Error::Backoff`. Rejecting an admission predicate
+leaves the other pins and queued requests intact.
+
 ### Drain a shared writer
 
 `log.flush().await?` waits for previously admitted calls and detached

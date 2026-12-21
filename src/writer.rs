@@ -373,6 +373,14 @@ impl<
         pin: Option<FragmentPin>,
     ) -> Result<LogPosition, Error> {
         let _timer = crate::metrics::timer("append");
+        // A bad reservation belongs to this caller. Keep it out of the
+        // contention path that would retire the shared writer.
+        if pin
+            .as_ref()
+            .is_some_and(|pin| !pin.reserves(messages.iter().map(Vec::len).sum()))
+        {
+            return Err(Error::LogContentionRetry);
+        }
         let permit = match pin.as_ref().and_then(|pin| pin.permit.as_ref()) {
             Some(permit)
                 if Arc::ptr_eq(
@@ -406,12 +414,14 @@ impl<
 
     /// Keep the next fragment open while an append is validated and prepared.
     ///
-    /// Pins wait for an active fragment to finish, so a caller that acquires a pin before reading
-    /// the manifest validates against the generation its append will join.
+    /// Pins wait for an active fragment to finish and capture the local fragment start.
+    /// If a keyed append or collection advances that start, submission returns
+    /// [Error::LogContentionRetry]. Acquire a fresh pin and repeat validation.
     ///
     /// # Errors
     ///
-    /// Returns an error when the writer cannot open or is shutting down.
+    /// Returns [Error::Backoff] if queued work or another pin requires a different
+    /// start. Opening or shutting down the writer can also fail.
     pub async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
         let permit = self.admit().await?;
         let (writer, _) = self.ensure_open().await?;
@@ -419,6 +429,9 @@ impl<
             .batch_manager
             .acquire_fragment_pin(reserved_bytes)
             .await?;
+        // Read after acquiring the pin. An earlier upload may have advanced
+        // the tail while acquisition waited for capacity.
+        pin.bind_start(writer.manifest_manager.next_fragment_start().await?)?;
         pin.permit = Some(permit);
         Ok(pin)
     }
@@ -593,8 +606,9 @@ impl<
                         return Err(Error::LogContentionRetry);
                     }
                 }
-                Err(Error::Backoff) => {
-                    return Err(Error::Backoff);
+                // These rejections precede upload and leave the writer usable.
+                Err(err @ (Error::Backoff | Error::AdmissionRejected | Error::EmptyBatch)) => {
+                    return Err(err)
                 }
                 Err(err) => {
                     self.shutdown_epoch(epoch);
