@@ -535,3 +535,70 @@ async fn split_promotes_the_only_surviving_child() {
         assert_eq!(resumed.append(vec![7]).await.unwrap(), pos(7));
     }
 }
+
+#[tokio::test]
+async fn long_lived_collector_follows_peer_appends() -> Result<(), Error> {
+    let gc = GarbageCollectionOptions::default();
+    for profile in [Profile::Latency, Profile::Throughput, Profile::MultiWriter] {
+        let storage = Arc::new(crate::support::storage());
+        let collector = open_with_profile(&storage, "collector", profile, SMALL_SNAPSHOTS).await;
+        let reader = collector.reader(Default::default()).await.unwrap();
+
+        // Start empty, then collect again with the same handle after the
+        // producer has published another fragment.
+        for n in 1..=2 {
+            let producer = open(&storage, "producer").await;
+            assert_eq!(producer.append(vec![n as u8]).await?, pos(n));
+            let next = pos(n + 1);
+            reader
+                .update_intrinsic_cursor(next, n, "consumer", false)
+                .await?
+                .unwrap();
+            collector.garbage_collect(&gc, None).await?;
+            assert_eq!(reader.oldest_timestamp().await?, next, "{profile:?}");
+            assert!(storage
+                .list_prefix(&format!("{PREFIX}/log"))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_collector_plans_from_snapshots_with_a_retention_bound() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let collector = open(&storage, "collector").await;
+    let producer = seed(&storage, 8).await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(
+        collector
+            .garbage_collect_phase1_compute_garbage(&gc, Some(pos(4)))
+            .await?
+    );
+    assert_eq!(replay(&storage, 1).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+    collector
+        .garbage_collect_phase2_update_manifest(&gc)
+        .await?;
+    collector.garbage_collect_phase3_delete_garbage(&gc).await?;
+    assert_eq!(replay(&storage, 4).await, [4, 5, 6, 7, 8]);
+    producer.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_collector_resumes_a_peer_plan_for_direct_fragments() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let collector = open(&storage, "collector").await;
+    let producer = seed(&storage, 2).await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(
+        producer
+            .garbage_collect_phase1_compute_garbage(&gc, None)
+            .await?
+    );
+    collector.garbage_collect(&gc, None).await?;
+    assert_eq!(replay(&storage, 2).await, [2]);
+    Ok(())
+}

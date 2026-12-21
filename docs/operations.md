@@ -470,6 +470,12 @@ For a log bootstrapped at offset 0, the first intrinsic cursor can start
 at 0 with `allow_rollback` set to `false`. The rollback check applies
 only once a cursor exists.
 
+When the cutoff exceeds the end of the collector's cached manifest, the
+collector checks the latest manifest before planning or applying a saved
+plan. This lets a long-lived collector follow other writers. If an active
+append prevents the collector from adopting the required view, retry
+collection after `Error::Backoff`.
+
 For plans that remove or rewrite snapshots, the S3 collector refreshes
 the manifest before the conditional write. A concurrent append can leave
 the plan valid. If rollover invalidates it, retry collection from the
