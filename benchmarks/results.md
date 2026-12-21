@@ -684,6 +684,149 @@ indeterminate. Median per-log throughput was 31.6 and 12.6 records/s,
 respectively. Median p99 was still 3.54 and 10.35 seconds. Host load
 varied, and these small local samples do not establish a speedup.
 
+## Collection contention
+
+### Snapshot rollover during collection
+
+When collection leaves one child in a snapshot, the child already has
+the same storage key that a new parent would use. The collector now
+points directly at that child. This avoids duplicate conditional writes
+and can also change when the next parent fills up.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --test s3 snapshot_rollover_with_a_moving_cursor -- --nocapture
+```
+
+The test appends 64 single-record fragments with both thresholds set
+to two. Starting at append 16, it collects every four appends and
+keeps nine records. It checks replay, collects the remaining records
+and verifies that no snapshot objects remain.
+
+| Per run on RustFS 1.0.6 | Snapshot PUT attempts | Objects created | Duplicate attempts |
+| --- | ---: | ---: | ---: |
+| Before (`ee033c0`) | 104 | 78 | 26 |
+| Promote the surviving child | 72 | 72 | 0 |
+
+We counted snapshot writes at the storage boundary in two pairs on
+loopback, reversing the order in the second pair. Both pairs gave the
+same counts. The small thresholds deliberately force deep trees.
+
+With four competing keyed writers, two 12-round runs per version
+created 217 snapshots in total before the change and 218 afterwards.
+Writers can race to create the same object. The single-writer savings
+did not carry over to that workload.
+
+### Competing snapshot uploads
+
+When another writer helps publish a fragment, both writers may try to
+create the same snapshot. Writers using the same `Arc<dyn ObjectStore>`
+now share an overlapping PUT for the same full object key. Each writer
+still checks the manifest ETag on publication. Separate clients and
+processes can still race. A later upload always goes back to storage
+because collection may have deleted the object.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_writes_with_collection -- --nocapture
+```
+
+Four writers shared one client while a collector advanced retention.
+Each run verified 108 keys and retried them after collection. Both
+rollover thresholds were two. We ran four pairs on loopback RustFS
+1.0.6, with each version going first twice. Totals include setup and
+the final audit. Reads count GET and HEAD calls at the store boundary.
+
+| Version | Snapshot PUTs | Created | Duplicate attempts | Manifest PUTs | Reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before (`276df93`) | 1,335 | 428 | 907 | 1,428 | 13,983 |
+| Shared uploads | 610 | 440 | 170 | 1,525 | 14,216 |
+
+Duplicate attempts fell 81%. Sharing adds no read before a PUT, but
+the timing of races changes. These runs made 97 more manifest PUTs
+and 233 more reads. The counts measure requests under forced rollover
+and do not establish an overall speedup.
+
+### Refresh before publishing a snapshot plan
+
+The collector now conditionally reads the manifest before publishing a
+plan that removes or rewrites snapshots. If an append has advanced the
+log, an idle collector checks the plan against that newer manifest and
+still uses a conditional write. Plans covering only direct fragments skip
+the extra read.
+
+In four pairs of 12-round runs with frequent rollover on loopback RustFS
+1.0.6, refresh reduced retries from 27 to 4. Both variants used the same
+deletion path. Each went first twice. Times are totals for the four runs.
+
+| Refresh | Successful calls | Retries | Rejected manifest writes | Workload time |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 48 | 27 | 27 | 55.3 s |
+| On | 48 | 4 | 1 | 60.0 s |
+
+Three retries with refresh happened before a conditional write. The
+additional read reduced conflicts. These runs showed no overall speedup.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed_writes_with_collection -- --nocapture
+```
+
+### Deletion costs
+
+An uninterrupted collection reuses the plan, ETag and committed manifest
+from the update. That saves two GETs before deletion. A collector resuming
+deletion separately reloads both objects and checks the retention bounds.
+
+In two pairs of eight-round runs covering both snapshot settings, object
+removal took 11.47 of 12.46 seconds in the delete phase with bulk requests.
+Individual deletes took 11.15 of 12.24 seconds and required a request per
+key. These measurements used the original path with both GETs.
+
+We also timed the standalone deletion phase for 1,993 retired objects
+on fresh RustFS prefixes. We prepared a log of 1,002 single-record
+fragments with both rollover thresholds set to two, retained the last
+fragment and copied the objects and published plan to RustFS before
+starting the timer. The two bulk requests took 27.38 and 15.49 seconds
+when issued serially, and 27.28 and 21.05 seconds when overlapped. We
+reversed the order for the second pair. Host performance varied. We kept
+serial bulk requests because overlapping them showed no consistent gain.
+
+### Original contention measurements
+
+Frequent rollover produced 60 collection retries across four runs,
+compared with 4 at the default thresholds. Every retry followed a
+rejected conditional manifest write. Of the 60 retries, 53 resumed
+a saved plan and 7 had to recompute it.
+
+The collector plans against the manifest it opened. Reading and
+rewriting snapshots gives writers more time to change that manifest
+before the collector tries to publish. A fresh collector checks whether
+the saved plan still applies before reusing it.
+
+| Snapshots | Outcome | Calls | Resumed | Replanned | GETs | PUTs | Plan ms | Update ms | Delete ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | Success | 64 | 4 | 0 | 0 | 0 | 1599 | 1067 | 7638 |
+| Default | Retry | 4 | 0 | 0 | 0 | 0 | 81 | 30 | 0 |
+| Small | Success | 64 | 53 | 0 | 91 | 8 | 909 | 1025 | 11267 |
+| Small | Retry | 60 | 0 | 7 | 605 | 174 | 3975 | 295 | 0 |
+
+GETs and PUTs count snapshot operations during planning. Times are phase
+totals for the row. The delete phase includes checking the committed
+retention boundary and clearing the saved plan. It took the most time
+on successful calls. No failed call reached deletion.
+
+To run one pair, start with the [concurrent collection test](../docs/testing.md#keep-writers-and-collection-running-together).
+
+```sh
+S3WAL_STRESS_ROUNDS=16 bash benchmarks/rustfs.sh cargo test --locked --test s3 continuous_keyed -- --test-threads=1 --nocapture
+```
+
+We used a debug build and one loopback RustFS 1.0.6 server with a
+fresh prefix per run. Each configuration went first twice. Four keyed
+writers and a collector advanced through 16 rounds per run, checking
+144 unique keys before deletion and retrying them afterwards. Both
+rollover thresholds were two in the small case. With defaults the
+retained log stayed short enough to avoid snapshot work during planning.
+These timings describe this workload and include local storage latency.
+
 ## Retired fragment cleanup
 
 Run the sweep benchmarks separately. The second command uses RustFS.

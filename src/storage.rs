@@ -1,6 +1,8 @@
 //! Storage operations for S3-compatible logs. A store must support atomic
 //! create, ETag-based conditional updates and read-after-write consistency.
 
+mod snapshot;
+
 use std::sync::Arc;
 
 use crate::FragmentSeqNo;

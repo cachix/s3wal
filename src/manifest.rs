@@ -368,45 +368,27 @@ impl Manifest {
                 fragments: vec![],
             });
         }
-        if self.fragments.len() >= snapshot_options.fragment_rollover_threshold {
-            let mut setsum = Setsum::default();
-            let mut fragments = vec![];
-            for fragment in self.fragments.iter() {
-                // NOTE(rescrv):  When taking a snapshot, it's important that we keep around
-                // one fragment so that the max seq no is always calculable.
-                //
-                // Otherwise, a low-traffic log could be compacted into a state where all of
-                // its fragments have been compacted and therefore the implicit fragment seq no
-                // for each fragment is zero.  This wedges the manifest manager.
-                //
-                // The fix is to keep around the last fragment.
-                if fragments.len() < snapshot_options.fragment_rollover_threshold
-                    && self
-                        .fragments
-                        .iter()
-                        .map(|f| f.seq_no)
-                        .max()
-                        .unwrap_or(FragmentSeqNo::from_u64(0))
-                        != fragment.seq_no
-                {
-                    setsum += fragment.setsum;
-                    fragments.push(fragment.clone());
-                }
-            }
-            if fragments.len() >= snapshot_options.fragment_rollover_threshold {
-                let path = unprefixed_snapshot_path(setsum);
-                tracing::info!("generating snapshot {path}");
-                return Some(Snapshot {
-                    path,
-                    depth: 1,
-                    setsum,
-                    writer,
-                    snapshots: vec![],
-                    fragments,
-                });
-            }
+        // Fragments are in sequence order. Leave the newest one in the
+        // manifest so the next sequence number is always recoverable.
+        let count = snapshot_options.fragment_rollover_threshold;
+        if count == 0 || self.fragments.len() <= count {
+            return None;
         }
-        None
+        let fragments = self.fragments[..count].to_vec();
+        let mut setsum = Setsum::default();
+        for fragment in &fragments {
+            setsum += fragment.setsum;
+        }
+        let path = unprefixed_snapshot_path(setsum);
+        tracing::info!("generating snapshot {path}");
+        Some(Snapshot {
+            path,
+            depth: 1,
+            setsum,
+            writer,
+            snapshots: vec![],
+            fragments,
+        })
     }
 
     /// Given a snapshot, apply it to the manifest.  This modifies the manifest to refer to the

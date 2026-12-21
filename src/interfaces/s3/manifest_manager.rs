@@ -348,9 +348,9 @@ impl ManifestManager {
         Err(Error::LogContentionRetry)
     }
 
-    // A keyed append publishes with a separate manager. Keep subsequent
-    // regular appends and GC on this handle current, but never move an
-    // assigned slot, replace queued work, or interfere with an active PUT.
+    // A keyed append or GC refresh can observe a newer manifest.
+    // Never move an assigned slot, replace queued work or interfere
+    // with an active PUT.
     pub(crate) fn observe_publication(&self, view: ManifestAndWitness) {
         let Ok(_guard) = self.do_work_mutex.try_lock() else {
             return;
@@ -576,6 +576,7 @@ impl ManifestManager {
                 }
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
+                    tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
                     // NOTE(rescrv):  This is "durable" because it's a manifest failure.  See the
                     // comment in the Error enum for why this makes sense.
                     return Err(Error::LogContentionDurable);
@@ -745,6 +746,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     // Given garbage that has already been written to S3, apply the garbage collection to this
     // manifest.
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
+        // Snapshot traversal can outlive several appends. Refresh only
+        // these plans and only adopt a newer view on an idle manager.
+        // pull_work still checks the plan and install still uses If-Match.
+        if !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty() {
+            let witness = self.staging.lock().unwrap().stable.witness.clone();
+            match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
+                .instrument(tracing::debug_span!("gc_refresh"))
+                .await?
+            {
+                ManifestRefresh::Changed(latest) => self.observe_publication(*latest),
+                ManifestRefresh::Unchanged => {}
+                ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+            }
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {
@@ -805,34 +820,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             .scrub()
             .map_err(|e| Error::CorruptManifest(e.to_string()))?;
         super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+        let path = format!("{}/{}", self.prefix, snapshot.path);
+        let payload = bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
+            Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
+        })?);
         let exp_backoff = crate::backoff::ExponentialBackoff::new(
             self.throttle.throughput as f64,
             self.throttle.headroom as f64,
         );
         let mut retry_count = 0;
         loop {
-            let path = format!("{}/{}", self.prefix, snapshot.path);
-            let payload = serde_json::to_string(&snapshot)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON manifest: {e:?}"))
-                })?
-                .into_bytes();
-            let options = PutOptions::from(PutMode::Create);
-            match self.storage.put_bytes(&path, payload, options).await {
-                Ok(_) => {
-                    return Ok(snapshot.to_pointer());
-                }
-                Err(StorageError::AlreadyExists { path: _, source: _ })
-                | Err(StorageError::Precondition { path: _, source: _ }) => {
-                    // NOTE(rescrv):  This is something of a lie.  We know that someone put the
-                    // file before us, and we know the setsum of the file is embedded in the path.
-                    // Because the setsum is only calculable if you have the file and we assume
-                    // non-malicious code, anyone who puts the same setsum as us has, in all
-                    // likelihood, put something referencing the same content as us.
-                    return Ok(snapshot.to_pointer());
-                }
+            match self.storage.create_snapshot(&path, payload.clone()).await {
+                Ok(()) => return Ok(snapshot.to_pointer()),
                 Err(e) => {
-                    tracing::error!("error uploading manifest: {e:?}");
+                    tracing::error!("error uploading snapshot: {e:?}");
                     let backoff = exp_backoff.next();
                     if backoff > Duration::from_secs(60) || retry_count >= 3 {
                         return Err(Arc::new(e).into());

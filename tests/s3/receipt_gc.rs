@@ -2,12 +2,18 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use futures::stream::BoxStream;
 use object_store::{path::Path, *};
-use s3wal::{prefixed_fragment_path, FragmentSeqNo, LogPosition, S3LogWriter, Storage};
+use s3wal::{
+    prefixed_fragment_path, FragmentSeqNo, LogPosition, ManifestManager, ManifestPublisher,
+    S3LogWriter, Snapshot, Storage,
+};
 use tokio::sync::Notify;
 
 use crate::gc_recovery::{open, replay, PREFIX};
@@ -19,19 +25,37 @@ enum At {
     Published,
     ReceiptRead,
     BeforeSnapshot,
+    BeforeSnapshotPut,
+    BeforeManifest,
     BeforeFragment,
     FragmentRead,
 }
 
 #[derive(Debug)]
-struct Gate {
+pub(super) struct Gate {
     disk: Arc<dyn ObjectStore>,
     at: Mutex<Option<At>>,
+    reads: AtomicUsize,
+    manifest_puts: AtomicUsize,
+    maintenance_reads: AtomicUsize,
+    fail_next_snapshot: AtomicBool,
+    snapshot_puts: AtomicUsize,
+    snapshot_creates: AtomicUsize,
     paused: Notify,
     resume: Notify,
 }
 
 impl Gate {
+    pub(super) fn report(&self) {
+        eprintln!(
+            "snapshot_puts={} snapshot_creates={} manifest_puts={} reads={}",
+            self.snapshot_puts.load(Ordering::Relaxed),
+            self.snapshot_creates.load(Ordering::Relaxed),
+            self.manifest_puts.load(Ordering::Relaxed),
+            self.reads.load(Ordering::Relaxed)
+        );
+    }
+
     // Drop the returned future to simulate a crash, or resume and await
     // it after the collector has changed the manifest.
     async fn hold<F: Future>(&self, at: At, operation: F) -> Pin<Box<F>>
@@ -69,7 +93,24 @@ impl std::fmt::Display for Gate {
 #[async_trait::async_trait]
 impl ObjectStore for Gate {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if path.as_ref().ends_with("/MANIFEST") {
+            self.manifest_puts.fetch_add(1, Ordering::Relaxed);
+            self.pause(At::BeforeManifest).await;
+        }
         let create = matches!(opts.mode, PutMode::Create);
+        if path.as_ref().contains("/snapshot/") {
+            self.snapshot_puts.fetch_add(1, Ordering::Relaxed);
+            self.pause(At::BeforeSnapshotPut).await;
+            if self.fail_next_snapshot.swap(false, Ordering::Relaxed) {
+                return Err(Error::Generic {
+                    store: "gate",
+                    source: "injected snapshot failure".into(),
+                });
+            }
+            let result = self.disk.put_opts(path, data, opts).await?;
+            self.snapshot_creates.fetch_add(1, Ordering::Relaxed);
+            return Ok(result);
+        }
         let result = self.disk.put_opts(path, data, opts).await?;
         if path.as_ref().contains("/idempotency/") {
             self.pause(if create { At::Claimed } else { At::Updated })
@@ -82,7 +123,11 @@ impl ObjectStore for Gate {
     }
 
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let key = path.as_ref();
+        if key.ends_with("/gc/GARBAGE") || key.ends_with("/manifest/MANIFEST") {
+            self.maintenance_reads.fetch_add(1, Ordering::Relaxed);
+        }
         if key.contains("/snapshot/") {
             self.pause(At::BeforeSnapshot).await;
         } else if key.ends_with(".s3wal") {
@@ -141,10 +186,16 @@ async fn collect(log: &S3LogWriter, cutoff: u64) {
         .unwrap();
 }
 
-fn network() -> (Arc<Gate>, Arc<Storage>) {
+pub(super) fn network() -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
         disk: crate::support::store(),
         at: Mutex::new(None),
+        reads: AtomicUsize::new(0),
+        manifest_puts: AtomicUsize::new(0),
+        maintenance_reads: AtomicUsize::new(0),
+        fail_next_snapshot: AtomicBool::new(false),
+        snapshot_puts: AtomicUsize::new(0),
+        snapshot_creates: AtomicUsize::new(0),
         paused: Notify::new(),
         resume: Notify::new(),
     });
@@ -381,4 +432,210 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
         Err(s3wal::Error::IdempotencyExpired)
     ));
     assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn refreshed_collection_still_requires_a_conditional_write() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 3).await;
+    let collector = open(&store, "collector").await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            collector.garbage_collect(&gc, Some(pos(2))),
+        )
+        .await;
+    writer.append(vec![4]).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionDurable)
+    ));
+    assert_eq!(crate::gc_recovery::replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn delayed_cleanup_cannot_reset_a_successors_plan() {
+    use crate::gc_recovery::{replay, seed};
+    let (gate, store) = network();
+    let writer = seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    // Hold the acknowledgement of the first collector's manifest PUT.
+    let pending = gate
+        .hold(At::Published, writer.garbage_collect(&gc, Some(pos(3))))
+        .await;
+    let next = open(&store, "next").await;
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert!(next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    let before = gate.maintenance_reads.load(Ordering::Relaxed);
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    // The original collector has both the committed plan and the
+    // manifest that acknowledged it. It must not reload either one.
+    assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), before);
+    assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
+    next.garbage_collect_phase2_update_manifest(&gc)
+        .await
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc)
+        .await
+        .unwrap();
+    assert_eq!(replay(&store, 6).await, [6, 7, 8]);
+}
+
+#[tokio::test]
+async fn snapshot_rollover_with_a_moving_cursor() {
+    let (gate, store) = network();
+    let writer = open(&store, "writer").await;
+    // Keep nine records at each cutoff. The cutoff repeatedly
+    // splits a leaf as the writer rolls up pairs of snapshots.
+    for i in 1..=64u8 {
+        assert_eq!(writer.append(vec![i]).await.unwrap(), pos(i.into()));
+        if i >= 16 && i % 4 == 0 {
+            collect(&writer, u64::from(i - 8)).await;
+        }
+    }
+    assert_eq!(replay(&store, 56).await, (56..=64).collect::<Vec<_>>());
+    collect(&writer, 65).await;
+    let puts = gate.snapshot_puts.load(Ordering::Relaxed);
+    let creates = gate.snapshot_creates.load(Ordering::Relaxed);
+    eprintln!("64 appends, {puts} snapshot PUT attempts, {creates} snapshots created");
+    assert!(creates > 0);
+    assert_eq!(
+        puts, creates,
+        "a single writer attempted duplicate snapshots"
+    );
+    assert!(store
+        .list_prefix(&format!("{PREFIX}/snapshot"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+async fn publisher(gate: &Arc<Gate>, prefix: &str) -> ManifestManager {
+    // Match independent open calls that wrap the same bucket client.
+    ManifestManager::new(
+        Default::default(),
+        crate::gc_recovery::SMALL_SNAPSHOTS,
+        Arc::new(Storage::new(gate.clone())),
+        prefix.into(),
+        "publisher".into(),
+        Arc::new(()),
+        Arc::new(()),
+    )
+    .await
+    .unwrap()
+}
+
+async fn pending_snapshot() -> (Arc<Gate>, ManifestManager, ManifestManager, Snapshot) {
+    let (gate, store) = network();
+    let writer = open(&store, "seed").await;
+    writer.append(vec![1]).await.unwrap();
+    writer.append(vec![2]).await.unwrap();
+    let manifest = writer.manifest_and_witness().await.unwrap().manifest;
+    let snapshot = manifest
+        .generate_snapshot(
+            s3wal::SnapshotOptions {
+                fragment_rollover_threshold: 1,
+                ..Default::default()
+            },
+            "owner",
+        )
+        .unwrap();
+    let owner = publisher(&gate, PREFIX).await;
+    let peer = publisher(&gate, PREFIX).await;
+    (gate, owner, peer, snapshot)
+}
+
+#[tokio::test]
+async fn overlapping_snapshot_creates_share_only_the_current_put() {
+    let (gate, owner, peer, snapshot) = pending_snapshot().await;
+    let blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let mut copy = snapshot.clone();
+    copy.writer = "helper".into();
+    let mut helper = std::pin::pin!(peer.snapshot_install(&copy));
+    assert!(futures::poll!(&mut helper).is_pending());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+    gate.resume.notify_one();
+    let (first, second) = tokio::join!(blocked, helper);
+    assert_eq!(first.unwrap(), snapshot.to_pointer());
+    assert_eq!(second.unwrap(), snapshot.to_pointer());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+
+    // Collection can retire this key before it is needed again.
+    let path = Path::from(format!("{PREFIX}/{}", snapshot.path));
+    gate.disk.delete(&path).await.unwrap();
+    peer.snapshot_install(&copy).await.unwrap();
+    assert_eq!(gate.snapshot_creates.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn cancelled_snapshot_upload_releases_waiters() {
+    check_takeover(false).await;
+}
+
+#[tokio::test]
+async fn failed_snapshot_upload_releases_waiters_before_backoff() {
+    check_takeover(true).await;
+}
+
+async fn check_takeover(fail: bool) {
+    let (gate, owner, peer, snapshot) = pending_snapshot().await;
+    let mut blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let mut helper = std::pin::pin!(peer.snapshot_install(&snapshot));
+    assert!(futures::poll!(&mut helper).is_pending());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 1);
+    if fail {
+        gate.fail_next_snapshot.store(true, Ordering::Relaxed);
+        gate.resume.notify_one();
+        // Keep the owner alive but stop polling it during retry backoff.
+        assert!(futures::poll!(&mut blocked).is_pending());
+    } else {
+        drop(blocked);
+    }
+    let pointer = tokio::time::timeout(std::time::Duration::from_secs(10), helper)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pointer, snapshot.to_pointer());
+    assert_eq!(gate.snapshot_puts.load(Ordering::Relaxed), 2);
+    assert_eq!(gate.snapshot_creates.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn snapshot_uploads_are_isolated_by_client_and_prefix() {
+    let (gate, owner, _, snapshot) = pending_snapshot().await;
+    let blocked = gate
+        .hold(At::BeforeSnapshotPut, owner.snapshot_install(&snapshot))
+        .await;
+    let (other, _) = network();
+    for (client, prefix) in [(&other, PREFIX), (&gate, "another")] {
+        let store = Storage::new(client.clone());
+        ManifestManager::initialize(&Default::default(), &store, prefix, "seed")
+            .await
+            .unwrap();
+        let writer = publisher(client, prefix).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            writer.snapshot_install(&snapshot),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        store
+            .get(&format!("{prefix}/{}", snapshot.path))
+            .await
+            .unwrap();
+    }
+    drop(blocked);
 }
