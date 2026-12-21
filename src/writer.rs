@@ -208,17 +208,12 @@ impl<
         Err(last_err.unwrap_or(Error::LogContentionRetry))
     }
 
-    /// Given a contiguous subset of data from some other location (preferably another log),
-    /// construct a new log under storage/prefix using the provided options.
+    /// Initialize a fresh log with contiguous records at the given offset.
     ///
-    /// This function is safe to run again on failure and will not bootstrap over a partially
-    /// bootstrapped collection.
-    ///
-    /// It is my intention to make this more robust as time goes on.  Concretely, that means that
-    /// as we encounter partial failures left by the tool we fix them.  There are 3 failure points
-    /// and I'd prefer to manually inspect failures than get the automation right to do it always
-    /// automatically.  Bootstrap is intended only to last as long as there is a migration from the
-    /// go to the rust log services.
+    /// Use factories from the same call to [`crate::create_s3_factories`].
+    /// A nonempty bootstrap reserves the destination before uploading. If
+    /// interrupted, check for a completed manifest before retrying with a
+    /// fresh prefix. The final dirty notification can fail after publication.
     #[allow(clippy::too_many_arguments)]
     pub async fn bootstrap<D: MarkDirty>(
         _options: &LogWriterOptions,
@@ -229,7 +224,10 @@ impl<
         first_record_offset: LogPosition,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Error>
+    where
+        MP: crate::interfaces::ImportTarget,
+    {
         let num_records = messages.len();
         let start = first_record_offset;
         let limit = LogPosition::from_offset(
@@ -238,18 +236,13 @@ impl<
                 .checked_add(num_records as u64)
                 .ok_or(Error::LogFull)?,
         );
-        // NOTE(rescrv):  There was once a speculative load to narrow the window in which we would
-        // see a race between writers.  That's been eliminated via other tuning, I think (re gc),
-        // so that check has been removed.
-        // SAFETY(rescrv):  This will only succeed if the file doesn't exist.  Technically the log
-        // could be initialized and garbage collected to leave a prefix hole, but our timing
-        // assumption is that every op happens in less than 1/2 the GC interval, so there's no way
-        // for that to happen.
-        //
-        // If the file exists, this will fail with LogContention, which fails us with
-        // LogContention.  Other errors fail transparently, too.
         if num_records > 0 {
             let fragment_publisher = new_fragment_publisher.make_publisher().await?;
+            let reservation = crate::interfaces::s3::ManifestReservation::reserve(
+                &new_manifest_publisher,
+                &fragment_publisher,
+            )
+            .await?;
             let pointer = P::bootstrap(first_record_offset);
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
@@ -273,11 +266,7 @@ impl<
                 return Err(Error::internal(file!(), line!()));
             }
             new_manifest.apply_fragment(frag);
-            // SAFETY(rescrv):  If this fails, there's nothing left to do.
-            new_manifest_publisher.init_manifest(&new_manifest).await?;
-            // Not Safety:
-            // We mark dirty, but if we lose that we lose that.
-            // Failure to mark dirty fails the bootstrap.
+            reservation.publish(&new_manifest).await?;
             mark_dirty.mark_dirty(start, num_records).await?;
         } else {
             let empty_manifest = Manifest::new_empty("bootstrap");

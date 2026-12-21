@@ -272,6 +272,12 @@ pub trait ManifestManagerFactory {
     async fn make_consumer(&self) -> Result<Self::Consumer, Error>;
 }
 
+/// A manifest factory that can reserve a new log before importing fragments.
+pub trait ImportTarget: ManifestManagerFactory {
+    /// The store and prefix used by this factory for the destination manifest.
+    fn import_target(&self) -> (&Storage, &str);
+}
+
 ////////////////////////////////////////// ManifestWitness /////////////////////////////////////////
 
 /// The ETag used to validate a cached manifest.

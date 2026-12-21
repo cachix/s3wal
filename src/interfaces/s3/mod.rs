@@ -4,7 +4,9 @@ use crate::storage::{ETag, Storage, StorageError};
 use setsum::Setsum;
 use tracing::Level;
 
-use crate::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
+use crate::interfaces::{
+    FragmentManagerFactory, FragmentPublisher, ImportTarget, ManifestManagerFactory,
+};
 use crate::{
     fragment_path, parse_fragment_path, Error, Fragment, FragmentSeqNo, LogPosition,
     LogReaderOptions, LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh, MarkDirty,
@@ -131,6 +133,12 @@ impl S3ManifestManagerFactory {
     }
 }
 
+impl ImportTarget for S3ManifestManagerFactory {
+    fn import_target(&self) -> (&Storage, &str) {
+        (&self.storage, &self.prefix)
+    }
+}
+
 #[async_trait::async_trait]
 impl ManifestManagerFactory for S3ManifestManagerFactory {
     type FragmentPointer = (FragmentSeqNo, LogPosition);
@@ -240,6 +248,65 @@ async fn uncached_snapshot_load(
 enum StoredManifest<T> {
     #[serde(rename = "s3wal-v2")]
     V2(T),
+    #[serde(rename = "s3wal-initializing")]
+    Initializing(String),
+}
+
+async fn create_manifest_object(
+    storage: &Storage,
+    path: &str,
+    payload: Vec<u8>,
+) -> Result<Option<ETag>, Error> {
+    match storage
+        .put_bytes(path, payload, object_store::PutMode::Create.into())
+        .await
+    {
+        Ok(tag) => Ok(tag),
+        Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
+            Err(Error::AlreadyInitialized)
+        }
+        Err(err) => Err(Arc::new(err).into()),
+    }
+}
+
+/// Claim the same key as normal initialization. Never remove the marker on
+/// failure: a delayed fragment PUT could otherwise seed another log.
+pub(crate) struct ManifestReservation<'a> {
+    storage: &'a Storage,
+    path: String,
+    tag: ETag,
+}
+
+impl<'a> ManifestReservation<'a> {
+    pub(crate) async fn reserve(
+        target: &'a impl ImportTarget,
+        fragments: &impl FragmentPublisher,
+    ) -> Result<Self, Error> {
+        let (storage, prefix) = target.import_target();
+        crate::storage::validate_prefix(prefix)?;
+        if prefix != fragments.prefix() || !storage.same_store(fragments.storage()) {
+            return Err(Error::MismatchedImportTarget);
+        }
+        let path = crate::manifest::manifest_path(prefix);
+        let marker = StoredManifest::<&Manifest>::Initializing(uuid::Uuid::new_v4().to_string());
+        let payload = serde_json::to_vec(&marker).map_err(|_| Error::internal(file!(), line!()))?;
+        let tag = create_manifest_object(storage, &path, payload)
+            .await?
+            .ok_or(Error::InitializationIncomplete)?;
+        Ok(Self { storage, path, tag })
+    }
+
+    pub(crate) async fn publish(self, manifest: &Manifest) -> Result<(), Error> {
+        self.storage
+            .put_bytes(
+                &self.path,
+                encode_manifest(manifest)?,
+                self.tag.update().into(),
+            )
+            .await
+            .map_err(Arc::new)?;
+        Ok(())
+    }
 }
 
 // Paths and sequence numbers are not covered by the logical record checksum.
@@ -288,9 +355,12 @@ pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
 
 /// Decode a versioned manifest object as stored in the bucket.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
-    let StoredManifest::V2(manifest) = serde_json::from_slice(bytes).map_err(|e| {
+    let stored = serde_json::from_slice(bytes).map_err(|e| {
         Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
     })?;
+    let StoredManifest::V2(manifest) = stored else {
+        return Err(Error::InitializationIncomplete);
+    };
     validate_manifest(&manifest)?;
     Ok(manifest)
 }

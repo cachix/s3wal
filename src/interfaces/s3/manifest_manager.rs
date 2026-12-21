@@ -521,20 +521,9 @@ impl ManifestManager {
     ) -> Result<(), Error> {
         crate::storage::validate_prefix(prefix)?;
         let payload = super::encode_manifest(&initial)?;
-        match storage
-            .put_bytes(
-                &crate::manifest::manifest_path(prefix),
-                payload,
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
-                Err(Error::AlreadyInitialized)
-            }
-            Err(err) => Err(Arc::new(err).into()),
-        }
+        super::create_manifest_object(storage, &crate::manifest::manifest_path(prefix), payload)
+            .await?;
+        Ok(())
     }
 
     /// Validate the e_tag against the manifest on object storage.

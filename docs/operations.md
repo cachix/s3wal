@@ -44,6 +44,23 @@ Use `s3wal::open_reader(store, prefix).await?` for replay with read-only
 credentials. It returns `Error::UninitializedLog` for a missing manifest.
 Only opening a writer can recover an unpublished upload.
 
+### Copy or bootstrap a log
+
+Use a fresh destination prefix and the paired factories returned by
+`create_s3_factories`. For a nonempty import, `copy` and
+`LogWriter::bootstrap` reserve the destination by creating
+`manifest/MANIFEST` with a unique `s3wal-initializing` marker. If the
+key already exists, the import returns `Error::AlreadyInitialized`
+before uploading any fragments. Empty imports create the final manifest
+directly.
+
+Readers and writers see `Error::InitializationIncomplete` until the
+importer replaces the marker using its ETag. If an import is interrupted,
+check the destination with `open_reader`. The final update may have
+succeeded even if its reply was lost. If the importer has stopped and
+the marker remains, retry with a fresh prefix. Leave the marker in place
+so delayed uploads cannot be recovered as ordinary appends.
+
 ### Drain a shared writer
 
 `log.flush().await?` waits for previously admitted calls and detached
