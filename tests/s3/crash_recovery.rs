@@ -26,6 +26,7 @@ enum Point {
     AfterAck,
     BeforeRepair,
     AfterRepair,
+    Merge(usize),
 }
 
 impl HttpConnector for Point {
@@ -33,6 +34,7 @@ impl HttpConnector for Point {
         Ok(HttpClient::new(CrashClient {
             client: ReqwestConnector::default().connect(options)?,
             point: *self,
+            stored: Default::default(),
         }))
     }
 }
@@ -41,6 +43,7 @@ impl HttpConnector for Point {
 struct CrashClient {
     client: HttpClient,
     point: Point,
+    stored: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -60,7 +63,20 @@ impl HttpService for CrashClient {
         {
             process::exit(CRASH);
         }
+        let mutation = matches!(request.method().as_str(), "PUT" | "POST" | "DELETE");
         let response = self.client.execute(request).await?;
+        if let Point::Merge(n) = self.point {
+            if mutation
+                && response.status().is_success()
+                && self
+                    .stored
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1
+                    == n
+            {
+                process::exit(CRASH);
+            }
+        }
         // The server accepted the write, but the SDK has not seen the response.
         if response.status().is_success()
             && ((fragment && self.point == Point::AfterUpload)
@@ -249,4 +265,75 @@ async fn invalid_orphan_blocks_recovery_without_changing_the_log() {
         .unwrap();
     assert_numbered_replay(&repaired, 3).await;
     repaired.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "kills a compactor after each durable transition on RustFS"]
+async fn receipt_compactor_crash() {
+    let endpoint = env::var("S3WAL_TEST_ENDPOINT").expect("use benchmarks/rustfs.sh");
+    if let Ok(args) = env::var(WORKER) {
+        start_watchdog();
+        let (prefix, point): (String, Point) = serde_json::from_str(&args).unwrap();
+        let store = Storage::new(support::s3_store(endpoint, prefix, point));
+        s3wal::compact_receipts(&store, "orders").await.unwrap();
+        panic!("missed merge cut {point:?}");
+    }
+    // Segment, index, root CAS, DeleteObjects. Stop before the SDK gets
+    // each response, including the final acknowledgement.
+    for n in 1..=4 {
+        let prefix = format!("test-{}", uuid::Uuid::new_v4());
+        let client = support::s3_store(
+            endpoint.clone(),
+            prefix.clone(),
+            ReqwestConnector::default(),
+        );
+        let store = Storage::new(client.clone());
+        let log = s3wal::open(client.clone(), "orders").await.unwrap();
+        let entries = vec![("one", vec![1]), ("two", vec![2]), ("three", vec![3])];
+        let at = log.append_keyed(entries.clone()).await.unwrap();
+        log.close().await.unwrap();
+        run_child(
+            "crash_recovery::receipt_compactor_crash",
+            &prefix,
+            Point::Merge(n),
+        );
+        let manifest =
+            s3wal::interfaces::s3::decode_manifest(&store.get(MANIFEST).await.unwrap()).unwrap();
+        assert_eq!(manifest.receipt_archive.is_some(), n >= 3);
+        assert_eq!(
+            store
+                .list_prefix("orders/idempotency/v1")
+                .await
+                .unwrap()
+                .len(),
+            if n == 4 { 0 } else { 3 }
+        );
+        let log = s3wal::open(client.clone(), "orders").await.unwrap();
+        assert_eq!(log.append_keyed(entries.clone()).await.unwrap(), at);
+        log.close().await.unwrap();
+        // The first two cuts leave pages before any root exists. Cleanup
+        // must fence the failed first proposal before reclaiming them.
+        let count = s3wal::cleanup_receipt_archive(&store, "orders")
+            .await
+            .unwrap();
+        assert_eq!(count, if n < 3 { n } else { 0 });
+        s3wal::compact_receipts(&store, "orders").await.unwrap();
+        assert_eq!(
+            s3wal::cleanup_receipt_archive(&store, "orders")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_prefix("orders/idempotency/archive")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let audit = s3wal::open(client, "orders").await.unwrap();
+        assert_eq!(audit.append_keyed(entries).await.unwrap(), at);
+        assert_eq!(audit.append(vec![4]).await.unwrap().offset(), 4);
+    }
 }

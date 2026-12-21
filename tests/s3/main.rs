@@ -38,5 +38,6 @@ mod s3_98_garbage_alternate;
 mod s3_99_contention;
 mod s3_ab_stringy_setsum_mismatch;
 mod s3_bad_manifest1;
+mod scale;
 mod storage_contract;
 mod support;

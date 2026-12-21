@@ -1,5 +1,8 @@
 mod coalesce;
 mod once;
+pub(crate) use once::archive::valid_hash;
+pub use once::archive::{cleanup_receipt_archive, compact_receipts};
+
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -91,6 +94,7 @@ pub struct LogWriter<
     new_manifest_publisher: MP,
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
+    archive: once::archive::Archive,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
     keyed: coalesce::Keyed,
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -143,6 +147,7 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
             lifecycle: Default::default(),
@@ -172,6 +177,7 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
+            archive: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
             lifecycle: Default::default(),

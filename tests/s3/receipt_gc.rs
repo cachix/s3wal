@@ -325,6 +325,21 @@ async fn collection_after_fragment_read() {
 }
 
 #[tokio::test]
+async fn retry_follows_a_receipt_compacted_during_fragment_read() {
+    let (gate, store, peer) = setup().await;
+    let client = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::FragmentRead, client.append_once("b", vec![7]))
+        .await;
+    assert_eq!(peer.append_once("b", vec![7]).await.unwrap(), pos(3));
+    collect(&peer, 4).await;
+    assert_eq!(s3wal::compact_receipts(&store, PREFIX).await.unwrap(), 1);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
 async fn collection_replaces_snapshot_but_retains_pending_batch() {
     // The cursor is inside the batch. GC must keep the entire fragment.
     race(At::BeforeSnapshot, false, 3).await;
@@ -837,8 +852,11 @@ async fn published_slot_skips_stale_recovery_write() {
         .await;
     assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
     let before = gate.manifest_puts.load(Ordering::Relaxed);
+    let reads = gate.reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(delayed.await.unwrap(), pos(2));
+    // Generation fence, conditional GET, winning fragment and retention check.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 4);
     assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
     assert_eq!(replay(&store, 1).await, [1, 2]);
@@ -887,7 +905,7 @@ async fn publication_after_etag_check_still_fences_recovery() {
     let original = gate
         .hold(At::BeforeManifest, owner.append_once("owner", vec![1]))
         .await;
-    // The failed create is followed by a matching HEAD. Stop the helper
+    // The conditional GET finds an unchanged manifest. Stop the helper
     // as it reads the unpublished fragment and let the owner win.
     let helper = gate
         .hold(At::BeforeFragment, peer.append_once("peer", vec![2]))
@@ -945,4 +963,25 @@ async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
     gate.resume.notify_one();
     assert!(blocked.await.is_err());
     assert_eq!(replay(&store, 9).await, [9, 10, 11, 12]);
+}
+
+#[tokio::test]
+async fn scale_recovery_requests() {
+    for cut in [At::Claimed, At::BeforeManifest, At::Published, At::Updated] {
+        let requests = crate::requests::Requests::default();
+        let (gate, store) = measured(crate::support::store_with_connector(requests.clone()));
+        let log = open(&store, "writer").await;
+        requests.take();
+        drop(gate.hold(cut, log.append_once("key", vec![42])).await);
+        log.close().await.unwrap();
+        let interrupted = requests.take();
+        let peer = open(&store, "peer").await;
+        let reopen = requests.take();
+        assert_eq!(peer.append_once("key", vec![42]).await.unwrap(), pos(1));
+        eprintln!(
+            "recovery cut={cut:?} interrupted={interrupted:?} reopen={reopen:?} retry={:?}",
+            requests.take()
+        );
+        assert_eq!(replay(&store, 1).await, [42]);
+    }
 }

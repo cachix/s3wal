@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use futures::future::try_join_all;
 use uuid::Uuid;
 
-use super::{hash, Member, Receipt};
+use super::{hash, Member, Publication, Receipt};
 use crate::storage::{ETag, PutMode, Storage};
 use crate::{Error, LogPosition, ManifestManager, Profile, S3LogWriter};
 
@@ -34,13 +34,16 @@ impl Candidate {
     }
 
     async fn completed(&self, storage: &Storage) -> Result<Option<LogPosition>, Error> {
-        let (receipt, _) = Receipt::load(storage, &self.path)
-            .await?
-            .ok_or(Error::InvalidReceipt)?;
+        let Some((receipt, _)) = Receipt::load(storage, &self.path).await? else {
+            return Ok(None);
+        };
+        if !receipt.committed {
+            return Ok(None);
+        }
         if receipt.payload != self.payload {
             return Err(Error::IdempotencyConflict);
         }
-        Ok(receipt.committed.then_some(receipt.position))
+        Ok(Some(receipt.position))
     }
 }
 
@@ -175,12 +178,23 @@ impl S3LogWriter {
                 payload: hash(data),
             });
         }
+        let mut positions = vec![None; entries.len()];
+        let checked = self.receipt_index().await?;
+        if checked.is_some() {
+            // Touch each immutable page at most once per batch. Restore
+            // input order before assigning any new positions.
+            keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
+            for key in &keys {
+                positions[key.input] = self.archived(&key.key_hash, &key.payload).await?;
+            }
+            keys.retain(|key| positions[key.input].is_none());
+            keys.sort_unstable_by_key(|key| key.input);
+        }
         let (recent, candidates): (Vec<_>, Vec<_>) = {
             let mut inner = self.inner.lock().unwrap();
             keys.into_iter()
                 .partition(|key| inner.touch_recent(&key.key_hash))
         };
-        let mut positions = vec![None; entries.len()];
         // The local history is a hint. Verify every payload against storage
         // before removing a recent key from the proposed fragment.
         if !resolve_completed(storage, &recent, &mut positions).await? {
@@ -191,6 +205,7 @@ impl S3LogWriter {
         }
 
         let mut manager = self.claim_manager().await?;
+        let mut stale = false;
         let mut group =
             Receipt::pending(String::new(), &manager.latest().manifest, candidates.len())?;
         let mut claims = Vec::with_capacity(candidates.len());
@@ -234,6 +249,13 @@ impl S3LogWriter {
                         }
                     }
                 }
+                // A completed peer at or beyond this slot fences the proposed
+                // upload. Moving the group will also correct every index.
+                stale |= self.options.profile == Profile::MultiWriter
+                    && positions.iter().flatten().any(|at| *at >= group.position);
+                if stale {
+                    continue;
+                }
                 // Never upload a compacted fragment until all shifted
                 // receipts durably point to the correct record.
                 let corrected = try_join_all(
@@ -252,21 +274,53 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
+        self.fence(&manager).await?;
+        if self.receipt_index().await? != checked {
+            let mut retired = false;
+            let mut conflict = false;
+            for claim in &claims {
+                // A conflict on one member must not strand later claims
+                // for keys that were also archived while we were writing.
+                match self
+                    .check_claim(&claim.key.path, &claim.key.key_hash, &claim.key.payload)
+                    .await
+                {
+                    Ok(position) => retired |= position.is_some(),
+                    Err(Error::IdempotencyConflict) => conflict = true,
+                    Err(err) => return Err(err),
+                }
+            }
+            if conflict {
+                return Err(Error::IdempotencyConflict);
+            }
+            if retired {
+                // Reconcile all remaining members from the latest
+                // generation or their pending receipts.
+                return Ok(None);
+            }
+        }
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
         let mut attempts = 0;
         let view = loop {
-            let (bytes, sum) = crate::fragment::encode_with_id(
-                group.position,
-                &records,
-                group.timestamp,
-                group.upload_id,
-            )?;
-            if let Some(view) = self
-                .publish_once(manager, &group, bytes, sum, claims.len(), attempts)
-                .await?
-            {
-                break view;
-            }
+            let conflict = if stale {
+                stale = false;
+                None
+            } else {
+                let (bytes, sum) = crate::fragment::encode_with_id(
+                    group.position,
+                    &records,
+                    group.timestamp,
+                    group.upload_id,
+                )?;
+                match self
+                    .publish_once(&mut manager, &group, bytes, sum, claims.len(), attempts)
+                    .await?
+                {
+                    Publication::Published(view) => break view,
+                    Publication::Occupied(view) => Some(view),
+                    Publication::Retry => None,
+                }
+            };
             // Bound the extra work before falling back to individual keys.
             attempts += 1;
             if self.options.profile != Profile::MultiWriter
@@ -275,7 +329,10 @@ impl S3LogWriter {
             {
                 return Ok(None);
             }
-            let Some(moved) = self.move_group(&group, &mut claims).await? else {
+            let Some(moved) = self
+                .move_group(&manager, conflict, &group, &mut claims)
+                .await?
+            else {
                 return Ok(None);
             };
             (manager, group) = moved;
@@ -306,11 +363,15 @@ impl S3LogWriter {
 
     async fn move_group(
         &self,
+        manager: &ManifestManager,
+        conflict: Option<crate::ManifestAndWitness>,
         group: &Receipt,
         claims: &mut [Claim],
     ) -> Result<Option<(ManifestManager, Receipt)>, Error> {
-        let manager = self.claim_manager().await?;
-        let latest = manager.latest();
+        let latest = match conflict {
+            Some(view) => view,
+            None => self.claim_manager().await?.latest(),
+        };
         if group.position < latest.manifest.oldest_timestamp()
             || group.position >= latest.manifest.next_write_timestamp()
         {

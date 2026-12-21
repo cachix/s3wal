@@ -191,6 +191,23 @@ impl Storage {
         }
     }
 
+    pub(crate) fn stream_keys(
+        &self,
+        prefix: &str,
+    ) -> Result<futures::stream::BoxStream<'_, Result<String>>> {
+        let path = object_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
+        metrics::operation("list");
+        let keys = self
+            .client
+            .list(Some(&path))
+            .map_ok(|meta| meta.location.to_string());
+        Ok(stream::try_unfold(keys, move |mut keys| async move {
+            let _permit = self.operations.acquire().await.unwrap();
+            Ok(keys.try_next().await?.map(|key| (key, keys)))
+        })
+        .boxed())
+    }
+
     pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let path = object_path(prefix.strip_suffix('/').unwrap_or(prefix))?;
         let _permit = self.operations.acquire().await.unwrap();

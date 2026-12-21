@@ -32,12 +32,25 @@ cargo test --locked --test simulation
 S3WAL_SEED=1 cargo test --locked --test simulation seeded_recovery -- --nocapture
 ```
 
+For broader coverage, run the following checks separately.
+
+```sh
+S3WAL_SEEDS=512 cargo test --locked --test simulation seeded_recovery
+PROPTEST_CASES=16384 cargo test --locked --lib durable_decoders
+cargo test --locked --test profiles resource_plateau -- --ignored --nocapture
+```
+
+The decoder test mutates the frozen fragment, receipt, snapshot and
+manifest fixtures, recomputing CRCs to reach the inner parsers. The
+residency sample opens 2,048 idle in-memory logs, closes them and samples
+Linux process RSS while ingesting and collecting 128 MiB. Run it alone.
+
 The default run exercises 16 seeds. Each seed pauses a writer before and
 after each of four writes, covering the key claim, fragment upload,
 manifest publication and receipt completion. A second writer intervenes
 while the first request is paused. The seed controls which key it uses,
 whether the first request resumes, times out or is cancelled, and when
-to collect records. After each restart, the test compares positions and
+to collect records and compact receipts. After each restart, the test compares positions and
 retained records with a reference log. Failures print the seed.
 
 A separate test covers both batch APIs at the same four writes, before
@@ -142,6 +155,25 @@ PUT attempts during planning. Phase times are totals across calls in
 each group. The object deletion and plan reset times are included in
 the delete phase. Timings exclude opening the collector, cursor updates
 and recovery outside the three phases.
+
+## Exercise online compaction
+
+```sh
+cargo test --locked --test simulation -- compaction sweep
+cargo test --locked --lib sweep_keeps_shared_descendants
+bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_compactor_crash -- --ignored
+bash benchmarks/rustfs.sh cargo test --locked --test s3 two_compactors
+cargo test --locked --test metrics
+```
+
+The simulations delay a conditional claim across two generations and
+collection, then race two manifest updates. They exercise both publication
+orders for cleanup and compaction and lose acknowledgements on both sides
+of the cleanup commit. The crash test kills a compactor at each durable
+transition and checks that cleanup preserves every key while returning
+the archive to one page and one root. The RustFS race keeps a stale
+writer open while another writer, two compactors and GC run. The tracing
+test checks measurement names and excludes application keys and prefixes.
 
 ## Soak independent writers
 

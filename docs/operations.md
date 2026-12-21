@@ -4,6 +4,7 @@
 - [Choose a writer profile](#writer-profiles)
 - [Retry a write safely](#retry-a-write-safely)
 - [Collect old records](#garbage-collection-and-recovery)
+- [Monitor a log](#monitor-a-log)
 - [Understand the storage format](#storage-format)
 
 ## Open a log and resume a reader
@@ -179,7 +180,7 @@ published at the reserved position. Ordinary appends keep their usual
 batching and make no receipt requests.
 
 An active `Latency` or `Throughput` writer normally uses four conditional
-PUTs for a new key. It tries to create the receipt directly and uses the
+PUTs and one conditional manifest GET for a new key. It tries to create the receipt directly and uses the
 last stable manifest's ETag for publication. After a second of inactivity
 it reads a fresh manifest before claiming a key. Choose `MultiWriter`
 for independent writers sharing a log. This profile always refreshes
@@ -188,14 +189,15 @@ the manifest before a claim, at the cost of one additional GET.
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
 the failed create, capped at 50 ms per conflict, then checks the manifest
-ETag with HEAD. A change sends the writer back to the receipt. If the
-ETag still matches, the writer tries to publish the fragment with a
+ETag with a conditional GET. A displaced group reuses the returned
+manifest to locate the winning upload. If the ETag still matches, the
+writer helps publish the fragment with a
 conditional write. This can [reduce redundant requests](../benchmarks/results.md#competing-manifest-writes)
 at the cost of a delay when the other writer has stopped.
 
 If a keyed append has already moved to another slot and loses again,
 a changed manifest ETag triggers a [random pause](../benchmarks/results.md#backoff-after-repeated-slot-losses)
-before `MultiWriter` reads fresh state. The writer samples from zero to
+before `MultiWriter` reconciles the occupied slot. The writer samples from zero to
 twice the duration of the failed fragment PUT after one move. Each
 additional move doubles the window up to 16 times the PUT duration,
 with a ceiling of 250 ms per pause. The first conflict and recovery
@@ -203,7 +205,7 @@ of an orphan with an unchanged ETag incur no extra delay.
 
 The writer remembers up to 256 recent key hashes to decide whether to read
 the receipt first. Each retry refreshes the key's place in that history.
-The stored receipt always determines the result. A recent completed key
+Before compaction, the stored receipt always determines the result. A recent completed key
 takes one GET. After reopening or eviction, a retry
 usually tries to create the receipt first, then reads it on conflict.
 See the [request counts](../benchmarks/results.md#idempotent-writes).
@@ -264,10 +266,11 @@ identical pair returns the same position twice. Conflicting uses of a
 key within one call are rejected before writing. Both APIs reject empty
 batches.
 
-For an active, uncontended writer, one batch key takes four PUTs. With
+For an active, uncontended latency writer, one batch key takes four PUTs
+and one conditional GET. With
 `n` fresh independent keys, the writer claims each key, publishes one
 fragment and its manifest, then completes each receipt. That takes
-`2n + 2` PUTs. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
+`2n + 2` PUTs and one conditional GET. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
 
 With `MultiWriter`, losing a slot can trigger a [group retry](../benchmarks/results.md#keyed-writer-fairness).
 The writer checks the published fragment against the batch upload ID and
@@ -281,6 +284,68 @@ Each pending key in a shared fragment identifies the upload and its
 record index. Two identical records can therefore have different keys
 and positions. Collection can leave one key completed and another
 expired even when they shared the same fragment.
+
+### Compact completed receipts
+
+Run `compact_receipts` alongside appends, readers and garbage collection.
+It keeps completed keys indefinitely, even after collection removes the
+original data. It preserves pending claims unless the key is already in
+the archive. This clears redundant claims left by interrupted writers.
+
+```rust
+let storage = s3wal::Storage::new(store.clone());
+let retired = s3wal::compact_receipts(&storage, "orders").await?;
+```
+
+The compactor needs list, read, conditional write and delete access.
+It streams individual receipts in groups of up to 8,192 keys to retire.
+It rewrites affected pages and their parent directories. The manifest
+ETag update commits each group. Its archive digest identifies the new
+generation. A writer checks the generation after creating a claim and
+before uploading, so a delayed claim cannot reuse an archived key.
+
+Concurrent merges are safe. Prefer one scheduled job to limit duplicate
+work. The return value counts receipts submitted for deletion. Overlapping
+runs can count a key twice. Repeat after interruption or contention to
+finish retiring published receipts. A crash or an ambiguous publication
+can strand unreferenced archive objects. Reclaim them with
+[`cleanup_receipt_archive`](#reclaim-abandoned-archive-objects).
+
+Each SHA-256 verified leaf holds up to 4,096 entries. A directory has up to
+16 children, with Bloom filters above the leaves to skip most absent keys.
+Each writer caches up to 16 directories and four leaves. See the
+[archive benchmark](../benchmarks/results.md#incremental-receipt-archive).
+
+Always restore the manifest, archive, individual receipts, cursors, fragments
+and snapshots from the same point in time. Restoring an older manifest
+alone can discard idempotency history. A record-only copy starts a fresh
+key namespace. Do not apply a TTL to receipts. Bounded retention would allow
+a late retry to create a second record.
+
+### Reclaim abandoned archive objects
+
+Run this after an interrupted compaction or periodically if archive
+objects accumulate. It needs the same permissions
+as [online compaction](#compact-completed-receipts). Writers, collectors
+and other compactors can stay online.
+
+```rust
+let removed = s3wal::cleanup_receipt_archive(&storage, "orders").await?;
+```
+
+Cleanup lists up to 16,384 names at a time, then walks the current
+directories to exclude live objects. It reads no leaf payloads during
+this check. If candidates remain, it publishes a fresh archive root
+before deleting them. A competing publication forces a fresh check.
+A clean pass makes no writes. If the first compaction crashed before
+publishing a root, cleanup first runs compaction to establish one.
+
+The count covers unreachable objects submitted for deletion. It excludes
+the root replaced by that batch. Overlapping listings and concurrent jobs
+can include already removed names. Repeat after interruption or an
+ambiguous response. A later pass picks up proposals created during a scan.
+Never use age alone to expire archive objects. Never restore, destroy or
+reuse the prefix during a sweep.
 
 ## Append outcomes
 
@@ -406,10 +471,36 @@ reported byte count and checksum cover only the verified prefix.
 Corruption in that prefix still returns an error. Scrubbing does not
 repair objects or verify receipts and cursors.
 
+## Monitor a log
+
+Install your OpenTelemetry global meter provider before opening the first
+log. The meter is `s3wal`. The same measurements are available from the
+`s3wal::metrics` tracing target at trace level. Maintenance progress also
+appears at debug level. The only metric label is `kind`, drawn from a
+fixed set. No prefix, writer ID or application key is attached.
+
+| Instrument | Interpretation |
+| --- | --- |
+| `s3wal.duration` | Seconds per append call, admission wait, collection, compaction or cleanup, including failed and cancelled calls |
+| `s3wal.batch.records` | Records per attempted ordinary or keyed fragment |
+| `s3wal.store.operations` | Object store calls by operation, including failed attempts |
+| `s3wal.store.bytes` | Payload bytes submitted to PUT or received by GET |
+| `s3wal.queue.depth` | Queue samples on enqueue and number of older tickets during admission |
+| `s3wal.reader.lag` | Records remaining in the observed manifest at each scan boundary |
+| `s3wal.maintenance.objects` | Keys in successful GC, receipt retirement and archive cleanup batches |
+| `s3wal.events` | Contention, retries, backpressure, orphan recovery, tail polls, cache hits, misses and Bloom negatives |
+
+Compare `archive_hit` with `archive_miss` for immutable metadata and
+`reader_snapshot_hit` with `reader_snapshot_miss` for replay. A rise in
+`keyed_contention` together with queue depth suggests splitting a hot
+prefix. Store calls count one listing or bulk delete per stream. SDK
+retries, pagination and HTTP headers require transport-level measurement.
+
 ## Storage format
 
 Use a fresh prefix within one bucket for each log. The JSON root at
-`manifest/MANIFEST` wraps its fields under `s3wal-v2`.
+`manifest/MANIFEST` wraps its fields under `s3wal-v2`. Receipt compaction
+sets the optional `receipt_archive` field to the digest of the archive root.
 
 Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed

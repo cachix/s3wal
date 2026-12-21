@@ -381,11 +381,6 @@ impl ManifestManager {
         staging.stable.clone()
     }
 
-    pub(crate) async fn manifest_unchanged(&self) -> Result<bool, Error> {
-        let witness = self.staging.lock().unwrap().stable.witness.clone();
-        self.manifest_head(&witness).await
-    }
-
     fn push_work(&self, fragment: Fragment, tx: tokio::sync::oneshot::Sender<Option<Error>>) {
         // SAFETY(rescrv):  Mutex poisoning.
         let mut staging = self.staging.lock().unwrap();
@@ -406,8 +401,14 @@ impl ManifestManager {
                 let mut staging = self.staging.lock().unwrap();
                 staging.pull_work(self)
             };
-            if let Some((_, old_e_tag, new_manifest, next_seq_no_to_apply, snapshot, notifiers)) =
-                work
+            if let Some((
+                mut base,
+                old_e_tag,
+                mut new_manifest,
+                next_seq_no_to_apply,
+                snapshot,
+                notifiers,
+            )) = work
             {
                 if let Some(snapshot) = snapshot {
                     if let Err(err) = self.snapshot_install(&snapshot).await {
@@ -417,7 +418,26 @@ impl ManifestManager {
                         continue;
                     }
                 }
-                match self.install(Some(&old_e_tag), &new_manifest).await {
+                let mut installed = self.install(Some(&old_e_tag), &new_manifest).await;
+                // Compaction can advance just the archive pointer. Rebase
+                // only when the entire remaining manifest is identical.
+                // Any other change requires the normal recovery protocol.
+                if matches!(installed, Err(Error::LogContentionDurable)) {
+                    if let Ok(ManifestRefresh::Changed(view)) =
+                        Self::refresh(&self.throttle, &self.storage, &self.prefix, &old_e_tag).await
+                    {
+                        let generation = &view.manifest.receipt_archive;
+                        if generation.is_some() && generation != &base.receipt_archive {
+                            base.receipt_archive = generation.clone();
+                            if view.manifest == base {
+                                crate::metrics::event("publication_rebase");
+                                new_manifest.receipt_archive = generation.clone();
+                                installed = self.install(Some(&view.witness), &new_manifest).await;
+                            }
+                        }
+                    }
+                }
+                match installed {
                     Ok(e_tag) => {
                         // SAFETY(rescrv):  Mutex poisoning.
                         {
@@ -478,6 +498,7 @@ impl ManifestManager {
     ) -> Result<(), Error> {
         let writer = writer.to_string();
         let initial = Manifest {
+            receipt_archive: None,
             writer,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -636,6 +657,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         };
         // The refresh is only a hint. The conditional PUT still protects
         // against a writer that wins after our read.
+        crate::metrics::event("orphan_recovery");
         let fragment_seq_no = fragment.seq_no;
         self.mark_dirty
             .mark_dirty(fragment.start, (fragment.limit - fragment.start) as usize)
@@ -987,6 +1009,7 @@ mod tests {
         assert!(staging.fragments.is_empty());
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "init in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),
@@ -1000,6 +1023,7 @@ mod tests {
         );
         assert_eq!(
             Manifest {
+                receipt_archive: None,
                 writer: "manager in test".to_string(),
                 setsum: Setsum::default(),
                 collected: Setsum::default(),

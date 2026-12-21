@@ -12,6 +12,8 @@ uses `object_store` and has no Chroma dependencies.
   restarts. Completed receipts survive garbage collection.
 - Retry an atomic batch with `append_many_once` or group independently
   retryable records with `append_keyed`.
+- Compact completed receipts online into indexed pages.
+- Reclaim abandoned archive objects online with `cleanup_receipt_archive`.
 - Use `open_reader` and `Record::checkpoint` to resume without opening a writer.
 - Drain a shared writer with `flush` or `shutdown`. Use `Error::retry_advice`
   to handle failed appends.
