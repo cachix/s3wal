@@ -451,7 +451,24 @@ against the surviving archive.
 cargo test --locked --test s3 collection_and_compaction_crash_together -- --ignored --nocapture
 ```
 
-To run all six server crash tests, put `rustfs` and `curl` on PATH and run
+The archive split test builds two full pages with 8,192 keyed appends
+and compaction in memory. It copies the resulting objects into a fresh
+RustFS prefix for each case. Adding one key forces the compactor to split
+one page and reuse the other. The collector deletes the fragments for
+all 8,192 original keys while the compactor holds an older manifest.
+
+Six cases interrupt compaction after either new page, the new root,
+manifest publication, deletion of the old pages or retirement of the
+individual receipt. Two cases also interrupt cleanup after it publishes
+a replacement root or deletes unreachable objects. The test checks the
+shared page's identity, retries all 8,193 keys before and after recovery,
+and verifies that only the final root and its three pages remain.
+
+```sh
+cargo test --locked --test s3 crashes_during_archive_splits -- --ignored --nocapture
+```
+
+To run all seven server crash tests, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 rustfs_restart -- --ignored
