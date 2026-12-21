@@ -163,7 +163,7 @@ struct BatchCoordination {
 /// validation failures and cancelled requests to make progress without an explicit cleanup call.
 #[must_use = "dropping the pin allows its fragment generation to publish"]
 pub struct FragmentPin {
-    pub(crate) permit: Option<crate::writer::Permit>,
+    pub(crate) admission: Option<(crate::writer::Permit, u64)>,
     coordination: Option<Arc<BatchCoordination>>,
     generation: u64,
     reserved_bytes: usize,
@@ -441,7 +441,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
                     state.fragment_pins += 1;
                     state.pinned_bytes = state.pinned_bytes.saturating_add(reserved_bytes);
                     return Ok(FragmentPin {
-                        permit: None,
+                        admission: None,
                         coordination: Some(Arc::clone(&self.coordination)),
                         generation: state.pin_generation,
                         reserved_bytes,

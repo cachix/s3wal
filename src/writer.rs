@@ -85,6 +85,12 @@ impl MarkDirty for () {
 // admission through submission so a waiting flush cannot block its owner.
 pub(crate) type Permit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
+enum ContentionPolicy {
+    Retry,
+    Return,
+    Pinned(u64),
+}
+
 pub struct LogWriter<
     P: FragmentPointer,
     FP: FragmentManagerFactory<FragmentPointer = P>,
@@ -373,31 +379,23 @@ impl<
         pin: Option<FragmentPin>,
     ) -> Result<LogPosition, Error> {
         let _timer = crate::metrics::timer("append");
-        // A bad reservation belongs to this caller. Keep it out of the
-        // contention path that would retire the shared writer.
-        if pin
-            .as_ref()
-            .is_some_and(|pin| !pin.reserves(messages.iter().map(Vec::len).sum()))
-        {
-            return Err(Error::LogContentionRetry);
-        }
-        let permit = match pin.as_ref().and_then(|pin| pin.permit.as_ref()) {
-            Some(permit)
-                if Arc::ptr_eq(
-                    tokio::sync::OwnedRwLockReadGuard::rwlock(permit),
-                    &self.lifecycle,
-                ) =>
+        let (permit, policy) = if let Some(pin) = &pin {
+            let (permit, epoch) = pin.admission.as_ref().ok_or(Error::LogContentionRetry)?;
+            if !Arc::ptr_eq(
+                tokio::sync::OwnedRwLockReadGuard::rwlock(permit),
+                &self.lifecycle,
+            ) || !pin.reserves(messages.iter().map(Vec::len).sum())
             {
-                permit.clone()
+                return Err(Error::LogContentionRetry);
             }
-            Some(_) => return Err(Error::LogContentionRetry),
-            None => self.admit().await?,
-        };
-        let retry_contention_internally = pin.is_none()
-            && match options.as_ref() {
-                Some(options) => options.required_fragment_start.is_none(),
-                None => true,
+            (permit.clone(), ContentionPolicy::Pinned(*epoch))
+        } else {
+            let policy = match options.as_ref().and_then(|o| o.required_fragment_start) {
+                Some(_) => ContentionPolicy::Return,
+                None => ContentionPolicy::Retry,
             };
+            (self.admit().await?, policy)
+        };
         let mut pin = pin;
         let once_log_append_many =
             move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
@@ -408,7 +406,7 @@ impl<
                 let permit = permit.clone();
                 async move { log.append(messages, options, pin, permit).await }
             };
-        self.handle_errors_and_contention(once_log_append_many, retry_contention_internally)
+        self.handle_errors_and_contention(once_log_append_many, policy)
             .await
     }
 
@@ -424,7 +422,7 @@ impl<
     /// start. Opening or shutting down the writer can also fail.
     pub async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
         let permit = self.admit().await?;
-        let (writer, _) = self.ensure_open().await?;
+        let (writer, epoch) = self.ensure_open().await?;
         let mut pin = writer
             .batch_manager
             .acquire_fragment_pin(reserved_bytes)
@@ -432,7 +430,7 @@ impl<
         // Read after acquiring the pin. An earlier upload may have advanced
         // the tail while acquisition waited for capacity.
         pin.bind_start(writer.manifest_manager.next_fragment_start().await?)?;
-        pin.permit = Some(permit);
+        pin.admission = Some((permit, epoch));
         Ok(pin)
     }
 
@@ -477,7 +475,7 @@ impl<
                         .await
                 }
             };
-        self.handle_errors_and_contention(once_log_garbage_collect, true)
+        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
             .await
     }
 
@@ -496,7 +494,7 @@ impl<
                         .map(|_| ())
                 }
             };
-        self.handle_errors_and_contention(once_log_garbage_collect, true)
+        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
             .await
     }
 
@@ -514,7 +512,7 @@ impl<
                         .await
                 }
             };
-        self.handle_errors_and_contention(once_log_garbage_collect, true)
+        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
             .await
     }
 
@@ -530,7 +528,7 @@ impl<
                 let log = Arc::clone(log);
                 async move { log.garbage_collect(&options, keep_at_least).await }
             };
-        self.handle_errors_and_contention(once_log_garbage_collect, true)
+        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
             .await
     }
 
@@ -548,10 +546,24 @@ impl<
     async fn handle_errors_and_contention<O, F: Future<Output = Result<O, Error>>>(
         &self,
         mut f: impl FnMut(&Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
-        retry_contention_internally: bool,
+        policy: ContentionPolicy,
     ) -> Result<O, Error> {
         for _ in 0..3 {
-            let (writer, epoch) = self.ensure_open().await?;
+            // Select the pin's issuing writer under the same lock that
+            // replaces it. A retired pin must never enter recovery on
+            // behalf of a newer writer or cancel its queued appends.
+            let (writer, epoch) = if let ContentionPolicy::Pinned(epoch) = policy {
+                let inner = self.inner.lock().unwrap();
+                if inner.epoch != epoch {
+                    return Err(Error::LogContentionRetry);
+                }
+                (
+                    inner.writer.clone().ok_or(Error::LogContentionRetry)?,
+                    epoch,
+                )
+            } else {
+                self.ensure_open().await?
+            };
             match f(&writer).await {
                 Ok(out) => {
                     return Ok(out);
@@ -602,14 +614,17 @@ impl<
                 Err(Error::LogContentionRetry) => {
                     crate::metrics::event("contention");
                     self.shutdown_epoch(epoch);
-                    if !retry_contention_internally {
+                    if !matches!(policy, ContentionPolicy::Retry) {
                         return Err(Error::LogContentionRetry);
                     }
                 }
-                // These rejections precede upload and leave the writer usable.
-                Err(err @ (Error::Backoff | Error::AdmissionRejected | Error::EmptyBatch)) => {
-                    return Err(err)
-                }
+                // These preconditions leave the writer usable.
+                Err(
+                    err @ (Error::Backoff
+                    | Error::AdmissionRejected
+                    | Error::EmptyBatch
+                    | Error::NoSuchCursor(_)),
+                ) => return Err(err),
                 Err(err) => {
                     self.shutdown_epoch(epoch);
                     return Err(err);

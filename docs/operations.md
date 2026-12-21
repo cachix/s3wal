@@ -78,6 +78,11 @@ pin and repeat validation. An incompatible start during pin acquisition
 or admission returns `Error::Backoff`. Rejecting an admission predicate
 leaves the other pins and queued requests intact.
 
+Recovery replaces the writer that issued the pin. Submitting an old pin
+returns `Error::LogContentionRetry` and leaves the recovered writer's queue
+intact. A collection attempt with no cursor returns `Error::NoSuchCursor`
+and leaves existing pins usable.
+
 ### Drain a shared writer
 
 `log.flush().await?` waits for previously admitted calls and detached

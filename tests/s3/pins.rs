@@ -136,3 +136,63 @@ async fn admission_rejection_preserves_queued_work_and_other_pins() {
         assert_eq!(view.manifest.fragments.len(), 1);
     }
 }
+
+#[tokio::test]
+async fn retired_pin_cannot_disrupt_a_recovered_writer() {
+    for profile in PROFILES {
+        let store = super::support::store();
+        let peer = open_with_profile(store.clone(), "log", "peer", profile)
+            .await
+            .unwrap();
+        peer.append(vec![1]).await.unwrap();
+        let log = open_with_profile(store, "log", "collector", profile)
+            .await
+            .unwrap();
+        let reader = log.reader(Default::default()).await.unwrap();
+        let retired = log.acquire_fragment_pin(1).await.unwrap();
+
+        // A peer advances the manifest while the collector still has the
+        // old tail. The conditional GC update loses and the writer reopens.
+        let cutoff = peer.append(vec![2]).await.unwrap();
+        reader
+            .update_intrinsic_cursor(cutoff, 1, "reader", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            log.garbage_collect(&Default::default(), None).await,
+            Err(Error::LogContentionDurable)
+        ));
+
+        let fresh = log.acquire_fragment_pin(1).await.unwrap();
+        let held = log.acquire_fragment_pin(1).await.unwrap();
+        let mut queued = Box::pin(log.append_many_with_options(vec![vec![3]], None, Some(fresh)));
+        assert!(poll!(&mut queued).is_pending());
+        let stale = log
+            .append_many_with_options(vec![vec![99]], None, Some(retired))
+            .await;
+        assert!(matches!(stale, Err(Error::LogContentionRetry)));
+        let last = log
+            .append_many_with_options(vec![vec![4]], None, Some(held))
+            .await;
+        assert_eq!(queued.await.unwrap(), cutoff + 1u64);
+        assert_eq!(last.unwrap(), cutoff + 2u64);
+        assert_eq!(reader.next_write_timestamp().await.unwrap(), cutoff + 3u64);
+    }
+}
+
+#[tokio::test]
+async fn missing_gc_cursor_leaves_a_pin_usable() {
+    let log = s3wal::open(super::support::store(), "log").await.unwrap();
+    let pin = log.acquire_fragment_pin(1).await.unwrap();
+    assert!(matches!(
+        log.garbage_collect(&Default::default(), None).await,
+        Err(Error::NoSuchCursor(_))
+    ));
+    assert_eq!(
+        log.append_many_with_options(vec![vec![1]], None, Some(pin))
+            .await
+            .unwrap(),
+        LogPosition::from_offset(1)
+    );
+}
