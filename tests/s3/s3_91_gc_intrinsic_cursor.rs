@@ -223,3 +223,67 @@ async fn test_91_log_reader_update_intrinsic_cursor() {
 
     println!("test_91_log_reader_update_intrinsic_cursor: passed");
 }
+
+#[tokio::test]
+async fn intrinsic_cursor_at_zero_protects_the_first_bootstrapped_record() -> Result<(), Error> {
+    use futures::TryStreamExt;
+    let store = support::store();
+    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let (fragments, manifests) = create_s3_factories(
+        Default::default(),
+        Default::default(),
+        storage.clone(),
+        "zero".into(),
+        "bootstrap".into(),
+        Arc::new(()),
+        Arc::new(()),
+    );
+    LogWriter::bootstrap(
+        &Default::default(),
+        "bootstrap",
+        (),
+        fragments,
+        manifests,
+        LogPosition::MIN,
+        vec![vec![42]],
+        None,
+    )
+    .await?;
+    let log = s3wal::open(store, "zero").await?;
+    let reader = log.reader(Default::default()).await.unwrap();
+    let first = LogPosition::MIN;
+    let next = first + 1u64;
+    let saved = reader
+        .update_intrinsic_cursor(first, 1, "slow", false)
+        .await?;
+    assert_eq!(saved.unwrap().cursor().position, first);
+
+    let cursors = CursorStore::new(Default::default(), storage, "zero".into(), "fast".into());
+    cursors
+        .init(
+            &CursorName::new("fast").unwrap(),
+            Cursor {
+                position: next,
+                ..Default::default()
+            },
+        )
+        .await?;
+    log.garbage_collect(&Default::default(), None).await?;
+    assert_eq!(
+        reader.replay_from(first).try_next().await?.unwrap().data,
+        [42]
+    );
+
+    // Once a cursor exists, going back to zero still requires permission.
+    assert!(reader
+        .update_intrinsic_cursor(next, 2, "slow", false)
+        .await?
+        .is_some());
+    assert!(reader
+        .update_intrinsic_cursor(first, 3, "slow", false)
+        .await?
+        .is_none());
+    log.garbage_collect(&Default::default(), None).await?;
+    assert_eq!(reader.oldest_timestamp().await?, next);
+    Ok(())
+}

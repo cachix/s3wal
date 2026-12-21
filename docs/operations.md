@@ -462,6 +462,9 @@ Use `garbage_collect` with a cursor marking the first record a reader still
 needs. The collector uses the lowest cursor and the optional `keep_at_least`
 bound, and only removes complete fragments. Advance cursors monotonically.
 A new cursor cannot restore records already removed from the manifest.
+For a log bootstrapped at offset 0, the first intrinsic cursor can start
+at 0 with `allow_rollback` set to `false`. The rollback check applies
+only once a cursor exists.
 
 For plans that remove or rewrite snapshots, the S3 collector refreshes
 the manifest before the conditional write. A concurrent append can leave
