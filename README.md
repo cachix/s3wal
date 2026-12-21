@@ -2,10 +2,10 @@
 
 A Rust write-ahead log for S3 and compatible object stores.
 
-Each append returns a position. Save the next position in your application’s
-checkpoint so you can resume replay after a restart.
-Multiple writers can share a log using S3 conditional writes, without a
-separate coordination service.
+Each log is an ordered sequence of records under one bucket prefix.
+Multiple writers can append to the same log using S3 conditional writes,
+without a separate coordination service. Each append returns a position
+you can use to replay records after a restart.
 
 ## Try it locally
 
@@ -63,11 +63,56 @@ log and the same prefix to reopen it. An S3-compatible store must support
 atomic creation, conditional updates with ETags, and read-after-write
 consistency.
 
-**If you retry writes**, use `log.append_once("order-42-paid", data).await?`.
-Retry with the same key and bytes to get the original position. For
-[batch retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#batch-retries),
+## How it works
+
+A writer batches records into immutable objects called **fragments**.
+One **manifest** per log tells readers which fragments are published
+and in what order. As the log grows, s3wal moves older fragment references
+into **snapshots** to keep the manifest small.
+
+```text
+orders/manifest/MANIFEST
+├── Snapshot   → fragments 1–8    (positions 1–80)
+├── Fragment 9                    (positions 81–90)
+└── Fragment 10                   (positions 91–93)
+```
+
+Suppose two writers race to append at position 94. Both try to create
+fragment 11, and S3 accepts only one of those writes. To make the fragment
+visible to readers, the winner updates the manifest using the ETag it read
+earlier. S3 rejects the update if the manifest has changed.
+
+If the winner crashes between upload and publication, the manifest still
+ends at fragment 10. The next writer to open the log knows where to look
+for fragment 11 because the fragment number determines its path. It can
+then finish publishing the upload.
+
+All writers for a log compete to update one manifest. Share a writer to
+batch concurrent appends and spread the cost of both writes across many
+records. If you only need ordering within each account, you can
+[partition by account](https://github.com/cachix/s3wal/blob/main/examples/partitioned.rs).
+Each prefix has its own order and checkpoints.
+
+### Retrying a write
+
+An append can succeed even if the caller times out. If you plan to retry,
+use `log.append_once("order-42-paid", data).await?` on the first attempt.
+s3wal stores a receipt so a retry with the same key and bytes can return
+the original position. Completed receipts survive garbage collection.
+Keep records long enough to [resolve pending retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#when-collection-overtakes-a-retry).
+
+For [batch retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#batch-retries),
 use `append_many_once` when the whole batch must commit together or
 `append_keyed` when each record needs its own key.
+
+### Keeping records for readers
+
+Replay verifies each fragment and yields records in position order.
+Save `record.checkpoint()` alongside the state changes from that record.
+If you run garbage collection, also keep a cursor for each consumer at
+the first position it still needs. Replay alone does not protect records
+from collection. The collector uses the lowest cursor and removes only
+whole fragments, updating the manifest before deleting objects.
 
 ## Guides
 
