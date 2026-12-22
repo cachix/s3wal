@@ -492,6 +492,110 @@ async fn late_acknowledgement_can_finish_an_expired_pending_receipt() {
 }
 
 #[tokio::test]
+async fn pending_atomic_batch_requires_the_full_published_range() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    let records = vec![vec![1], vec![2]];
+    // Interrupt after the manifest PUT but before completing the receipt.
+    drop(
+        gate.hold(At::Published, writer.append_many_once("a", records.clone()))
+            .await,
+    );
+    check_pending_fragment(&store, "a", records, false).await;
+    let retry = open(&store, "restored").await;
+    assert_eq!(
+        retry
+            .append_many_once("a", vec![vec![1], vec![2]])
+            .await
+            .unwrap(),
+        pos(1)
+    );
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn pending_batch_member_requires_the_published_byte_length() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    let batch = writer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]);
+    drop(gate.hold(At::Published, batch).await);
+    check_pending_fragment(&store, "b", vec![vec![2]], true).await;
+    let retry = open(&store, "restored").await;
+    assert_eq!(retry.append_once("b", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn pending_receipt_cannot_move_past_an_inconsistent_winner() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    // A competing append wins the slot after the key is claimed.
+    drop(
+        gate.hold(At::Claimed, writer.append_once("a", vec![3]))
+            .await,
+    );
+    writer.append_many(vec![vec![1], vec![2]]).await.unwrap();
+    check_pending_fragment(&store, "a", vec![vec![3]], false).await;
+    let retry = open(&store, "restored").await;
+    assert_eq!(retry.append_once("a", vec![3]).await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+async fn check_pending_fragment(
+    store: &Arc<Storage>,
+    key: &str,
+    records: Vec<Vec<u8>>,
+    wrong_size: bool,
+) {
+    let mut pending = Vec::new();
+    for path in store
+        .list_prefix(&format!("{PREFIX}/idempotency/v1"))
+        .await
+        .unwrap()
+    {
+        pending.push((path.clone(), store.get_with_e_tag(&path).await.unwrap()));
+    }
+    assert!(!pending.is_empty());
+    let root = format!("{PREFIX}/manifest/MANIFEST");
+    let saved = store.get(&root).await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let entry = &mut json["s3wal-v2"]["fragments"][0];
+    // Both changes leave the object, CRC and logical record checksum intact.
+    if wrong_size {
+        entry["num_bytes"] = (entry["num_bytes"].as_u64().unwrap() - 1).into();
+    } else {
+        entry["limit"]["offset"] = 2.into();
+    }
+    store
+        .put_bytes(
+            &root,
+            serde_json::to_vec(&json).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let retry = open(store, "retry").await;
+    let reader = retry.reader(Default::default()).await.unwrap();
+    let fragment = &reader.manifest().await.unwrap().unwrap().fragments[0];
+    assert!(matches!(
+        reader.read_records(fragment).await,
+        Err(s3wal::Error::CorruptFragment(_))
+    ));
+    let result = retry.append_many_once(key, records).await;
+    assert!(
+        matches!(result, Err(s3wal::Error::CorruptFragment(_))),
+        "{result:?}"
+    );
+    for (path, before) in pending {
+        assert_eq!(store.get_with_e_tag(&path).await.unwrap(), before);
+    }
+    store
+        .put_bytes(&root, saved.as_ref().clone(), Default::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn live_missing_or_damaged_objects_are_not_expired_claims() {
     let (_, store, peer) = setup().await;
     let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));

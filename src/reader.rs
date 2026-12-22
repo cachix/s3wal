@@ -423,24 +423,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             .fragment_consumer
             .read_records(&fragment.path, fragment.start)
             .await?;
-        // A stale writer can recreate a collected key at the same offset.
-        // Its CRC verifies the object itself, but only the manifest setsum
-        // ties it to the fragment selected by this reader.
-        if decoded.2 != fragment.num_bytes
-            || fragment.start.offset().checked_add(decoded.1.len() as u64)
-                != Some(fragment.limit.offset())
-        {
-            return Err(Error::CorruptFragment(format!(
-                "fragment {} does not match manifest size or range",
-                fragment.path
-            )));
-        }
-        if decoded.0 != fragment.setsum {
-            return Err(Error::CorruptFragment(format!(
-                "fragment {} does not match the manifest setsum",
-                fragment.path
-            )));
-        }
+        fragment.verify_contents(decoded.0, decoded.1.len(), decoded.2)?;
         Ok(decoded)
     }
 

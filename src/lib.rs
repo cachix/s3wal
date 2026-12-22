@@ -843,6 +843,31 @@ impl Fragment {
     pub fn possibly_contains_position(&self, position: LogPosition) -> bool {
         LogPosition::contains_offset(self.start, self.limit, position.offset)
     }
+
+    // A collected key can be recreated at the same offset with a valid CRC.
+    // Both replay and receipt recovery must verify the published metadata.
+    pub(crate) fn verify_contents(
+        &self,
+        setsum: Setsum,
+        record_count: usize,
+        num_bytes: u64,
+    ) -> Result<(), Error> {
+        if num_bytes != self.num_bytes
+            || self.start.offset().checked_add(record_count as u64) != Some(self.limit.offset())
+        {
+            return Err(Error::CorruptFragment(format!(
+                "fragment {} does not match manifest size or range",
+                self.path
+            )));
+        }
+        if setsum != self.setsum {
+            return Err(Error::CorruptFragment(format!(
+                "fragment {} does not match the manifest setsum",
+                self.path
+            )));
+        }
+        Ok(())
+    }
 }
 
 /////////////////////////////////////////////// util ///////////////////////////////////////////////
