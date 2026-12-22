@@ -901,8 +901,8 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         Self::load(&self.throttle, &self.storage, &self.prefix).await
     }
 
-    async fn destroy(&self) -> Result<(), Error> {
-        crate::destroy::destroy_s3_manifest(&self.storage, &self.prefix).await
+    fn manifest_target(&self) -> (&Storage, &str) {
+        (&self.storage, &self.prefix)
     }
 
     async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {

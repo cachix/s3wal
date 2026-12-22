@@ -167,7 +167,7 @@ async fn copy_checks_both_destinations_before_reserving_or_uploading() {
     for target in [manifest, destination(other.clone()).1] {
         assert!(matches!(
             s3wal::copy(&reader, start, &publisher, target, None).await,
-            Err(Error::MismatchedImportTarget)
+            Err(Error::MismatchedLogTarget)
         ));
     }
     assert!(matches!(

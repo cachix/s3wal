@@ -17,7 +17,7 @@ use crate::{
     SnapshotCache, SnapshotPointer, ThrottleOptions,
 };
 
-const GARBAGE_PATH: &str = "gc/GARBAGE";
+pub(crate) const GARBAGE_PATH: &str = "gc/GARBAGE";
 
 ////////////////////////////////////////////// Garbage /////////////////////////////////////////////
 
@@ -497,7 +497,12 @@ impl<
         new_manifest_publisher: MP,
     ) -> Result<Self, Error> {
         let batch_manager = new_fragment_publisher.make_publisher().await?;
+        crate::interfaces::validate_log_target(
+            new_manifest_publisher.manifest_target(),
+            &batch_manager,
+        )?;
         let manifest_manager = new_manifest_publisher.open_publisher().await?;
+        crate::interfaces::validate_log_target(manifest_manager.manifest_target(), &batch_manager)?;
         let log = OnceLogWriter::open_for_read_only_and_stale_ops(
             options.clone(),
             batch_manager,

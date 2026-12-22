@@ -73,7 +73,5 @@ async fn test_97_destroy() {
     .await
     .unwrap();
 
-    s3wal::destroy(storage, PREFIX, &manifest_manager)
-        .await
-        .unwrap();
+    s3wal::destroy(&manifest_manager).await.unwrap();
 }

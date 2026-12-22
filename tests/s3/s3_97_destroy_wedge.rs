@@ -67,9 +67,7 @@ async fn test_97_destroy_wedge() {
     .unwrap();
 
     assert!(matches!(
-        s3wal::destroy(storage, PREFIX, &manifest_manager)
-            .await
-            .unwrap_err(),
+        s3wal::destroy(&manifest_manager).await.unwrap_err(),
         Error::GarbageCollection(_)
     ));
 }
