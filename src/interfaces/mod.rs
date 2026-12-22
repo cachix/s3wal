@@ -362,6 +362,14 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
     ) -> Result<Option<Garbage>, Error>;
     /// Snapshot storers and accessors
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error>;
+    /// Read the stored object before GC publishes a replacement or deletes
+    /// its predecessor. Publishers with a snapshot cache must bypass it.
+    async fn snapshot_load_uncached(
+        &self,
+        pointer: &SnapshotPointer,
+    ) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_load(pointer).await
+    }
     async fn snapshot_install(&self, snapshot: &Snapshot) -> Result<SnapshotPointer, Error>;
     /// Manifest storers and accessors
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error>;
@@ -395,6 +403,14 @@ pub trait ManifestConsumer<FP: FragmentPointer>: Send + Sync + 'static {
 
     /// Snapshot storers and accessors
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error>;
+    /// Read the stored object for scrub. Consumers with a snapshot cache
+    /// must override this method to bypass it.
+    async fn snapshot_load_uncached(
+        &self,
+        pointer: &SnapshotPointer,
+    ) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_load(pointer).await
+    }
     /// Manifest storers and accessors
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error>;
     async fn manifest_load(&self) -> Result<Option<(Manifest, ManifestWitness)>, Error>;

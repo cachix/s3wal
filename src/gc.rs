@@ -207,6 +207,44 @@ impl Garbage {
         Ok(())
     }
 
+    // Phase 1 saved the split path from leaf to root. Recreate missing
+    // objects in that order, but never overwrite an incompatible object.
+    pub(crate) async fn ensure_replacements<P: FragmentPointer>(
+        &self,
+        publisher: &dyn ManifestPublisher<P>,
+        oldest: LogPosition,
+    ) -> Result<(), Error> {
+        // A later collection has already retired this split path.
+        if oldest > self.first_to_keep {
+            return Ok(());
+        }
+        for snapshot in &self.snapshots_to_make {
+            snapshot.scrub()?;
+            let pointer = snapshot.to_pointer();
+            match publisher.snapshot_load_uncached(&pointer).await? {
+                Some(stored) => stored.check_layout(snapshot)?,
+                None => {
+                    publisher.snapshot_install(snapshot).await?;
+                }
+            }
+        }
+        // A promoted child can become the root without being rewritten.
+        if let Some(root) = &self.snapshot_for_root {
+            if !self
+                .snapshots_to_make
+                .iter()
+                .any(|s| s.to_pointer() == *root)
+                && publisher.snapshot_load_uncached(root).await?.is_none()
+            {
+                return Err(Error::CorruptManifest(format!(
+                    "missing replacement snapshot {}",
+                    root.path_to_snapshot
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn drop_fragment(
         &mut self,
         frag: &Fragment,

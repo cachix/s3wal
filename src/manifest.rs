@@ -210,6 +210,18 @@ impl Snapshot {
         Ok(result)
     }
 
+    // The logical record checksum does not cover fragment sequence numbers,
+    // individual byte counts or child paths. Writer IDs may differ.
+    pub(crate) fn check_layout(&self, expected: &Snapshot) -> Result<(), Error> {
+        if self.fragments != expected.fragments || self.snapshots != expected.snapshots {
+            return Err(Error::CorruptManifest(format!(
+                "snapshot layout mismatch for {}",
+                expected.path
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_for(&self, pointer: &SnapshotPointer) -> Result<(), Error> {
         let checked = self
             .scrub()
