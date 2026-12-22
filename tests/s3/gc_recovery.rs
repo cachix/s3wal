@@ -151,6 +151,14 @@ async fn restart_after_manifest_update_finishes_physical_deletion() {
     let path = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
     assert!(storage.get(&path).await.is_ok());
     let resumed = open(&storage, "resumed").await;
+    // A late cursor cannot undo a committed retirement or block its cleanup.
+    resumed
+        .reader(Default::default())
+        .await
+        .unwrap()
+        .update_intrinsic_cursor(pos(1), 1, "late", false)
+        .await
+        .unwrap();
     resumed.garbage_collect(&gc, Some(pos(2))).await.unwrap();
     assert!(matches!(
         storage.get(&path).await,
@@ -464,6 +472,46 @@ async fn concurrent_writers_recover_orphan_and_interrupted_collection() {
     for (position, value) in writes {
         assert_eq!(values[(position.offset() - 6) as usize], value);
     }
+}
+
+#[tokio::test]
+async fn resumed_publication_honors_a_new_reader_cursor() {
+    let storage = Arc::new(crate::support::storage());
+    let gc = GarbageCollectionOptions::default();
+    let first = seed(&storage, 8).await;
+    assert!(first
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    first.close().await.unwrap();
+
+    let cursors = CursorStore::new(
+        Default::default(),
+        storage.clone(),
+        PREFIX.into(),
+        "late".into(),
+    );
+    cursors
+        .init(
+            &CursorName::new("late").unwrap(),
+            Cursor {
+                position: pos(3),
+                epoch_us: 2,
+                writer: "late".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let resumed = open(&storage, "resumed").await;
+    let result = resumed.garbage_collect_phase2_update_manifest(&gc).await;
+    assert!(
+        matches!(result, Err(Error::GarbageCollectionPrecondition(_))),
+        "{result:?}"
+    );
+    assert_eq!(replay(&storage, 1).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+
+    resumed.garbage_collect(&gc, None).await.unwrap();
+    assert_eq!(replay(&storage, 3).await, [3, 4, 5, 6, 7, 8]);
 }
 
 #[tokio::test]

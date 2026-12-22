@@ -754,6 +754,27 @@ async fn delayed_upload_cannot_resurrect_a_slot_retired_after_reopen() {
 }
 
 #[tokio::test]
+async fn collection_honors_an_intrinsic_cursor_created_during_planning() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeSnapshotPut,
+            writer.garbage_collect(&gc, Some(pos(2))),
+        )
+        .await;
+    advance_cursor(&writer, 1).await;
+    gate.resume.notify_one();
+    let result = pending.await;
+    assert!(
+        matches!(result, Err(s3wal::Error::GarbageCollectionPrecondition(_))),
+        "{result:?}"
+    );
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[tokio::test]
 async fn refreshed_collection_still_requires_a_conditional_write() {
     let (gate, store) = network();
     let writer = crate::gc_recovery::seed(&store, 3).await;

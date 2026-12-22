@@ -503,6 +503,9 @@ impl<
             .await
     }
 
+    /// Publish the saved plan after rechecking reader cursors. If a new
+    /// cursor requires an earlier record, retry from phase 1 with the
+    /// original retention bound on [`Error::GarbageCollectionPrecondition`].
     pub async fn garbage_collect_phase2_update_manifest(
         &self,
         options: &GarbageCollectionOptions,
@@ -1310,8 +1313,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let Some((garbage, tag)) = self.pending_garbage().await? else {
             return Ok(None);
         };
-        // Another collector may have replaced our plan between phases.
-        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound) {
+        // Another collector may have replaced our plan, or a reader may
+        // have registered during planning or downtime. A stricter cursor
+        // cannot undo a retirement already committed to the manifest.
+        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound)
+            || (garbage.first_to_keep > self.garbage_collection_cutoff().await?
+                && !self.garbage_already_applied(&garbage).await?)
+        {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
             ));
