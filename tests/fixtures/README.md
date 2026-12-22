@@ -7,6 +7,13 @@ store. Keep the original bytes intact. Add a separate directory for each
 future format so a writer and reader that change together cannot hide a
 compatibility break.
 
+The `registry-v1/` fixture encodes the same compaction checkpoint in
+the shared registry with a fixed revision and no in-flight collection.
+The storage-format test verifies the checkpoint against the frozen
+`v2/cursor/compaction.json` before substituting the registry. All other
+objects come directly from `v2/`. The GC recovery suite separately
+checks that collection refuses a prefix with a legacy cursor object.
+
 The writer used the name `baseline` and both snapshot rollover thresholds
 were 2. The capture used the following writes in order.
 

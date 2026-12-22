@@ -1,4 +1,4 @@
-//! Read a frozen, pre-validation v2 bucket using the public API.
+//! Read frozen v2 log objects with the equivalent shared cursor registry.
 //! See fixtures/README.md for the source revision and expected contents.
 use std::sync::Arc;
 
@@ -34,12 +34,20 @@ async fn restore() -> (Arc<InMemory>, Storage) {
                     .to_str()
                     .unwrap()
                     .replace('\\', "/");
+                let bytes = std::fs::read(path).unwrap();
+                let (key, bytes) = if key == "cursor/compaction.json" {
+                    let registry = include_bytes!("fixtures/registry-v1/cursor/REGISTRY");
+                    let decoded: Value = serde_json::from_slice(registry).unwrap();
+                    assert_eq!(
+                        decoded["cursors"]["compaction"]["cursor"],
+                        serde_json::from_slice::<Value>(&bytes).unwrap()
+                    );
+                    ("cursor/REGISTRY".to_string(), registry.to_vec())
+                } else {
+                    (key, bytes)
+                };
                 storage
-                    .put_bytes(
-                        &format!("log/{key}"),
-                        std::fs::read(path).unwrap(),
-                        Default::default(),
-                    )
+                    .put_bytes(&format!("log/{key}"), bytes, Default::default())
                     .await
                     .unwrap();
             }
