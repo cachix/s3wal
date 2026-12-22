@@ -101,7 +101,7 @@ async fn paused_bootstrap() -> (
     (store, task)
 }
 
-async fn assert_reserved(store: Arc<dyn ObjectStore>) {
+pub(super) async fn assert_reserved(store: Arc<dyn ObjectStore>) {
     assert!(matches!(
         open_reader(store.clone(), "target").await,
         Err(Error::InitializationIncomplete)

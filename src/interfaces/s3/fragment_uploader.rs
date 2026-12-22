@@ -44,19 +44,15 @@ impl FragmentUploader<(FragmentSeqNo, LogPosition)> for S3FragmentUploader {
             fragment_attributes,
             epoch_micros,
         );
-        let mark_dirty = async {
-            match self.mark_dirty.mark_dirty(pointer.1, messages_len).await {
-                Ok(_) | Err(Error::LogContentionDurable) => Ok(()),
-                Err(err) => Err(err),
-            }
-        };
+        let mark_dirty =
+            crate::writer::notify_dirty(self.mark_dirty.as_ref(), pointer.1, messages_len);
         let (upload, marked) = futures::future::join(upload, mark_dirty).await;
         let (path, setsum, num_bytes) = upload?;
         if let Err(error) = marked {
             // Recovery will retry the hook. Replaying a successful upload
             // could append the same records at a different position.
             tracing::warn!(%error, "mark_dirty failed after fragment creation");
-            return Err(Error::LogContentionDurable);
+            return Err(Error::PublicationPending);
         }
         Ok(UploadResult {
             path,

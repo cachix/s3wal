@@ -637,7 +637,7 @@ impl S3LogWriter {
             }
             Err(e) => return Err(e),
         }
-        factory.mark_dirty.mark_dirty(position, count).await?;
+        super::notify_dirty(factory.mark_dirty.as_ref(), position, count).await?;
         match publisher
             .publish_fragment(
                 &(slot, position),

@@ -67,9 +67,25 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
 ///////////////////////////////////////////// MarkDirty ////////////////////////////////////////////
 
+/// Notify an external system about a range of records. Recovery can repeat
+/// the notification, so implementations should be idempotent.
+///
+/// Returning [Error::LogContentionDurable] confirms the notification just
+/// like `Ok(())`. The writer must still publish the fragment separately.
 #[async_trait::async_trait]
 pub trait MarkDirty: Send + Sync + 'static {
     async fn mark_dirty(&self, log_position: LogPosition, num_records: usize) -> Result<(), Error>;
+}
+
+pub(crate) async fn notify_dirty(
+    hook: &dyn MarkDirty,
+    start: LogPosition,
+    count: usize,
+) -> Result<(), Error> {
+    match hook.mark_dirty(start, count).await {
+        Err(Error::LogContentionDurable) => Ok(()),
+        result => result,
+    }
 }
 
 #[async_trait::async_trait]
@@ -251,7 +267,8 @@ impl<
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
                 .upload_fragment(&pointer, messages, fragment_attributes, epoch_micros)
-                .await?;
+                .await
+                .map_err(crate::interfaces::s3::ManifestReservation::upload_error)?;
             let num_bytes = upload_result.num_bytes as u64;
             let frag = Fragment {
                 path: upload_result.path,
@@ -271,7 +288,7 @@ impl<
             }
             new_manifest.apply_fragment(frag);
             reservation.publish(&new_manifest).await?;
-            mark_dirty.mark_dirty(start, num_records).await?;
+            notify_dirty(&mark_dirty, start, num_records).await?;
         } else {
             crate::interfaces::validate_log_target(
                 new_manifest_publisher.manifest_target(),
@@ -575,7 +592,7 @@ impl<
                 Ok(out) => {
                     return Ok(out);
                 }
-                Err(Error::LogContentionDurable) => {
+                Err(Error::PublicationPending | Error::LogContentionDurable) => {
                     self.shutdown_epoch(epoch);
                     // A stale writer can recreate a key that GC has already
                     // deleted. Recovery skips that slot, so a successful PUT
@@ -1045,7 +1062,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                     });
                 }
                 self.shutdown();
-                Error::LogContentionDurable
+                Error::PublicationPending
             })?;
         // Record the records/batches written.
         self.batch_manager.finish_write().await;

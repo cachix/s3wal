@@ -617,30 +617,21 @@ impl ManifestManager {
                     return Ok(e_tag);
                 }
                 Ok(None) => {
-                    // NOTE(rescrv):  This is something of a lie.  We know that we put the log, but
-                    // without an e_tag we cannot do anything.  The log contention backoff protocol
-                    // cares for this case, rather than having to error-handle it separately
-                    // because it "crashes" the log and reinitializes.
-                    //
-                    // Was: LogContentionFailure.  Changed to LogContentionDurable because the
-                    // manifest post-fragment is durable.
+                    // Reload the manifest to obtain a witness for the next update.
                     return Err(Error::LogContentionDurable);
                 }
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
                     tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
-                    // NOTE(rescrv):  This is "durable" because it's a manifest failure.  See the
-                    // comment in the Error enum for why this makes sense.
+                    // The writer must reconcile the uploaded fragment with the
+                    // winning manifest before confirming an append.
                     return Err(Error::LogContentionDurable);
                 }
                 Err(e) => {
                     tracing::error!("error uploading manifest: {e:?}");
                     let backoff = exp_backoff.next();
                     if backoff > Duration::from_secs(60) || retry_count >= 3 {
-                        // NOTE(rescrv):  This is "durable" because it's a manifest failure.  See the
-                        // comment in the Error enum for why this makes sense.  By returning
-                        // "durable" rather than the underlying error we force an end-to-end
-                        // recovery.
+                        // Force recovery after exhausting the manifest retries.
                         return Err(Error::LogContentionDurable);
                     }
                     tokio::time::sleep(backoff).await;
@@ -679,9 +670,12 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         // against a writer that wins after our read.
         crate::metrics::event("orphan_recovery");
         let fragment_seq_no = fragment.seq_no;
-        self.mark_dirty
-            .mark_dirty(fragment.start, (fragment.limit - fragment.start) as usize)
-            .await?;
+        crate::writer::notify_dirty(
+            self.mark_dirty.as_ref(),
+            fragment.start,
+            (fragment.limit - fragment.start) as usize,
+        )
+        .await?;
         let log_position = fragment.start;
         match self
             .publish_fragment(
