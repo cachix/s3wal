@@ -212,21 +212,37 @@ async fn two_compactors_with_an_active_writer_and_collector() {
         .await
         .unwrap();
     let entries: Vec<_> = (1u8..=24).map(|k| (k.to_string(), vec![k])).collect();
-    let gc = async {
-        collector
-            .garbage_collect(&Default::default(), None)
-            .await
-            .unwrap()
-    };
-    let (a, b, positions, ()) = tokio::join!(
+    let options = Default::default();
+    let (a, b, positions, collection) = tokio::join!(
         compact_receipts(&store, PREFIX),
         compact_receipts(&store, PREFIX),
         producer.append_keyed(entries.clone()),
-        gc
+        collector.garbage_collect(&options, None)
     );
     a.unwrap();
     b.unwrap();
     let positions = positions.unwrap();
+    // The append can win the manifest CAS after GC has prepared its plan.
+    // Once the competing writes finish, the same collector must recover.
+    match collection {
+        Err(Error::LogContentionFailure) => {
+            collector.garbage_collect(&options, None).await.unwrap()
+        }
+        result => result.unwrap(),
+    }
+    let reader = collector.reader(Default::default()).await.unwrap();
+    assert_eq!(reader.oldest_timestamp().await.unwrap(), at + 1u64);
+    let rows = reader
+        .replay_from(at + 1u64)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), entries.len());
+    for (position, (_, bytes)) in positions.iter().zip(&entries) {
+        let row = &rows[(*position - (at + 1u64)) as usize];
+        assert_eq!(row.position, *position);
+        assert_eq!(&row.data, bytes);
+    }
     compact_receipts(&store, PREFIX).await.unwrap();
     assert_eq!(stale.append_once("old", vec![0]).await.unwrap(), at);
     assert_eq!(stale.append_keyed(entries).await.unwrap(), positions);

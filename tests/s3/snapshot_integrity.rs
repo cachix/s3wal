@@ -215,3 +215,111 @@ async fn cleanup_after_restart_restores_the_published_replacement() {
         .unwrap();
     check(&storage, 2, &[2, 3, 4, 5, 6]).await;
 }
+
+#[tokio::test]
+async fn saved_plan_cannot_delete_the_first_retained_snapshot_fragment() {
+    for cutoff in [2, 3] {
+        let storage = Arc::new(crate::support::storage());
+        let writer = seed(&storage, 6).await;
+        let gc = GarbageCollectionOptions::default();
+        assert!(writer
+            .garbage_collect_phase1_compute_garbage(&gc, Some(pos(cutoff)))
+            .await
+            .unwrap());
+        writer.close().await.unwrap();
+
+        // At 2 the plan rewrites both levels. At 3 it promotes an existing leaf.
+        // Change just the exclusive deletion limit, leaving all setsums intact.
+        let path = Garbage::path(PREFIX);
+        let saved = storage.get(&path).await.unwrap();
+        let mut plan: Garbage = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(plan.snapshots_to_make.is_empty(), cutoff == 3);
+        let retained = s3wal::prefixed_fragment_path(PREFIX, plan.fragments_to_drop_limit);
+        plan.fragments_to_drop_limit = plan.fragments_to_drop_limit.successor().unwrap();
+        storage
+            .put_bytes(
+                &path,
+                serde_json::to_vec(&plan).unwrap(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let resumed = open(&storage, "resumed").await;
+        let before = resumed.manifest_and_witness().await.unwrap();
+        let result = resumed.garbage_collect(&gc, Some(pos(cutoff))).await;
+        assert!(
+            matches!(result, Err(Error::CorruptGarbage(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            reader(&storage)
+                .await
+                .manifest_and_witness()
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        storage.get(&retained).await.unwrap();
+        check(&storage, 1, &[1, 2, 3, 4, 5, 6]).await;
+
+        storage
+            .put_bytes(&path, saved.as_ref().clone(), Default::default())
+            .await
+            .unwrap();
+        resumed
+            .garbage_collect(&gc, Some(pos(cutoff)))
+            .await
+            .unwrap();
+        check(&storage, cutoff, &(cutoff as u8..=6).collect::<Vec<_>>()).await;
+    }
+}
+
+#[tokio::test]
+async fn changed_snapshot_list_cannot_authorize_deletion_before_or_after_publication() {
+    for published in [false, true] {
+        let storage = Arc::new(crate::support::storage());
+        let mut plan = prepare(&storage).await;
+        let gc = GarbageCollectionOptions::default();
+        if published {
+            let writer = open(&storage, "publish").await;
+            writer
+                .garbage_collect_phase2_update_manifest(&gc)
+                .await
+                .unwrap();
+            writer.close().await.unwrap();
+        }
+        // Keep the correct fragment bounds but omit one snapshot deletion.
+        // Recovery must check the complete list before touching any object.
+        let path = Garbage::path(PREFIX);
+        let saved = storage.get(&path).await.unwrap();
+        plan.snapshots_to_drop.remove(0);
+        let changed = serde_json::to_vec(&plan).unwrap();
+        storage
+            .put_bytes(&path, changed.clone(), Default::default())
+            .await
+            .unwrap();
+        let resumed = open(&storage, "resumed").await;
+        let mut before = storage.list_prefix(PREFIX).await.unwrap();
+        before.sort();
+        let result = if published {
+            resumed.garbage_collect_phase3_delete_garbage(&gc).await
+        } else {
+            resumed.garbage_collect_phase2_update_manifest(&gc).await
+        };
+        assert!(
+            matches!(result, Err(Error::CorruptGarbage(_))),
+            "{result:?}"
+        );
+        let mut after = storage.list_prefix(PREFIX).await.unwrap();
+        after.sort();
+        assert_eq!(after, before);
+        assert_eq!(storage.get(&path).await.unwrap().as_ref(), &changed);
+        storage
+            .put_bytes(&path, saved.as_ref().clone(), Default::default())
+            .await
+            .unwrap();
+        resumed.garbage_collect(&gc, Some(pos(2))).await.unwrap();
+        check(&storage, 2, &[2, 3, 4, 5, 6]).await;
+    }
+}

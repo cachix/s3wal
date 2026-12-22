@@ -19,6 +19,44 @@ use crate::{
 
 pub(crate) const GARBAGE_PATH: &str = "gc/GARBAGE";
 
+// A snapshot pointer records offsets but not fragment sequence numbers.
+// Follow its left edge to the actual retained fragment. Only reuse objects
+// that this GC pass has already checked against storage or installed.
+pub(crate) async fn first_snapshot_fragment<P: FragmentPointer>(
+    publisher: &dyn ManifestPublisher<P>,
+    root: &SnapshotPointer,
+    verified: &[Snapshot],
+) -> Result<Fragment, Error> {
+    let mut pointer = root.clone();
+    loop {
+        let stored;
+        let snapshot = match verified.iter().find(|s| s.path == pointer.path_to_snapshot) {
+            Some(snapshot) => snapshot,
+            None => {
+                stored = publisher
+                    .snapshot_load_uncached(&pointer)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::CorruptManifest(format!(
+                            "missing retained snapshot {}",
+                            pointer.path_to_snapshot
+                        ))
+                    })?;
+                &stored
+            }
+        };
+        snapshot.validate_for(&pointer)?;
+        if let Some(first) = snapshot.fragments.first() {
+            return Ok(first.clone());
+        }
+        pointer = snapshot
+            .snapshots
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::CorruptManifest("empty retained snapshot".into()))?;
+    }
+}
+
 ////////////////////////////////////////////// Garbage /////////////////////////////////////////////
 
 #[derive(Debug, Clone, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -51,6 +89,21 @@ impl Garbage {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::empty()
+    }
+
+    // Hash the typed plan in its fixed serialization order so JSON
+    // whitespace or object field order in storage does not affect replay.
+    pub(crate) fn digest(&self) -> Result<String, Error> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| Error::CorruptGarbage(format!("cannot encode GC plan: {e}")))?;
+        Ok(crate::writer::hash(&bytes))
+    }
+
+    // The repair command drops missing snapshots without scheduling
+    // physical fragment deletes. Its fragment range is deliberately empty.
+    pub(crate) fn snapshot_only(&self) -> bool {
+        self.fragments_to_drop_start == self.fragments_to_drop_limit
+            && !self.snapshots_to_drop.is_empty()
     }
 
     pub fn path(prefix: &str) -> String {
@@ -228,18 +281,14 @@ impl Garbage {
                 }
             }
         }
-        // A promoted child can become the root without being rewritten.
+        // A promoted subtree may include objects outside the split path.
+        // The record setsum cannot prove where physical deletion must stop.
         if let Some(root) = &self.snapshot_for_root {
-            if !self
-                .snapshots_to_make
-                .iter()
-                .any(|s| s.to_pointer() == *root)
-                && publisher.snapshot_load_uncached(root).await?.is_none()
-            {
-                return Err(Error::CorruptManifest(format!(
-                    "missing replacement snapshot {}",
-                    root.path_to_snapshot
-                )));
+            let first = first_snapshot_fragment(publisher, root, &self.snapshots_to_make).await?;
+            if first.seq_no != self.fragments_to_drop_limit || first.start != self.first_to_keep {
+                return Err(Error::CorruptGarbage(
+                    "deletion boundary disagrees with first retained snapshot fragment".into(),
+                ));
             }
         }
         Ok(())
@@ -496,7 +545,11 @@ impl Garbage {
         let mut garbage = Garbage {
             snapshots_to_drop: vec![],
             snapshots_to_make: vec![],
-            snapshot_for_root: None,
+            snapshot_for_root: manifest
+                .snapshots
+                .iter()
+                .find(|p| p.start == offset)
+                .cloned(),
             fragments_to_drop_start: seq_no,
             fragments_to_drop_limit: seq_no,
             setsum_to_discard: Setsum::default(),
@@ -612,6 +665,9 @@ mod tests {
             "c921d21a0820be5d3b6f2d90942648f2853188bb0e3c6a22fe3dbd81c1e1c380"
         );
         assert_eq!(output.first_to_keep, LogPosition::from_offset(900883));
+        let repaired = manifest.apply_garbage(output.clone()).unwrap().unwrap();
+        assert_eq!(repaired.oldest_timestamp(), output.first_to_keep);
+        assert!(repaired.garbage_applied(&output).unwrap());
         for snapshot in output.snapshots_to_drop.iter() {
             assert!(snapshot.limit <= output.first_to_keep);
         }

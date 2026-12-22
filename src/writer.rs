@@ -1,7 +1,7 @@
 mod coalesce;
 mod once;
 pub use once::archive::{cleanup_receipt_archive, compact_receipts};
-pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
+pub(crate) use once::{archive::valid_hash, hash, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -1135,18 +1135,12 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let offset = manifest.initial_offset.ok_or_else(|| {
             Error::CorruptManifest("missing initial offset for retired fragments".into())
         })?;
-        let mut pointer = manifest.snapshots.first().cloned();
-        let mut first = manifest.fragments.first().cloned();
-        while let Some(ptr) = pointer {
-            let snapshot = self
-                .manifest_manager
-                .snapshot_load(&ptr)
-                .await?
-                .ok_or_else(|| Error::CorruptManifest("missing first retained snapshot".into()))?;
-            snapshot.validate_for(&ptr)?;
-            pointer = snapshot.snapshots.first().cloned();
-            first = snapshot.fragments.first().cloned();
-        }
+        let first = match manifest.snapshots.first() {
+            Some(root) => {
+                Some(crate::gc::first_snapshot_fragment(&self.manifest_manager, root, &[]).await?)
+            }
+            None => manifest.fragments.into_iter().next(),
+        };
         // If GC collected everything, the bound is the next recoverable slot.
         if first.is_some_and(|frag| frag.seq_no != limit || frag.start != offset) {
             return Err(Error::CorruptManifest(
@@ -1207,7 +1201,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
     async fn garbage_already_applied(&self, garbage: &Garbage) -> Result<bool, Error> {
         let manifest = self.checked_manifest().await?;
-        Ok(manifest.garbage_applied(garbage))
+        manifest.garbage_applied(garbage)
     }
 
     /// Return the actual retention boundary of the plan we agreed to publish.
@@ -1367,7 +1361,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             };
             (garbage, tag, self.checked_manifest().await?)
         };
-        if !manifest.garbage_applied(&garbage) {
+        if !manifest.garbage_applied(&garbage)? {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
             ));

@@ -65,6 +65,7 @@ pub async fn copy<
         let initial_offset = fragments.iter().map(|f| f.start).min();
         let initial_seq_no = fragments.iter().map(|f| f.seq_no).min();
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum,
             collected,
@@ -85,6 +86,7 @@ pub async fn copy<
         let collected = Setsum::default();
         let acc_bytes = 0;
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum,
             collected,

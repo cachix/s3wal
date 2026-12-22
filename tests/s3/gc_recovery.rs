@@ -602,3 +602,39 @@ async fn stale_collector_resumes_a_peer_plan_for_direct_fragments() -> Result<()
     assert_eq!(replay(&storage, 2).await, [2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn collecting_every_record_must_preserve_the_next_recoverable_slot() {
+    let storage = Arc::new(crate::support::storage());
+    let writer = open(&storage, "collector").await;
+    writer.append(vec![1]).await.unwrap();
+    let reader = writer.reader(Default::default()).await.unwrap();
+    reader
+        .update_intrinsic_cursor(pos(2), 1, "reader", false)
+        .await
+        .unwrap();
+    let gc = GarbageCollectionOptions::default();
+    assert!(writer
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap());
+    upload(&storage, 2, 42).await;
+    let path = s3wal::Garbage::path(PREFIX);
+    let mut plan: s3wal::Garbage =
+        serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
+    plan.fragments_to_drop_limit = FragmentSeqNo::from_u64(3);
+    storage
+        .put_bytes(
+            &path,
+            serde_json::to_vec(&plan).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer.garbage_collect_phase2_update_manifest(&gc).await,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(1));
+    assert_eq!(replay(&storage, 1).await, [1, 42]);
+}

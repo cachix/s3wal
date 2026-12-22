@@ -34,6 +34,8 @@ struct Staging {
     /// A prefix of the log to be garbage collected.  This is added to the manager from somewhere
     /// else and the manager will apply the garbage to the next manifest that gets written.
     garbage: Option<(Garbage, tokio::sync::oneshot::Sender<Option<Error>>)>,
+    // A plan computed here has already traversed the source snapshots.
+    planned_gc_digest: Option<String>,
     /// The instant at which the last batch was generated.
     last_batch: Instant,
     /// True iff the manifest manager is closing, so we want to prevent late-arriving threads from
@@ -55,6 +57,7 @@ impl Staging {
             next_seq_no_to_assign: next,
             next_seq_no_to_apply: next,
             garbage: None,
+            planned_gc_digest: None,
             last_batch: Instant::now(),
             tearing_down: false,
         })
@@ -532,6 +535,7 @@ impl ManifestManager {
     ) -> Result<(), Error> {
         let writer = writer.to_string();
         let initial = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer,
             setsum: Setsum::default(),
@@ -790,7 +794,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         // A previous collector may have committed the manifest and stopped
         // before deleting the files. Do not clear its pending cleanup.
         let (latest, _) = self.manifest_load().await?.ok_or(Error::UninitializedLog)?;
-        Ok(latest.garbage_applied(garbage)
+        Ok(latest.garbage_applied(garbage)?
             || matches!(latest.apply_garbage(garbage.clone()), Ok(Some(_))))
     }
 
@@ -803,16 +807,38 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty();
         self.refresh_for_gc(garbage.first_to_keep, snapshots_changed)
             .await?;
-        if garbage.snapshot_for_root.is_some() {
-            let oldest = self
-                .staging
-                .lock()
-                .unwrap()
-                .stable
-                .manifest
-                .oldest_timestamp();
-            garbage.ensure_replacements(self, oldest).await?;
+        let (current, planned) = {
+            let staging = self.staging.lock().unwrap();
+            (
+                staging.stable.manifest.clone(),
+                staging.planned_gc_digest.clone(),
+            )
+        };
+        // A saved plan from a different collector needs independent
+        // validation before its deletion list can become authoritative.
+        // Committed plans may already have deleted some source snapshots.
+        if !current.garbage_applied(&garbage)?
+            && planned.as_deref() != Some(garbage.digest()?.as_str())
+        {
+            current.apply_garbage(garbage.clone())?;
+            let expected = if garbage.snapshot_only() {
+                Some(Garbage::bug_patch_construct_garbage_from_manifest(
+                    &current,
+                    garbage.fragments_to_drop_limit,
+                    garbage.first_to_keep,
+                ))
+            } else {
+                Garbage::new(&current, &(), self, garbage.first_to_keep).await?
+            };
+            if expected.as_ref() != Some(&garbage) {
+                return Err(Error::CorruptGarbage(
+                    "saved plan disagrees with the manifest".into(),
+                ));
+            }
         }
+        garbage
+            .ensure_replacements(self, current.oldest_timestamp())
+            .await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {
@@ -851,7 +877,10 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         let stable = self.staging.lock().unwrap().stable.manifest.clone();
         // Route cache hits through snapshot_load so they get the same
         // pointer and layout checks as objects fetched from storage.
-        Garbage::new(&stable, &(), self, first_to_keep).await
+        let plan = Garbage::new(&stable, &(), self, first_to_keep).await?;
+        let digest = plan.as_ref().map(Garbage::digest).transpose()?;
+        self.staging.lock().unwrap().planned_gc_digest = digest;
+        Ok(plan)
     }
 
     async fn snapshot_load(&self, pointer: &SnapshotPointer) -> Result<Option<Snapshot>, Error> {
@@ -1073,6 +1102,7 @@ mod tests {
         assert!(staging.fragments.is_empty());
         assert_eq!(
             Manifest {
+                gc_plan_digest: None,
                 receipt_archive: None,
                 writer: "init in test".to_string(),
                 setsum: Setsum::default(),
@@ -1087,6 +1117,7 @@ mod tests {
         );
         assert_eq!(
             Manifest {
+                gc_plan_digest: None,
                 receipt_archive: None,
                 writer: "manager in test".to_string(),
                 setsum: Setsum::default(),
