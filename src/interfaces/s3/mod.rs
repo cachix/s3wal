@@ -331,6 +331,13 @@ pub(crate) fn validate_paths(
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
     if manifest
+        .gc_plan_digest
+        .as_deref()
+        .is_some_and(|s| !crate::writer::valid_hash(s))
+    {
+        return Err(Error::CorruptManifest("invalid GC plan digest".into()));
+    }
+    if manifest
         .receipt_archive
         .as_deref()
         .is_some_and(|s| !crate::writer::valid_hash(s))

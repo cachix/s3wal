@@ -302,6 +302,9 @@ impl Snapshot {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Manifest {
+    /// SHA-256 digest of the most recently committed garbage collection plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_plan_digest: Option<String>,
     /// Digest of the immutable receipt index on a compacted log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_archive: Option<String>,
@@ -330,6 +333,7 @@ impl Manifest {
     /// Generate a new manifest that's empty and suitable for initialization.
     pub fn new_empty(writer: &str) -> Self {
         Self {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -589,20 +593,29 @@ impl Manifest {
         }
     }
 
-    /// Both bounds advance monotonically as complete fragments are collected.
-    /// A snapshot replaced by a split can extend past the cutoff, but it must
-    /// start in the discarded prefix. Its replacement starts at the new bound.
-    pub(crate) fn garbage_applied(&self, garbage: &Garbage) -> bool {
-        garbage.fragments_to_drop_start >= FragmentSeqNo::BEGIN
-            && garbage.fragments_to_drop_start < garbage.fragments_to_drop_limit
-            && self
-                .initial_seq_no
-                .is_some_and(|seq| seq >= garbage.fragments_to_drop_limit)
-            && self.oldest_timestamp() >= garbage.first_to_keep
-            && garbage.snapshots_to_drop.iter().all(|snap| {
-                snap.start < garbage.first_to_keep
-                    && snap.path_to_snapshot == unprefixed_snapshot_path(snap.setsum)
+    /// The published bounds identify the collection, but only the digest
+    /// ties its complete deletion list to the conditional manifest update.
+    pub(crate) fn garbage_applied(&self, garbage: &Garbage) -> Result<bool, Error> {
+        if garbage.fragments_to_drop_start < FragmentSeqNo::BEGIN
+            || garbage.fragments_to_drop_start > garbage.fragments_to_drop_limit
+            || garbage.snapshots_to_drop.iter().any(|snap| {
+                snap.start >= garbage.first_to_keep
+                    || snap.path_to_snapshot != unprefixed_snapshot_path(snap.setsum)
             })
+        {
+            return Err(Error::CorruptGarbage("invalid deletion target".into()));
+        }
+        if self.initial_seq_no != Some(garbage.fragments_to_drop_limit)
+            || self.oldest_timestamp() != garbage.first_to_keep
+        {
+            return Ok(false);
+        }
+        if self.gc_plan_digest.as_deref() != Some(garbage.digest()?.as_str()) {
+            return Err(Error::CorruptGarbage(
+                "saved plan does not match the committed GC digest".into(),
+            ));
+        }
+        Ok(true)
     }
 
     /// Apply the destructive operation specified by the Garbage struct.
@@ -615,18 +628,20 @@ impl Manifest {
                 ),
             ));
         }
-        if self.garbage_applied(&garbage) {
+        if self.garbage_applied(&garbage)? {
             return Ok(None);
         }
         let mut setsum_to_discard = Setsum::default();
-        if garbage.fragments_to_drop_start > garbage.fragments_to_drop_limit {
-            return Err(Error::GarbageCollection(format!(
-                "Garbage has start > limit: {:?} > {:?}",
-                garbage.fragments_to_drop_start, garbage.fragments_to_drop_limit
-            )));
-        }
-        if garbage.fragments_to_drop_limit == FragmentSeqNo::ZERO {
-            return Ok(None);
+        let start = garbage.fragments_to_drop_start;
+        let limit = garbage.fragments_to_drop_limit;
+        // Collection removes a prefix. Even when it empties the log it
+        // must preserve the next slot, which may hold an unpublished PUT.
+        let first = self.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
+        if (!garbage.snapshot_only() && start != first)
+            || limit <= first
+            || self.next_fragment_seq_no().is_some_and(|next| limit > next)
+        {
+            return Err(Error::GarbageCollectionPrecondition(limit.into()));
         }
         let mut new = self.clone();
         for to_drop in garbage.snapshots_to_drop.iter() {
@@ -637,19 +652,14 @@ impl Manifest {
                 new.snapshots.remove(index);
             }
         }
-        // TODO(rescrv):  When Step stabilizes, revisit this ugliness.
-        let start = garbage.fragments_to_drop_start.as_u64();
-        let limit = garbage.fragments_to_drop_limit.as_u64();
-        for seq_no in start..limit {
-            if let Some(index) = new
-                .fragments
-                .iter()
-                .position(|f| f.seq_no == FragmentSeqNo::from_u64(seq_no))
-            {
-                setsum_to_discard += new.fragments[index].setsum;
-                new.fragments.remove(index);
+        new.fragments.retain(|fragment| {
+            if (start..limit).contains(&fragment.seq_no) {
+                setsum_to_discard += fragment.setsum;
+                false
+            } else {
+                true
             }
-        }
+        });
         let mut root_setsum = Setsum::default();
         if let Some(snap) = garbage.snapshot_for_root.as_ref() {
             if !new.snapshots.contains(snap) {
@@ -666,6 +676,12 @@ impl Manifest {
                 )),
             ));
         }
+        // Only the planned root has had its first retained fragment
+        // checked. A concurrent rollover may have changed the layout.
+        if new.snapshots.first() != garbage.snapshot_for_root.as_ref() {
+            return Err(Error::GarbageCollectionPrecondition(limit.into()));
+        }
+        new.gc_plan_digest = Some(garbage.digest()?);
         new.collected += garbage.setsum_to_discard;
         new.initial_offset = Some(garbage.first_to_keep);
         new.initial_seq_no = Some(garbage.fragments_to_drop_limit);
@@ -833,6 +849,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
@@ -876,6 +893,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -891,6 +909,7 @@ mod tests {
         };
         assert!(manifest.scrub().is_ok());
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -932,6 +951,7 @@ mod tests {
             .unwrap(),
         };
         let mut manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
@@ -949,6 +969,7 @@ mod tests {
         manifest.apply_fragment(fragment2);
         assert_eq!(
             Manifest {
+                gc_plan_digest: None,
                 receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
@@ -1025,6 +1046,7 @@ mod tests {
             .unwrap(),
         };
         let mut manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: fragment1.setsum + fragment2.setsum,
@@ -1046,6 +1068,7 @@ mod tests {
         manifest.apply_fragment(fragment3.clone());
         assert_eq!(
             Manifest {
+                gc_plan_digest: None,
                 receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
@@ -1073,6 +1096,7 @@ mod tests {
     #[test]
     fn manifest_limiting_log_position_with_initial_offset() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1106,6 +1130,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest_with_fragment = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1133,6 +1158,7 @@ mod tests {
     #[test]
     fn manifest_minimum_log_position_with_initial_offset() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1162,6 +1188,7 @@ mod tests {
             setsum: Setsum::default(),
         };
         let manifest_with_fragment = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1202,6 +1229,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1223,6 +1251,7 @@ mod tests {
     #[test]
     fn manifest_serialization_with_initial_offset() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1247,6 +1276,7 @@ mod tests {
         );
 
         let manifest_none = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1267,6 +1297,7 @@ mod tests {
     #[test]
     fn manifest_fragment_operations_with_initial_offset() {
         let mut manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1294,6 +1325,7 @@ mod tests {
         manifest.apply_fragment(fragment.clone());
 
         let expected_manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: fragment.setsum,
@@ -1332,6 +1364,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1381,6 +1414,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1417,6 +1451,7 @@ mod tests {
         };
 
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1435,6 +1470,7 @@ mod tests {
         );
 
         let empty_manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1481,6 +1517,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "test_writer".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -1576,6 +1613,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -1624,6 +1662,7 @@ mod tests {
             .unwrap(),
         };
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "snapshot-writer".to_string(),
             setsum: snapshot_setsum + fragment.setsum,
@@ -1646,6 +1685,7 @@ mod tests {
     #[test]
     fn manifest_and_witness_serde_round_trip_with_initial_offset() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1680,6 +1720,7 @@ mod tests {
         )
         .unwrap();
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             writer: "gc-writer".to_string(),
             setsum: Setsum::default(),

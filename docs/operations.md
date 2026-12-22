@@ -555,13 +555,23 @@ snapshots saved in the plan. If an existing object is damaged or has a
 different layout, collection stops and leaves the plan in place. Restore
 the affected snapshot from a consistent backup before retrying.
 
-Before deleting files, the collector checks the plan against the
-committed retention boundary. An uninterrupted call uses the plan and
-manifest it just committed. After interruption, run collection again.
-Recovery reads the saved plan and published manifest from storage. It can
-finish a committed plan or recompute an unpublished one under a stricter
-retention bound. The collector clears the plan only if its ETag still
-matches, so delayed cleanup cannot erase a successor's plan.
+Before publishing a saved plan, a new collector checks it against the
+current manifest and source snapshots. When the first retained fragment
+is inside a snapshot, the collector follows the tree to verify both its
+sequence number and its starting offset. The deletion range must stop
+before that fragment, even when the fragment contains several records.
+
+The conditional manifest update records a SHA-256 digest of the complete
+plan. After interruption, run collection again. Cleanup requires matching
+bounds and a matching digest, so it can resume even if some source files
+have already been deleted. If the committed plan is missing its digest or
+its contents have changed, cleanup stops with `CorruptGarbage`. Preserve
+the plan for investigation. The collector clears the plan only if its ETag
+still matches, so delayed cleanup cannot erase a successor's plan.
+
+The manifest is trusted. Anyone who can replace both objects can also
+replace the digest. Restrict write access to the log prefix to trusted
+writers and collectors.
 
 A writer that outlives collection can recreate a retired key. When it detects
 this race, it tries to delete that key and returns `Indeterminate` regardless
@@ -652,6 +662,9 @@ retries, pagination and HTTP headers require transport-level measurement.
 Use a fresh prefix within one bucket for each log. The JSON root at
 `manifest/MANIFEST` wraps its fields under `s3wal-v2`. Receipt compaction
 sets the optional `receipt_archive` field to the digest of the archive root.
+The optional `gc_plan_digest` identifies the last committed collection.
+Start with a fresh prefix or finish any pending cleanup before switching
+from a build that did not record this digest.
 
 Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed

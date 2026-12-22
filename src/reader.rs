@@ -1159,6 +1159,7 @@ mod tests {
         ];
 
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1256,6 +1257,7 @@ mod tests {
 
         // Boundary case 7: Empty manifest
         let empty_manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1289,6 +1291,7 @@ mod tests {
     #[test]
     fn scan_from_manifest_rejects_non_contiguous_fragments() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1336,6 +1339,7 @@ mod tests {
     #[test]
     fn scan_from_manifest_accepts_overlapping_contiguous_fragments() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1393,6 +1397,7 @@ mod tests {
     #[test]
     fn obo_in_manifest_code() {
         let manifest = Manifest {
+            gc_plan_digest: None,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),

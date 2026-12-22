@@ -62,7 +62,7 @@ fn slot_backoff(put: Duration, moves: usize, sample: u64) -> Duration {
     window.mul_f64(sample as f64 / u64::MAX as f64)
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
 
