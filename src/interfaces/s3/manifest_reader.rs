@@ -80,6 +80,20 @@ impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
         .await
     }
 
+    async fn snapshot_load_uncached(
+        &self,
+        pointer: &SnapshotPointer,
+    ) -> Result<Option<Snapshot>, Error> {
+        super::snapshot_load(
+            self.options.throttle,
+            &self.storage,
+            &self.prefix,
+            &(),
+            pointer,
+        )
+        .await
+    }
+
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error> {
         ManifestManager::head(&self.options.throttle, &self.storage, &self.prefix, witness).await
     }

@@ -2,6 +2,7 @@
 //! create, ETag-based conditional updates and read-after-write consistency.
 
 mod snapshot;
+pub(crate) use snapshot::SnapshotCreate;
 
 use std::sync::Arc;
 

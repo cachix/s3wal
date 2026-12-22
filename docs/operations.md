@@ -541,6 +541,12 @@ the manifest before the conditional write. A concurrent append can leave
 the plan valid. If rollover invalidates it, retry collection from the
 beginning on `GarbageCollectionPrecondition`.
 
+Before publishing a split or resuming cleanup, the collector reads the
+replacement snapshots directly from storage. It can recreate missing
+snapshots saved in the plan. If an existing object is damaged or has a
+different layout, collection stops and leaves the plan in place. Restore
+the affected snapshot from a consistent backup before retrying.
+
 Before deleting files, the collector checks the plan against the
 committed retention boundary. An uninterrupted call uses the plan and
 manifest it just committed. After interruption, run collection again.
@@ -597,8 +603,9 @@ It does not say how many fragments cover that range. The reader checks
 each snapshot against its pointer as it loads it and checks the sequence
 across the fragments resolved by a scan.
 
-For a full check, call `reader.scrub(Limits::UNLIMITED).await`. This reads
-all retained fragments and verifies their checksums, sizes and record
+For a full check, call `reader.scrub(Limits::UNLIMITED).await`. Scrub
+bypasses both reader and factory snapshot caches. It reads all
+retained fragments and verifies their checksums, sizes and record
 ranges. Plan for the read traffic and pause collection during the check
 so it cannot remove objects named by the manifest being checked.
 

@@ -1355,6 +1355,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     ) -> Result<(), Error> {
         let exp_backoff: ExponentialBackoff = options.throttle.into();
         let start = Instant::now();
+        let resuming = applied.is_none();
         let (garbage, e_tag, manifest) = if let Some((garbage, tag)) = applied {
             // Phase 2 acknowledged this exact plan. A published retention
             // boundary never retreats, so the stable view can prove the
@@ -1374,6 +1375,11 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
             ));
+        }
+        if resuming {
+            garbage
+                .ensure_replacements(&self.manifest_manager, manifest.oldest_timestamp())
+                .await?;
         }
         let storage = self.batch_manager.storage();
         let delete_batch = |batch: Vec<String>| {

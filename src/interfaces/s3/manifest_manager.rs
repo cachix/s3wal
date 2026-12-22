@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
+use crate::storage::{ETag, PutMode, PutOptions, SnapshotCreate, Storage, StorageError};
 use setsum::Setsum;
 use tracing::Instrument;
 
@@ -803,6 +803,16 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty();
         self.refresh_for_gc(garbage.first_to_keep, snapshots_changed)
             .await?;
+        if garbage.snapshot_for_root.is_some() {
+            let oldest = self
+                .staging
+                .lock()
+                .unwrap()
+                .stable
+                .manifest
+                .oldest_timestamp();
+            garbage.ensure_replacements(self, oldest).await?;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
         {
@@ -855,6 +865,13 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         .await
     }
 
+    async fn snapshot_load_uncached(
+        &self,
+        pointer: &SnapshotPointer,
+    ) -> Result<Option<Snapshot>, Error> {
+        super::snapshot_load(self.throttle, &self.storage, &self.prefix, &(), pointer).await
+    }
+
     async fn snapshot_install(&self, snapshot: &Snapshot) -> Result<SnapshotPointer, Error> {
         snapshot
             .scrub()
@@ -868,7 +885,20 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         let mut retry_count = 0;
         loop {
             match self.storage.create_snapshot(&path, payload.clone()).await {
-                Ok(()) => return Ok(snapshot.to_pointer()),
+                Ok(SnapshotCreate::Created) => return Ok(snapshot.to_pointer()),
+                Ok(SnapshotCreate::Existing) => {
+                    let pointer = snapshot.to_pointer();
+                    let stored = self
+                        .snapshot_load_uncached(&pointer)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::CorruptManifest(format!(
+                                "missing snapshot {path} after create conflict"
+                            ))
+                        })?;
+                    stored.check_layout(snapshot)?;
+                    return Ok(pointer);
+                }
                 Err(e) => {
                     tracing::error!("error uploading snapshot: {e:?}");
                     let backoff = exp_backoff.next();

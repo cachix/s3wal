@@ -311,6 +311,18 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         limits: Limits,
         short_read: &mut bool,
     ) -> Result<Vec<Fragment>, Error> {
+        self.scan_manifest(manifest, from, limits, short_read, true)
+            .await
+    }
+
+    async fn scan_manifest(
+        &self,
+        manifest: &Manifest,
+        from: LogPosition,
+        limits: Limits,
+        short_read: &mut bool,
+        use_cache: bool,
+    ) -> Result<Vec<Fragment>, Error> {
         let log_position_range = if let Some(max_records) = limits.max_records {
             (
                 from,
@@ -335,25 +347,25 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             // In parallel resolve this level of the tree.
             let futures = snapshots
                 .iter()
-                .map(|s| {
-                    let cache = self.cache.as_ref().map(Arc::clone);
-                    async move {
-                        if let Some(cache) = cache {
-                            if let Some(snapshot) = cache.get(s).await? {
-                                crate::metrics::event("reader_snapshot_hit");
-                                snapshot.validate_for(s)?;
-                                s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
-                                return Ok(Some(snapshot));
-                            }
-                            crate::metrics::event("reader_snapshot_miss");
-                            let snap = self.manifest_consumer.snapshot_load(s).await?;
-                            if let Some(snap) = snap.as_ref() {
-                                cache.put(s, snap).await?;
-                            }
-                            Ok(snap)
-                        } else {
-                            self.manifest_consumer.snapshot_load(s).await
+                .map(|s| async move {
+                    if !use_cache {
+                        return self.manifest_consumer.snapshot_load_uncached(s).await;
+                    }
+                    if let Some(cache) = &self.cache {
+                        if let Some(snapshot) = cache.get(s).await? {
+                            crate::metrics::event("reader_snapshot_hit");
+                            snapshot.validate_for(s)?;
+                            s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+                            return Ok(Some(snapshot));
                         }
+                        crate::metrics::event("reader_snapshot_miss");
+                        let snap = self.manifest_consumer.snapshot_load(s).await?;
+                        if let Some(snap) = snap.as_ref() {
+                            cache.put(s, snap).await?;
+                        }
+                        Ok(snap)
+                    } else {
+                        self.manifest_consumer.snapshot_load(s).await
                     }
                 })
                 .collect::<Vec<_>>();
@@ -496,7 +508,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         let from = manifest.oldest_timestamp();
         let mut short_read = false;
         let fragments = self
-            .scan_with_cache(&manifest, from, limits, &mut short_read)
+            .scan_manifest(&manifest, from, limits, &mut short_read, false)
             .await
             .map_err(|x| vec![x])?;
         let futures = fragments

@@ -14,6 +14,12 @@ static PENDING: LazyLock<Mutex<HashMap<Key, watch::Receiver<()>>>> = LazyLock::n
 
 struct Pending(Key);
 
+pub(crate) enum SnapshotCreate {
+    Created,
+    /// Another request supplied the bytes. Check them against our pointer.
+    Existing,
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         PENDING.lock().unwrap().remove(&self.0);
@@ -25,7 +31,7 @@ impl Storage {
         &self,
         path: &str,
         data: bytes::Bytes,
-    ) -> object_store::Result<()> {
+    ) -> object_store::Result<SnapshotCreate> {
         let location = object_path(path)?;
         // Opening a writer wraps the same client in a fresh Storage. The
         // borrowed Arc keeps the client address unique throughout the PUT.
@@ -47,7 +53,7 @@ impl Storage {
             // A closed channel without a value means cancellation or
             // failure. Compete for the next attempt in that case.
             if other.changed().await.is_ok() {
-                return Ok(());
+                return Ok(SnapshotCreate::Existing);
             }
         };
         tracing::trace!(name: "snapshot_put", "writing snapshot");
@@ -61,14 +67,14 @@ impl Storage {
         // Forget the attempt before waking waiters. GC can delete snapshots,
         // so a later caller must never reuse a completed upload.
         drop(pending);
-        match result {
-            // The setsum in the key identifies the content even if a
-            // different writer created it.
-            Ok(_) | Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
-                let _ = done.send(());
-                Ok(())
+        let outcome = match result {
+            Ok(_) => SnapshotCreate::Created,
+            Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
+                SnapshotCreate::Existing
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        let _ = done.send(());
+        Ok(outcome)
     }
 }
