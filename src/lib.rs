@@ -969,7 +969,7 @@ pub trait LogWriterTrait: std::fmt::Debug + Send + Sync + 'static {
     async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error>;
 
     /// Returns a reader for this log writer.
-    async fn reader(&self, options: LogReaderOptions) -> Option<Arc<dyn LogReaderTrait>>;
+    async fn reader(&self, options: LogReaderOptions) -> Result<Arc<dyn LogReaderTrait>, Error>;
 
     /// Perform phase 1 of garbage collection: compute garbage.
     ///
@@ -1048,9 +1048,9 @@ where
         LogWriter::manifest_and_witness(self).await
     }
 
-    async fn reader(&self, options: LogReaderOptions) -> Option<Arc<dyn LogReaderTrait>> {
+    async fn reader(&self, options: LogReaderOptions) -> Result<Arc<dyn LogReaderTrait>, Error> {
         let reader = LogWriter::reader(self, options).await?;
-        Some(Arc::new(reader) as Arc<dyn LogReaderTrait>)
+        Ok(Arc::new(reader))
     }
 
     async fn garbage_collect_phase1_compute_garbage(

@@ -7,6 +7,9 @@ use crate::{Error, Limits, LogPosition, LogReaderTrait, Manifest};
 
 /// Copy a log from one prefix to another.
 ///
+/// A missing source manifest returns [Error::UninitializedLog] before any
+/// destination writes. An initialized empty log can still be copied.
+///
 /// Use a fresh destination prefix and a publisher and factory from the same
 /// call to [`crate::create_s3_factories`]. A nonempty copy reserves the
 /// destination before uploading. If interrupted, check for a completed
@@ -22,10 +25,7 @@ pub async fn copy<
     manifest_factory: MF,
     fragment_attributes: Option<Attributes>,
 ) -> Result<(), Error> {
-    let reference = reader
-        .manifest()
-        .await?
-        .unwrap_or(Manifest::new_empty("zero-copy task"));
+    let reference = reader.manifest().await?.ok_or(Error::UninitializedLog)?;
     let mut short_read = false;
     let fragments = reader
         .scan_with_cache(&reference, offset, Limits::UNLIMITED, &mut short_read)

@@ -61,6 +61,10 @@ impl ManifestReader {
 
 #[async_trait::async_trait]
 impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
+    fn manifest_target(&self) -> (&Storage, &str) {
+        (&self.storage, &self.prefix)
+    }
+
     fn set_throttle(&mut self, throttle: ThrottleOptions) {
         self.options.throttle = throttle;
     }

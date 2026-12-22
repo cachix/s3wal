@@ -16,8 +16,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::interfaces::s3::fragment_uploader::S3FragmentUploader;
 use crate::interfaces::{
-    FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,
-    ManifestPublisher,
+    FragmentConsumer, FragmentManagerFactory, FragmentPointer, FragmentPublisher,
+    ManifestManagerFactory, ManifestPublisher,
 };
 use crate::storage::ETag;
 use crate::{
@@ -118,7 +118,8 @@ impl crate::S3LogWriter {
             self.new_manifest_publisher.read.clone(),
             self.new_fragment_publisher.build_fragment_puller(),
             self.new_manifest_publisher.build_manifest_reader(),
-        );
+        )
+        .expect("the S3 writer validated these immutable factory targets on open");
         reader.replay_cache = self.snapshots.clone();
         reader
     }
@@ -438,12 +439,17 @@ impl<
     pub async fn reader(
         &self,
         options: LogReaderOptions,
-    ) -> Option<LogReader<P, FP::Consumer, MP::Consumer>> {
-        let fragment_consumer = self.new_fragment_publisher.make_consumer().await.ok()?;
-        let manifest_consumer = self.new_manifest_publisher.make_consumer().await.ok()?;
-        let mut reader = LogReader::new(options, fragment_consumer, manifest_consumer);
+    ) -> Result<LogReader<P, FP::Consumer, MP::Consumer>, Error> {
+        let fragment_consumer = self.new_fragment_publisher.make_consumer().await?;
+        // A custom factory could redirect both consumers to the same wrong log.
+        crate::interfaces::validate_target_pair(
+            self.new_manifest_publisher.manifest_target(),
+            fragment_consumer.fragment_target(),
+        )?;
+        let manifest_consumer = self.new_manifest_publisher.make_consumer().await?;
+        let mut reader = LogReader::new(options, fragment_consumer, manifest_consumer)?;
         reader.replay_cache = self.snapshots.clone();
-        Some(reader)
+        Ok(reader)
     }
 
     pub async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error> {
@@ -1498,13 +1504,11 @@ mod tests {
         recover_results: Arc<Mutex<VecDeque<Result<(), Error>>>>,
     }
 
-    struct TestManifestConsumer;
-
     #[async_trait::async_trait]
     impl crate::ManifestManagerFactory for TestManifestFactory {
         type FragmentPointer = (FragmentSeqNo, LogPosition);
         type Publisher = TestManifestPublisher;
-        type Consumer = TestManifestConsumer;
+        type Consumer = crate::ManifestReader;
 
         fn manifest_target(&self) -> (&crate::Storage, &str) {
             (&self.storage, "test")
@@ -1523,7 +1527,12 @@ mod tests {
         }
 
         async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
-            Ok(TestManifestConsumer)
+            Ok(crate::ManifestReader::new(
+                Default::default(),
+                self.storage.clone(),
+                "test".into(),
+                Arc::new(()),
+            ))
         }
     }
 
@@ -1596,38 +1605,6 @@ mod tests {
 
         fn manifest_target(&self) -> (&crate::Storage, &str) {
             (&self.storage, "test")
-        }
-
-        async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
-            unreachable!("load_intrinsic_cursor is not used in this test")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::ManifestConsumer<(FragmentSeqNo, LogPosition)> for TestManifestConsumer {
-        async fn snapshot_load(
-            &self,
-            _pointer: &SnapshotPointer,
-        ) -> Result<Option<Snapshot>, Error> {
-            unreachable!("snapshot_load is not used in this test")
-        }
-
-        async fn manifest_head(&self, _witness: &crate::ManifestWitness) -> Result<bool, Error> {
-            unreachable!("manifest_head is not used in this test")
-        }
-
-        async fn manifest_load(&self) -> Result<Option<(Manifest, crate::ManifestWitness)>, Error> {
-            unreachable!("manifest_load is not used in this test")
-        }
-
-        async fn update_intrinsic_cursor(
-            &self,
-            _position: LogPosition,
-            _epoch_us: u64,
-            _writer: &str,
-            _allow_rollback: bool,
-        ) -> Result<Option<crate::CursorWitness>, Error> {
-            unreachable!("update_intrinsic_cursor is not used in this test")
         }
 
         async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {

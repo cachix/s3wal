@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use s3wal::{
     create_s3_factories, destroy, object_store::ObjectStore, open, open_reader, Error,
-    FragmentManagerFactory, GarbageCollector, Limits, LogPosition, LogWriter,
+    FragmentManagerFactory, GarbageCollector, Limits, LogPosition, LogReader, LogWriter,
     ManifestManagerFactory, S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
 };
 
@@ -102,9 +102,22 @@ async fn separate_storage_handles_for_the_same_store_and_prefix_are_valid() {
     let log = LogWriter::open_or_initialize(Default::default(), "test", fragments, manifests, None)
         .await
         .unwrap();
-    log.append(vec![42]).await.unwrap();
+    let first = log.append(vec![42]).await.unwrap();
+    let reader = log.reader(Default::default()).await.unwrap();
+    let record = reader.replay_from(first).try_next().await.unwrap().unwrap();
+    assert_eq!(record.data, [42]);
+    reader
+        .update_intrinsic_cursor(record.checkpoint(), 1, "test", false)
+        .await
+        .unwrap()
+        .unwrap();
     log.close().await.unwrap();
     assert_record(&store, "same", 42).await;
+    let reopened = open_reader(store, "same").await.unwrap();
+    assert_eq!(
+        reopened.load_intrinsic_cursor().await.unwrap(),
+        Some(record.checkpoint())
+    );
 }
 
 #[tokio::test]
@@ -190,4 +203,61 @@ async fn destroy_rejects_a_fragment_basename_in_the_wrong_bucket() {
     ));
     assert_eq!(storage.get(foreign).await.unwrap().as_slice(), [2]);
     assert_record(&store, "tenant", 1).await;
+}
+
+#[tokio::test]
+async fn reject_mixed_readers_before_they_can_advance_another_logs_cursor() {
+    let store = support::store();
+    seed(&store, "live", 7).await;
+    for (other, prefix) in [(store.clone(), "other"), (support::store(), "live")] {
+        seed(&other, prefix, 8).await;
+        let fragments = factories(&store, "live").0.make_consumer().await.unwrap();
+        let manifests = factories(&other, prefix).1.make_consumer().await.unwrap();
+        assert!(matches!(
+            LogReader::new(Default::default(), fragments.clone(), manifests.clone()),
+            Err(Error::MismatchedLogTarget)
+        ));
+        assert!(matches!(
+            LogReader::open(Default::default(), fragments, manifests).await,
+            Err(Error::MismatchedLogTarget)
+        ));
+
+        let log = open(other.clone(), prefix).await.unwrap();
+        assert!(matches!(
+            log.garbage_collect(&Default::default(), None).await,
+            Err(Error::NoSuchCursor(_))
+        ));
+        log.close().await.unwrap();
+        assert_record(&other, prefix, 8).await;
+        assert_record(&store, "live", 7).await;
+    }
+}
+
+#[tokio::test]
+async fn missing_copy_source_leaves_the_destination_available_for_retry() {
+    let store = support::store();
+    seed(&store, "source", 42).await;
+    let reader = open_reader(store.clone(), "source").await.unwrap();
+    let storage = Storage::new(store.clone());
+    let path = "source/manifest/MANIFEST";
+    let saved = storage.get(path).await.unwrap();
+    storage.delete(path).await.unwrap();
+
+    let (fragments, manifests) = factories(&store, "destination");
+    let publisher = fragments.make_publisher().await.unwrap();
+    let start = LogPosition::from_offset(1);
+    assert!(matches!(
+        s3wal::copy(&reader, start, &publisher, manifests.clone(), None).await,
+        Err(Error::UninitializedLog)
+    ));
+    assert!(storage.list_prefix("destination").await.unwrap().is_empty());
+
+    storage
+        .put_bytes(path, saved.as_ref().clone(), Default::default())
+        .await
+        .unwrap();
+    s3wal::copy(&reader, start, &publisher, manifests, None)
+        .await
+        .unwrap();
+    assert_record(&store, "destination", 42).await;
 }

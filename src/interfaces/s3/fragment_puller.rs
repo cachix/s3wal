@@ -21,6 +21,10 @@ impl S3FragmentPuller {
 
 #[async_trait::async_trait]
 impl FragmentConsumer for S3FragmentPuller {
+    fn fragment_target(&self) -> (&Storage, &str) {
+        (&self.storage, &self.prefix)
+    }
+
     async fn read_bytes(&self, path: &str) -> Result<Arc<Vec<u8>>, Error> {
         match super::read_bytes(&self.storage, &self.prefix, path).await? {
             Some(bytes) => Ok(bytes),
