@@ -16,10 +16,11 @@ prefixes such as `tenant/orders` and `tenant/events`. Avoid nesting one
 log inside another.
 
 For low-level operations, use both factories from `create_s3_factories`.
-Writers, collectors and imports require the same prefix and the same
+Readers, writers, collectors and imports require the same prefix and the same
 underlying `Arc<dyn ObjectStore>`. Two clients configured for the same
 bucket count as different stores. A mismatch returns
-`Error::MismatchedLogTarget`.
+`Error::MismatchedLogTarget`. Both `LogReader::new` and `writer.reader(options)`
+return a `Result` so callers can handle a mismatch before updating a cursor.
 
 The backend must support atomic create, conditional updates using ETags, and
 read-after-write consistency. Configure encryption on the bucket or client.
@@ -57,6 +58,10 @@ credentials. It returns `Error::UninitializedLog` for a missing manifest.
 Only opening a writer can recover an unpublished upload.
 
 ### Copy or bootstrap a log
+
+An initialized empty log is a valid copy source. If the source manifest
+is missing, `copy` returns `Error::UninitializedLog` and leaves the destination
+untouched. Retry with the same destination once the source is available.
 
 Use a fresh destination prefix and the paired factories returned by
 `create_s3_factories`. For a nonempty import, `copy` and

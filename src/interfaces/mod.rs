@@ -228,6 +228,9 @@ pub trait FragmentPublisher: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait FragmentConsumer: Send + Sync + 'static {
+    /// The store and prefix from which this consumer reads fragments.
+    fn fragment_target(&self) -> (&Storage, &str);
+
     async fn read_records(
         &self,
         path: &str,
@@ -278,11 +281,20 @@ pub trait ManifestManagerFactory {
 /// Check the factory before initialization and the actual publisher before
 /// recovery. A factory can choose a different publisher on every reopen.
 pub(crate) fn validate_log_target(
-    (storage, prefix): (&Storage, &str),
+    manifest: (&Storage, &str),
     fragments: &impl FragmentPublisher,
 ) -> Result<(), Error> {
+    validate_target_pair(manifest, (fragments.storage(), fragments.prefix()))
+}
+
+/// A cursor can authorize deletion, so readers must enforce the same
+/// store identity and prefix checks as writers and collectors.
+pub(crate) fn validate_target_pair(
+    (storage, prefix): (&Storage, &str),
+    (other_storage, other_prefix): (&Storage, &str),
+) -> Result<(), Error> {
     crate::storage::validate_prefix(prefix)?;
-    if prefix != fragments.prefix() || !storage.same_store(fragments.storage()) {
+    if prefix != other_prefix || !storage.same_store(other_storage) {
         return Err(Error::MismatchedLogTarget);
     }
     Ok(())
@@ -374,6 +386,9 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait ManifestConsumer<FP: FragmentPointer>: Send + Sync + 'static {
+    /// The store and prefix used for metadata reads and cursor updates.
+    fn manifest_target(&self) -> (&Storage, &str);
+
     /// Apply this reader's retry settings to metadata reads. Consumers
     /// without a retry policy can use the default implementation.
     fn set_throttle(&mut self, _throttle: ThrottleOptions) {}
@@ -472,8 +487,6 @@ mod tests {
         upload_attempts: Arc<AtomicUsize>,
     }
 
-    struct RecordingConsumer;
-
     #[async_trait::async_trait]
     impl FragmentUploader<(FragmentSeqNo, LogPosition)> for RecordingUploader {
         async fn upload_fragment(
@@ -501,41 +514,10 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl FragmentConsumer for RecordingConsumer {
-        async fn read_bytes(&self, _path: &str) -> Result<Arc<Vec<u8>>, Error> {
-            panic!("not used")
-        }
-
-        async fn parse_records(
-            &self,
-            _bytes: &[u8],
-            _starting_log_position: LogPosition,
-        ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            panic!("not used")
-        }
-
-        async fn parse_records_fast(
-            &self,
-            _bytes: &[u8],
-            _starting_log_position: LogPosition,
-        ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            panic!("not used")
-        }
-
-        async fn read_fragment(
-            &self,
-            _path: &str,
-            _fragment_first_log_position: LogPosition,
-        ) -> Result<Option<Fragment>, Error> {
-            panic!("not used")
-        }
-    }
-
-    #[async_trait::async_trait]
     impl FragmentManagerFactory for RecordingFactory {
         type FragmentPointer = (FragmentSeqNo, LogPosition);
         type Publisher = BatchManager<Self::FragmentPointer, RecordingUploader>;
-        type Consumer = RecordingConsumer;
+        type Consumer = crate::S3FragmentPuller;
         type Uploader = RecordingUploader;
 
         async fn make_publisher(&self) -> Result<Self::Publisher, Error> {
@@ -545,7 +527,11 @@ mod tests {
         }
 
         async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
-            Ok(RecordingConsumer)
+            Ok(crate::S3FragmentPuller::new(
+                Default::default(),
+                Arc::new(self.storage.clone()),
+                "prefix".into(),
+            ))
         }
 
         async fn make_fragment_uploader(&self) -> Result<Self::Uploader, Error> {

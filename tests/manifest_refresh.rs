@@ -219,7 +219,8 @@ impl Fixture {
             LogReaderOptions::default(),
             fragments.make_consumer().await.unwrap(),
             manifests.make_consumer().await.unwrap(),
-        );
+        )
+        .unwrap();
         let cached = reader.manifest_and_witness().await.unwrap().unwrap();
         endpoint.state.lock().unwrap().requests.clear();
         Self {

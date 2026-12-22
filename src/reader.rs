@@ -177,20 +177,26 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> std::fmt
 }
 
 impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReader<P, FC, MC> {
+    /// Pair consumers for one log. Returns [Error::MismatchedLogTarget]
+    /// if they use different object store clients or prefixes.
     pub fn new(
         options: LogReaderOptions,
         fragment_consumer: FC,
         mut manifest_consumer: MC,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         manifest_consumer.set_throttle(options.throttle);
-        Self {
+        crate::interfaces::validate_target_pair(
+            manifest_consumer.manifest_target(),
+            fragment_consumer.fragment_target(),
+        )?;
+        Ok(Self {
             _options: options,
             fragment_consumer,
             manifest_consumer,
             cache: None,
             replay_cache: Default::default(),
             _phantom_p: std::marker::PhantomData,
-        }
+        })
     }
 
     pub async fn open(
@@ -198,7 +204,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         fragment_consumer: FC,
         manifest_consumer: MC,
     ) -> Result<Self, Error> {
-        Ok(Self::new(options, fragment_consumer, manifest_consumer))
+        Self::new(options, fragment_consumer, manifest_consumer)
     }
 
     // Only the stream clone opts in. Scrub and receipt reconciliation
@@ -637,9 +643,7 @@ mod tests {
     use setsum::Setsum;
 
     use crate::interfaces::s3::{ManifestManager, ManifestReader};
-    use crate::interfaces::{
-        FragmentConsumer, FragmentManagerFactory, ManifestConsumer, ManifestManagerFactory,
-    };
+    use crate::interfaces::{FragmentManagerFactory, ManifestConsumer, ManifestManagerFactory};
     use crate::{
         CursorWitness, Fragment, FragmentSeqNo, ManifestBounds, ManifestBoundsAndWitness,
         ManifestWitness, Snapshot, SnapshotPointer,
@@ -670,40 +674,8 @@ mod tests {
         assert_eq!(opened.manifest_consumer.throttle(), options.throttle);
     }
 
-    struct TestFragmentConsumer;
-
-    #[async_trait::async_trait]
-    impl FragmentConsumer for TestFragmentConsumer {
-        async fn read_bytes(&self, _path: &str) -> Result<Arc<Vec<u8>>, Error> {
-            unreachable!("read_bytes is not used in this test")
-        }
-
-        async fn parse_records(
-            &self,
-            _bytes: &[u8],
-            _fragment_first_log_position: LogPosition,
-        ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_records is not used in this test")
-        }
-
-        async fn parse_records_fast(
-            &self,
-            _bytes: &[u8],
-            _fragment_first_log_position: LogPosition,
-        ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_records_fast is not used in this test")
-        }
-
-        async fn read_fragment(
-            &self,
-            _path: &str,
-            _fragment_first_log_position: LogPosition,
-        ) -> Result<Option<Fragment>, Error> {
-            unreachable!("read_fragment is not used in this test")
-        }
-    }
-
     struct TrackingManifestConsumer {
+        storage: Arc<Storage>,
         bounds: Option<ManifestBoundsAndWitness>,
         fragments: Option<Vec<Fragment>>,
         manifest_load_calls: Arc<AtomicUsize>,
@@ -713,6 +685,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for TrackingManifestConsumer {
+        fn manifest_target(&self) -> (&Storage, &str) {
+            (&self.storage, "test")
+        }
+
         async fn snapshot_load(
             &self,
             _pointer: &SnapshotPointer,
@@ -974,17 +950,20 @@ mod tests {
             },
             witness: ETag("test-etag".to_string()),
         };
+        let storage = Arc::new(Storage::in_memory());
         let reader = LogReader::new(
             LogReaderOptions::default(),
-            TestFragmentConsumer,
+            crate::S3FragmentPuller::new(Default::default(), storage.clone(), "test".into()),
             TrackingManifestConsumer {
+                storage,
                 bounds: Some(expected.clone()),
                 fragments: None,
                 manifest_load_calls: Arc::clone(&manifest_load_calls),
                 bounds_calls: Arc::clone(&bounds_calls),
                 partial_calls: Arc::clone(&partial_calls),
             },
-        );
+        )
+        .unwrap();
 
         let observed = reader
             .manifest_bounds_and_witness()
@@ -1010,17 +989,20 @@ mod tests {
             num_bytes: 128,
             setsum: Setsum::default(),
         }];
+        let storage = Arc::new(Storage::in_memory());
         let reader = LogReader::new(
             LogReaderOptions::default(),
-            TestFragmentConsumer,
+            crate::S3FragmentPuller::new(Default::default(), storage.clone(), "test".into()),
             TrackingManifestConsumer {
+                storage,
                 bounds: None,
                 fragments: Some(expected.clone()),
                 manifest_load_calls: Arc::clone(&manifest_load_calls),
                 bounds_calls: Arc::clone(&bounds_calls),
                 partial_calls: Arc::clone(&partial_calls),
             },
-        );
+        )
+        .unwrap();
 
         let observed = reader
             .scan_partial(
@@ -3934,7 +3916,7 @@ mod tests {
         let batch_manager = fragment_factory.make_consumer().await.unwrap();
         let manifest_manager = manifest_factory.make_consumer().await.unwrap();
 
-        let reader = LogReader::new(options.clone(), batch_manager, manifest_manager);
+        let reader = LogReader::new(options.clone(), batch_manager, manifest_manager).unwrap();
 
         let (loaded_manifest, etag) = ManifestReader::load(&options.throttle, &storage, &prefix)
             .await
@@ -3978,7 +3960,8 @@ mod tests {
             options.clone(),
             fragment_factory.make_consumer().await.unwrap(),
             manifest_factory.make_consumer().await.unwrap(),
-        );
+        )
+        .unwrap();
         let (manifest, e_tag) = ManifestReader::load(&options.throttle, &storage, &prefix)
             .await
             .unwrap()
@@ -4037,7 +4020,8 @@ mod tests {
             options,
             fragment_factory.make_consumer().await.unwrap(),
             manifest_factory.make_consumer().await.unwrap(),
-        );
+        )
+        .unwrap();
         let refresh = reader
             .refresh_manifest(&ManifestAndWitness {
                 manifest: first,
@@ -4081,7 +4065,7 @@ mod tests {
         let batch_manager = fragment_factory.make_consumer().await.unwrap();
         let manifest_manager = manifest_factory.make_consumer().await.unwrap();
 
-        let reader = LogReader::new(options, batch_manager, manifest_manager);
+        let reader = LogReader::new(options, batch_manager, manifest_manager).unwrap();
 
         let fake_etag = crate::storage::ETag("fake-etag-that-wont-match".to_string());
         let manifest_and_witness = ManifestAndWitness {
@@ -4122,7 +4106,7 @@ mod tests {
         let batch_manager = fragment_factory.make_consumer().await.unwrap();
         let manifest_manager = manifest_factory.make_consumer().await.unwrap();
 
-        let reader = LogReader::new(options, batch_manager, manifest_manager);
+        let reader = LogReader::new(options, batch_manager, manifest_manager).unwrap();
 
         let fake_etag = crate::storage::ETag("fake-etag".to_string());
         let manifest_and_witness = ManifestAndWitness {
@@ -4167,7 +4151,7 @@ mod tests {
         let batch_manager = fragment_factory.make_consumer().await.unwrap();
         let manifest_manager = manifest_factory.make_consumer().await.unwrap();
 
-        let reader = LogReader::new(options, batch_manager, manifest_manager);
+        let reader = LogReader::new(options, batch_manager, manifest_manager).unwrap();
 
         let result = reader.manifest_and_witness().await.unwrap();
         assert!(
@@ -4207,7 +4191,7 @@ mod tests {
         let batch_manager = fragment_factory.make_consumer().await.unwrap();
         let manifest_manager = manifest_factory.make_consumer().await.unwrap();
 
-        let reader = LogReader::new(options, batch_manager, manifest_manager);
+        let reader = LogReader::new(options, batch_manager, manifest_manager).unwrap();
 
         let result = reader.manifest_and_witness().await.unwrap();
         assert!(
