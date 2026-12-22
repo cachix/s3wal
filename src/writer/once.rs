@@ -119,7 +119,6 @@ struct Receipt {
 struct PublishedSlot {
     bytes: Arc<Vec<u8>>,
     decoded: crate::fragment::Decoded,
-    limit: LogPosition,
 }
 
 impl Receipt {
@@ -509,7 +508,7 @@ impl S3LogWriter {
                 .records
                 .get(member.index as usize)
                 .ok_or(Error::InvalidReceipt)?;
-            if hash(data) != receipt.payload || *at >= slot.limit {
+            if hash(data) != receipt.payload {
                 return Err(Error::InvalidReceipt);
             }
             Some(*at)
@@ -554,16 +553,11 @@ impl S3LogWriter {
         }
         let actual = actual?;
         let decoded = crate::fragment::decode(&actual, Some(position), true)?;
-        if decoded.setsum != fragment.setsum {
-            return Err(Error::CorruptFragment(
-                "receipt slot checksum mismatch".into(),
-            ));
-        }
+        fragment.verify_contents(decoded.setsum, decoded.records.len(), actual.len() as u64)?;
         Ok((
             PublishedSlot {
                 bytes: actual,
                 decoded,
-                limit: fragment.limit,
             },
             current,
         ))

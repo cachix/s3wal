@@ -244,10 +244,13 @@ Each new key uses a small persistent receipt stored under
 `idempotency/v1/<SHA-256 of key>`. The writer creates the receipt
 conditionally before uploading, then updates it by ETag after publication.
 A pending receipt fixes the payload digest, position, sequence number,
-timestamp and upload ID. A retry can reconstruct the exact upload. It can
-move to another slot only after verifying that a different fragment was
-published at the reserved position. Ordinary appends keep their usual
-batching and make no receipt requests.
+timestamp and upload ID. A retry can reconstruct the exact upload. Before
+completing or moving a pending claim based on a published fragment, the
+writer verifies its byte length, record range and checksum against the
+manifest. A mismatch returns `Error::CorruptFragment` and leaves the claim
+pending. Only a different verified upload at the reserved position permits
+a move. Ordinary appends keep their usual batching and make no receipt
+requests.
 
 An active `Latency` or `Throughput` writer normally uses four conditional
 PUTs and one conditional manifest GET for a new key. It tries to create the receipt directly and uses the
