@@ -29,6 +29,7 @@ enum At {
     BeforeSnapshot,
     BeforeSnapshotPut,
     BeforeManifest,
+    BeforeRegistry,
     BeforeReceiptUpdate,
     BeforeTicketHead,
     BeforeCreate,
@@ -110,6 +111,9 @@ impl ObjectStore for Gate {
         if path.as_ref().ends_with("/MANIFEST") {
             self.manifest_puts.fetch_add(1, Ordering::Relaxed);
             self.pause(At::BeforeManifest).await;
+        }
+        if path.as_ref().ends_with("/cursor/REGISTRY") {
+            self.pause(At::BeforeRegistry).await;
         }
         if path.as_ref().ends_with(".s3wal") {
             self.pause(At::BeforeCreate).await;
@@ -751,6 +755,135 @@ async fn delayed_upload_cannot_resurrect_a_slot_retired_after_reopen() {
         Err(Error::NotFound { .. })
     ));
     assert_eq!(replay(&store, 3).await, [32]);
+}
+
+#[tokio::test]
+async fn registration_wins_against_a_delayed_gc_reservation() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeRegistry,
+            writer.garbage_collect(&gc, Some(pos(4))),
+        )
+        .await;
+    advance_cursor(&writer, 2).await;
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionFailure)
+    ));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+    writer.garbage_collect(&gc, None).await.unwrap();
+    assert_eq!(replay(&store, 2).await, [2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[tokio::test]
+async fn delayed_registration_rechecks_the_committed_boundary() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let reader = writer.reader(Default::default()).await.unwrap();
+    let pending = gate
+        .hold(
+            At::BeforeRegistry,
+            reader.update_intrinsic_cursor(pos(2), 1, "late", false),
+        )
+        .await;
+    writer
+        .garbage_collect(&Default::default(), Some(pos(4)))
+        .await
+        .unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(pending.await, Err(s3wal::Error::GarbageCollected)));
+    assert_eq!(reader.load_intrinsic_cursor().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn gc_rechecks_registration_after_receipt_compaction() {
+    let (gate, store) = network();
+    let writer = open(&store, "collector").await;
+    writer.append_once("a", vec![1]).await.unwrap();
+    advance_cursor(&writer, 2).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(At::BeforeManifest, writer.garbage_collect(&gc, None))
+        .await;
+    assert_eq!(s3wal::compact_receipts(&store, PREFIX).await.unwrap(), 1);
+    let reader = writer.reader(Default::default()).await.unwrap();
+    reader
+        .update_intrinsic_cursor(pos(1), 2, "late", true)
+        .await
+        .unwrap()
+        .unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionFailure)
+    ));
+    assert_eq!(replay(&store, 1).await, [1]);
+}
+
+#[tokio::test]
+async fn abandoned_gc_reservation_expires_when_the_manifest_advances() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            writer.garbage_collect(&gc, Some(pos(4))),
+        )
+        .await;
+    drop(pending);
+    let peer = open(&store, "peer").await;
+    let reader = peer.reader(Default::default()).await.unwrap();
+    assert!(matches!(
+        reader
+            .update_intrinsic_cursor(pos(2), 1, "late", false)
+            .await,
+        Err(s3wal::Error::Backoff)
+    ));
+    peer.append(vec![9]).await.unwrap();
+    advance_cursor(&peer, 2).await;
+    peer.garbage_collect(&gc, None).await.unwrap();
+    assert_eq!(replay(&store, 2).await, [2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[tokio::test]
+async fn cursor_registration_cannot_race_the_final_manifest_put() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let reader = writer.reader(Default::default()).await.unwrap();
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            writer.garbage_collect(&gc, Some(pos(4))),
+        )
+        .await;
+    let result = reader
+        .update_intrinsic_cursor(pos(2), 1, "late", false)
+        .await;
+    assert!(matches!(result, Err(s3wal::Error::Backoff)), "{result:?}");
+    assert_eq!(reader.load_intrinsic_cursor().await.unwrap(), None);
+    // Registering at the boundary is safe, but rolling back across it isn't.
+    advance_cursor(&writer, 4).await;
+    let result = reader
+        .update_intrinsic_cursor(pos(2), 2, "late", true)
+        .await;
+    assert!(matches!(result, Err(s3wal::Error::Backoff)), "{result:?}");
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    let result = reader
+        .update_intrinsic_cursor(pos(2), 3, "late", true)
+        .await;
+    assert!(
+        matches!(result, Err(s3wal::Error::GarbageCollected)),
+        "{result:?}"
+    );
+    assert_eq!(reader.load_intrinsic_cursor().await.unwrap(), Some(pos(4)));
+    assert_eq!(replay(&store, 4).await, [4, 5, 6, 7, 8]);
 }
 
 #[tokio::test]

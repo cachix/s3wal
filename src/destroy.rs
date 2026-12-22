@@ -6,8 +6,7 @@ use crate::interfaces::{FragmentPointer, ManifestPublisher};
 use crate::manifest::{manifest_path, snapshot_setsum};
 use crate::writer::{valid_hash, valid_ticket, DELETE_BATCH_SIZE};
 use crate::{
-    parse_fragment_path, unprefixed_fragment_path, unprefixed_snapshot_path, CursorName, Error,
-    FragmentSeqNo,
+    parse_fragment_path, unprefixed_fragment_path, unprefixed_snapshot_path, Error, FragmentSeqNo,
 };
 
 // A fragment basename alone also matches objects in nested logs. Only
@@ -22,7 +21,7 @@ fn owned_key(path: &str) -> bool {
         return snapshot_setsum(path).is_ok_and(|sum| path == unprefixed_snapshot_path(sum));
     }
     path == crate::gc::GARBAGE_PATH
-        || CursorName::from_path(path).is_some()
+        || path == crate::cursors::REGISTRY_PATH
         || path.strip_prefix("admission/").is_some_and(valid_ticket)
         || path.strip_prefix("idempotency/v1/").is_some_and(valid_hash)
         || path

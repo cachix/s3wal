@@ -106,7 +106,7 @@ orders/manifest/MANIFEST
 | `snapshot/SNAPSHOT.<setsum>` | Index of older fragments or other snapshots |
 | `idempotency/v1/<key hash>` | Pending or completed receipt for a retryable write |
 | `idempotency/archive/` | Immutable pages of compacted receipts |
-| `cursor/<name>.json` | First position a consumer still needs |
+| `cursor/REGISTRY` | Each consumer's first required position and the collector's reservation |
 | `gc/GARBAGE` | Saved plan for resuming interrupted garbage collection |
 | `admission/` | Advisory tickets for competing keyed writers |
 

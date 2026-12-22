@@ -1455,17 +1455,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             prefix,
             "garbage_collection_cutoff".to_string(),
         );
-        // This will be None if there are no cursors, upholding the function invariant.
-        let mut collect_up_to = None;
-        for cursor_name in cursors.list().await? {
-            let witness = cursors.load(&cursor_name).await?;
-            let Some(cursor) = witness.map(|w| w.cursor) else {
-                return Err(Error::LogContentionFailure);
-            };
-            if cursor.position <= collect_up_to.unwrap_or(cursor.position) {
-                collect_up_to = Some(cursor.position);
-            }
-        }
+        let mut collect_up_to = cursors.cutoff().await?;
         // Also consider the intrinsic cursor stored in the manifest backend.
         if let Some(intrinsic) = self.manifest_manager.load_intrinsic_cursor().await? {
             if intrinsic <= collect_up_to.unwrap_or(intrinsic) {
