@@ -27,8 +27,8 @@ use crate::{
     ManifestAndWitness, ManifestManager,
 };
 
-// Match the S3 client's DeleteObjects chunk size for both GC and retired-key sweeps.
-const DELETE_BATCH_SIZE: usize = 1_000;
+// Match the S3 client's DeleteObjects chunk size for GC, sweeps and destroy.
+pub(crate) const DELETE_BATCH_SIZE: usize = 1_000;
 
 /// The epoch writer is a counting writer.  Every epoch exists.  An epoch goes
 /// unused->used->discarded.  The epoch of a writer is used to determine if and when log contention
@@ -230,10 +230,7 @@ impl<
         first_record_offset: LogPosition,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
-    ) -> Result<(), Error>
-    where
-        MP: crate::interfaces::ImportTarget,
-    {
+    ) -> Result<(), Error> {
         let num_records = messages.len();
         let start = first_record_offset;
         let limit = LogPosition::from_offset(
@@ -242,8 +239,8 @@ impl<
                 .checked_add(num_records as u64)
                 .ok_or(Error::LogFull)?,
         );
+        let fragment_publisher = new_fragment_publisher.make_publisher().await?;
         if num_records > 0 {
-            let fragment_publisher = new_fragment_publisher.make_publisher().await?;
             let reservation = crate::interfaces::s3::ManifestReservation::reserve(
                 &new_manifest_publisher,
                 &fragment_publisher,
@@ -275,6 +272,10 @@ impl<
             reservation.publish(&new_manifest).await?;
             mark_dirty.mark_dirty(start, num_records).await?;
         } else {
+            crate::interfaces::validate_log_target(
+                new_manifest_publisher.manifest_target(),
+                &fragment_publisher,
+            )?;
             let empty_manifest = Manifest::new_empty("bootstrap");
             let mut new_manifest = empty_manifest.clone();
             new_manifest.initial_offset = Some(start);
@@ -681,12 +682,20 @@ impl<
                 (inner.epoch, inner.pending.take())
             };
             let batch_manager = self.new_fragment_publisher.make_publisher().await?;
+            crate::interfaces::validate_log_target(
+                self.new_manifest_publisher.manifest_target(),
+                &batch_manager,
+            )?;
             // Reuse the load from the confirmation unless a concurrent
             // manifest reader still holds it. Recovery needs exclusive access.
             let manifest_manager = match pending.and_then(Arc::into_inner) {
                 Some(publisher) => publisher,
                 None => self.new_manifest_publisher.open_publisher().await?,
             };
+            crate::interfaces::validate_log_target(
+                manifest_manager.manifest_target(),
+                &batch_manager,
+            )?;
             if let Some(fragment) = uploaded {
                 let current = manifest_manager.manifest_and_witness().await?.manifest;
                 if let Some(published) = current
@@ -1468,179 +1477,8 @@ mod tests {
     use crate::{Setsum, Snapshot, SnapshotPointer};
     use std::collections::VecDeque;
 
-    struct TestFragmentFactory;
-
-    struct TestFragmentPublisher;
-
-    struct TestFragmentConsumer;
-
-    struct TestFragmentUploader;
-
-    #[async_trait::async_trait]
-    impl crate::FragmentUploader<(FragmentSeqNo, LogPosition)> for TestFragmentUploader {
-        async fn upload_fragment(
-            &self,
-            _pointer: &(FragmentSeqNo, LogPosition),
-            _messages: Vec<Vec<u8>>,
-            _fragment_attributes: Option<Attributes>,
-            _epoch_micros: u64,
-        ) -> Result<crate::interfaces::UploadResult, Error> {
-            unreachable!("upload_fragment is not used in this test")
-        }
-
-        fn storage(&self) -> &crate::storage::Storage {
-            unreachable!("storage is not used in this test")
-        }
-
-        fn prefix(&self) -> &str {
-            unreachable!("prefix is not used in this test")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::FragmentManagerFactory for TestFragmentFactory {
-        type FragmentPointer = (FragmentSeqNo, LogPosition);
-        type Publisher = TestFragmentPublisher;
-        type Consumer = TestFragmentConsumer;
-        type Uploader = TestFragmentUploader;
-
-        async fn make_publisher(&self) -> Result<Self::Publisher, Error> {
-            Ok(TestFragmentPublisher)
-        }
-
-        async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
-            Ok(TestFragmentConsumer)
-        }
-
-        async fn make_fragment_uploader(&self) -> Result<Self::Uploader, Error> {
-            Ok(TestFragmentUploader)
-        }
-
-        fn write_options(&self) -> LogWriterOptions {
-            LogWriterOptions::default()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::FragmentPublisher for TestFragmentPublisher {
-        type FragmentPointer = (FragmentSeqNo, LogPosition);
-
-        async fn acquire_fragment_pin(
-            &self,
-            _reserved_bytes: usize,
-        ) -> Result<crate::FragmentPin, Error> {
-            unreachable!("acquire_fragment_pin is not used in this test")
-        }
-
-        async fn push_work(&self, _work: crate::AppendWork, _pin: Option<crate::FragmentPin>) {
-            unreachable!("push_work is not used in this test")
-        }
-
-        async fn take_work(
-            &self,
-            _manifest_manager: &(dyn crate::ManifestPublisher<Self::FragmentPointer> + Sync),
-        ) -> Result<
-            Option<(
-                Self::FragmentPointer,
-                Option<LogPosition>,
-                Vec<crate::AppendWork>,
-            )>,
-            Error,
-        > {
-            unreachable!("take_work is not used in this test")
-        }
-
-        async fn finish_write(&self) {
-            unreachable!("finish_write is not used in this test")
-        }
-
-        async fn wait_for_writable(&self) {
-            unreachable!("wait_for_writable is not used in this test")
-        }
-
-        fn until_next_time(&self) -> Duration {
-            unreachable!("until_next_time is not used in this test")
-        }
-
-        async fn upload_fragment(
-            &self,
-            _pointer: &Self::FragmentPointer,
-            _messages: Vec<Vec<u8>>,
-            _fragment_attributes: Option<Attributes>,
-            _epoch_micros: u64,
-        ) -> Result<crate::interfaces::UploadResult, Error> {
-            unreachable!("upload_fragment is not used in this test")
-        }
-
-        async fn read_json_file(
-            &self,
-            _path: &str,
-        ) -> Result<(Arc<Vec<u8>>, Option<crate::storage::ETag>), Error> {
-            unreachable!("read_json_file is not used in this test")
-        }
-
-        fn storage(&self) -> &crate::storage::Storage {
-            unreachable!("storage is not used in this test")
-        }
-
-        fn prefix(&self) -> &str {
-            unreachable!("prefix is not used in this test")
-        }
-
-        fn shutdown_prepare(&self) {}
-
-        fn shutdown_finish(&self) {}
-
-        async fn write_garbage(
-            &self,
-            _options: &crate::ThrottleOptions,
-            _existing: Option<&crate::storage::ETag>,
-            _garbage: &Garbage,
-        ) -> Result<Option<crate::storage::ETag>, Error> {
-            unreachable!("write_garbage is not used in this test")
-        }
-
-        async fn reset_garbage(
-            &self,
-            _options: &crate::ThrottleOptions,
-            _e_tag: &crate::storage::ETag,
-        ) -> Result<(), Error> {
-            unreachable!("reset_garbage is not used in this test")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::FragmentConsumer for TestFragmentConsumer {
-        async fn read_bytes(&self, _path: &str) -> Result<Arc<Vec<u8>>, Error> {
-            unreachable!("read_bytes is not used in this test")
-        }
-
-        async fn parse_records(
-            &self,
-            _bytes: &[u8],
-            _starting_log_position: LogPosition,
-        ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_records is not used in this test")
-        }
-
-        async fn parse_records_fast(
-            &self,
-            _bytes: &[u8],
-            _starting_log_position: LogPosition,
-        ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-            unreachable!("parse_records_fast is not used in this test")
-        }
-
-        async fn read_fragment(
-            &self,
-            _path: &str,
-            _fragment_first_log_position: LogPosition,
-        ) -> Result<Option<Fragment>, Error> {
-            unreachable!("read_fragment is not used in this test")
-        }
-    }
-
     struct TestManifestFactory {
+        storage: Arc<crate::Storage>,
         recover_results: Arc<Mutex<VecDeque<Result<(), Error>>>>,
         init_calls: Arc<Mutex<usize>>,
     }
@@ -1648,6 +1486,7 @@ mod tests {
     impl TestManifestFactory {
         fn new(recover_results: Vec<Result<(), Error>>) -> Self {
             Self {
+                storage: Arc::new(crate::Storage::in_memory()),
                 recover_results: Arc::new(Mutex::new(recover_results.into())),
                 init_calls: Arc::new(Mutex::new(0)),
             }
@@ -1655,6 +1494,7 @@ mod tests {
     }
 
     struct TestManifestPublisher {
+        storage: Arc<crate::Storage>,
         recover_results: Arc<Mutex<VecDeque<Result<(), Error>>>>,
     }
 
@@ -1666,6 +1506,10 @@ mod tests {
         type Publisher = TestManifestPublisher;
         type Consumer = TestManifestConsumer;
 
+        fn manifest_target(&self) -> (&crate::Storage, &str) {
+            (&self.storage, "test")
+        }
+
         async fn init_manifest(&self, _manifest: &Manifest) -> Result<(), Error> {
             *self.init_calls.lock().unwrap() += 1;
             Ok(())
@@ -1673,6 +1517,7 @@ mod tests {
 
         async fn open_publisher(&self) -> Result<Self::Publisher, Error> {
             Ok(TestManifestPublisher {
+                storage: self.storage.clone(),
                 recover_results: Arc::clone(&self.recover_results),
             })
         }
@@ -1749,8 +1594,8 @@ mod tests {
 
         fn shutdown(&self) {}
 
-        async fn destroy(&self) -> Result<(), Error> {
-            unreachable!("destroy is not used in this test")
+        fn manifest_target(&self) -> (&crate::Storage, &str) {
+            (&self.storage, "test")
         }
 
         async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
@@ -1798,10 +1643,19 @@ mod tests {
             Err(Error::UninitializedLog),
         ]);
 
+        let (fragments, _) = crate::create_s3_factories(
+            Default::default(),
+            Default::default(),
+            manifest_factory.storage.clone(),
+            "test".into(),
+            "test-writer".into(),
+            Arc::new(()),
+            Arc::new(()),
+        );
         let err = LogWriter::open_or_initialize(
             LogWriterOptions::default(),
             "test-writer",
-            TestFragmentFactory,
+            fragments,
             manifest_factory,
             None,
         )

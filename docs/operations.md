@@ -11,7 +11,15 @@
 
 Use one prefix per log, such as `tenant/orders`. The prefix must be a
 nonempty relative path. Leading, trailing or repeated slashes, control
-characters, and `.` or `..` path segments are invalid.
+characters, and `.` or `..` path segments are invalid. Keep logs in separate
+prefixes such as `tenant/orders` and `tenant/events`. Avoid nesting one
+log inside another.
+
+For low-level operations, use both factories from `create_s3_factories`.
+Writers, collectors and imports require the same prefix and the same
+underlying `Arc<dyn ObjectStore>`. Two clients configured for the same
+bucket count as different stores. A mismatch returns
+`Error::MismatchedLogTarget`.
 
 The backend must support atomic create, conditional updates using ETags, and
 read-after-write consistency. Configure encryption on the bucket or client.
@@ -554,6 +562,16 @@ delimiter listing as unsupported fall back to listing the fragment prefix.
 The sweep can run alongside writes and collection. Repeat it after an error
 or if a stale writer recreates a key during the scan. Never destroy or reuse
 the log prefix while writers or collectors are running.
+
+## Destroy a log
+
+Stop all writers and maintenance under the prefix. Call
+`destroy(&publisher).await?` with the manifest publisher for that log.
+The publisher supplies both the store and the prefix. Destruction first
+checks every key and refuses to start if it finds an unknown object or
+a nested log. It then deletes log objects in batches and removes the
+manifest last. If a storage error interrupts deletion, keep the prefix
+offline and retry destruction. The log may already be partially deleted.
 
 ## Verify a log
 

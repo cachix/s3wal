@@ -1104,8 +1104,8 @@ mod tests {
 
         fn shutdown(&self) {}
 
-        async fn destroy(&self) -> Result<(), Error> {
-            unreachable!("destroy is not used in required-start selection tests")
+        fn manifest_target(&self) -> (&Storage, &str) {
+            unreachable!("this mock has no backing log")
         }
 
         async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {

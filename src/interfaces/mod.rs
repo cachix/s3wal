@@ -267,15 +267,25 @@ pub trait ManifestManagerFactory {
     type Publisher: ManifestPublisher<Self::FragmentPointer>;
     type Consumer: ManifestConsumer<Self::FragmentPointer>;
 
+    /// The store and prefix used for initialization and every publisher.
+    fn manifest_target(&self) -> (&Storage, &str);
+
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error>;
     async fn open_publisher(&self) -> Result<Self::Publisher, Error>;
     async fn make_consumer(&self) -> Result<Self::Consumer, Error>;
 }
 
-/// A manifest factory that can reserve a new log before importing fragments.
-pub trait ImportTarget: ManifestManagerFactory {
-    /// The store and prefix used by this factory for the destination manifest.
-    fn import_target(&self) -> (&Storage, &str);
+/// Check the factory before initialization and the actual publisher before
+/// recovery. A factory can choose a different publisher on every reopen.
+pub(crate) fn validate_log_target(
+    (storage, prefix): (&Storage, &str),
+    fragments: &impl FragmentPublisher,
+) -> Result<(), Error> {
+    crate::storage::validate_prefix(prefix)?;
+    if prefix != fragments.prefix() || !storage.same_store(fragments.storage()) {
+        return Err(Error::MismatchedLogTarget);
+    }
+    Ok(())
 }
 
 ////////////////////////////////////////// ManifestWitness /////////////////////////////////////////
@@ -349,8 +359,8 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
     /// FragmentPublisher shutdown.
     fn shutdown(&self);
 
-    /// Destroy the named manifest.
-    async fn destroy(&self) -> Result<(), Error>;
+    /// The store and prefix containing this manifest and its log objects.
+    fn manifest_target(&self) -> (&Storage, &str);
 
     /// Load the intrinsic cursor position.
     ///

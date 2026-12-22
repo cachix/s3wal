@@ -4,9 +4,7 @@ use crate::storage::{ETag, Storage, StorageError};
 use setsum::Setsum;
 use tracing::Level;
 
-use crate::interfaces::{
-    FragmentManagerFactory, FragmentPublisher, ImportTarget, ManifestManagerFactory,
-};
+use crate::interfaces::{FragmentManagerFactory, FragmentPublisher, ManifestManagerFactory};
 use crate::{
     fragment_path, parse_fragment_path, Error, Fragment, FragmentSeqNo, LogPosition,
     LogReaderOptions, LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh, MarkDirty,
@@ -133,17 +131,15 @@ impl S3ManifestManagerFactory {
     }
 }
 
-impl ImportTarget for S3ManifestManagerFactory {
-    fn import_target(&self) -> (&Storage, &str) {
-        (&self.storage, &self.prefix)
-    }
-}
-
 #[async_trait::async_trait]
 impl ManifestManagerFactory for S3ManifestManagerFactory {
     type FragmentPointer = (FragmentSeqNo, LogPosition);
     type Publisher = ManifestManager;
     type Consumer = ManifestReader;
+
+    fn manifest_target(&self) -> (&Storage, &str) {
+        (&self.storage, &self.prefix)
+    }
 
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
         ManifestManager::initialize_from_manifest(
@@ -273,14 +269,11 @@ pub(crate) struct ManifestReservation<'a> {
 
 impl<'a> ManifestReservation<'a> {
     pub(crate) async fn reserve(
-        target: &'a impl ImportTarget,
+        target: &'a impl ManifestManagerFactory,
         fragments: &impl FragmentPublisher,
     ) -> Result<Self, Error> {
-        let (storage, prefix) = target.import_target();
-        crate::storage::validate_prefix(prefix)?;
-        if prefix != fragments.prefix() || !storage.same_store(fragments.storage()) {
-            return Err(Error::MismatchedImportTarget);
-        }
+        let (storage, prefix) = target.manifest_target();
+        super::validate_log_target((storage, prefix), fragments)?;
         let path = crate::manifest::manifest_path(prefix);
         let marker = StoredManifest::<&Manifest>::Initializing(uuid::Uuid::new_v4().to_string());
         let payload = serde_json::to_vec(&marker).map_err(|_| Error::internal(file!(), line!()))?;

@@ -31,6 +31,10 @@ impl ManifestManagerFactory for Manifests {
     type Publisher = s3wal::ManifestManager;
     type Consumer = s3wal::ManifestReader;
 
+    fn manifest_target(&self) -> (&s3wal::Storage, &str) {
+        self.initial.manifest_target()
+    }
+
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
         self.initial.init_manifest(manifest).await
     }

@@ -39,7 +39,7 @@ pub use interfaces::FragmentPin;
 #[doc(hidden)]
 pub use interfaces::{
     AppendWork, BatchManager, FragmentConsumer, FragmentManagerFactory, FragmentPointer,
-    FragmentPublisher, FragmentUploader, ImportTarget, ManifestConsumer, ManifestManagerFactory,
+    FragmentPublisher, FragmentUploader, ManifestConsumer, ManifestManagerFactory,
     ManifestPublisher, ManifestWitness,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -140,7 +140,7 @@ pub enum Error {
     #[error("log initialization is incomplete")]
     InitializationIncomplete,
     #[error("fragment and manifest destinations must use the same store and prefix")]
-    MismatchedImportTarget,
+    MismatchedLogTarget,
     #[error("scanned region is garbage collected")]
     GarbageCollected,
     // NOTE(rescrv):  Durable means the contention occurs only on the manifest.  A manifest-scoped

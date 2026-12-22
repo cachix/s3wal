@@ -6,6 +6,7 @@ mod common;
 mod continuous;
 mod crash_recovery;
 mod gc_recovery;
+mod log_isolation;
 mod mocks;
 mod pins;
 mod randomized;

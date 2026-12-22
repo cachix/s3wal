@@ -962,3 +962,41 @@ async fn multi_writer_resolves_its_own_hidden_fragment_retry() {
     );
     assert_eq!(audit.append(vec![3]).await.unwrap(), first + 2usize);
 }
+
+#[tokio::test]
+async fn destroy_can_resume_after_a_full_batch_of_deletes() {
+    use s3wal::ManifestManagerFactory;
+
+    let store = Arc::new(FaultStore {
+        fault: Fault::SecondDeleteUnavailable,
+        ..Default::default()
+    });
+    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let log = s3wal::open(store, "resume").await.unwrap();
+    log.close().await.unwrap();
+    let (_, manifests) = s3wal::create_s3_factories(
+        Default::default(),
+        Default::default(),
+        storage.clone(),
+        "resume".into(),
+        "test".into(),
+        Arc::new(()),
+        Arc::new(()),
+    );
+    for n in 1..=1_001 {
+        let path = s3wal::prefixed_fragment_path("resume", s3wal::FragmentSeqNo::from_u64(n));
+        storage
+            .put_bytes(&path, vec![1], Default::default())
+            .await
+            .unwrap();
+    }
+    let publisher = manifests.open_publisher().await.unwrap();
+    assert!(matches!(
+        s3wal::destroy(&publisher).await,
+        Err(s3wal::Error::StorageError(_))
+    ));
+    assert_eq!(storage.list_prefix("resume/log").await.unwrap().len(), 1);
+    let reopened = manifests.open_publisher().await.unwrap();
+    s3wal::destroy(&reopened).await.unwrap();
+    assert!(storage.list_prefix("resume").await.unwrap().is_empty());
+}

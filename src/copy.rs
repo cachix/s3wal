@@ -2,7 +2,7 @@ use object_store::Attributes;
 use setsum::Setsum;
 
 use crate::interfaces::s3::ManifestReservation;
-use crate::interfaces::{FragmentPointer, FragmentPublisher, ImportTarget};
+use crate::interfaces::{FragmentPointer, FragmentPublisher, ManifestManagerFactory};
 use crate::{Error, Limits, LogPosition, LogReaderTrait, Manifest};
 
 /// Copy a log from one prefix to another.
@@ -14,7 +14,7 @@ use crate::{Error, Limits, LogPosition, LogReaderTrait, Manifest};
 pub async fn copy<
     P: FragmentPointer,
     FP: FragmentPublisher<FragmentPointer = P>,
-    MF: ImportTarget<FragmentPointer = P>,
+    MF: ManifestManagerFactory<FragmentPointer = P>,
 >(
     reader: &dyn LogReaderTrait,
     offset: LogPosition,
@@ -76,6 +76,10 @@ pub async fn copy<
         };
         reservation.publish(&manifest).await?;
     } else {
+        crate::interfaces::validate_log_target(
+            manifest_factory.manifest_target(),
+            fragment_publisher,
+        )?;
         let setsum = Setsum::default();
         let collected = Setsum::default();
         let acc_bytes = 0;

@@ -89,8 +89,8 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for MockManifestPublisher {
         Err(s3wal::Error::UninitializedLog)
     }
 
-    async fn destroy(&self) -> Result<(), Error> {
-        Ok(())
+    fn manifest_target(&self) -> (&s3wal::Storage, &str) {
+        unreachable!("this mock has no backing log")
     }
 
     async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
