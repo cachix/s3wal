@@ -287,7 +287,7 @@ impl<'a> ManifestReservation<'a> {
     // replace the marker, and it has not attempted that update yet.
     pub(crate) fn upload_error(error: Error) -> Error {
         match error {
-            Error::PublicationPending | Error::LogContentionDurable => {
+            Error::PublicationPending(_) | Error::LogContentionDurable => {
                 Error::InitializationIncomplete
             }
             other => other,

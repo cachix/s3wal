@@ -213,7 +213,7 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         for (_, notify) in std::mem::take(&mut self.fragments).into_iter() {
-            let _ = notify.send(Some(Error::LogContentionDurable));
+            let _ = notify.send(Some(Error::LogContentionFailure));
         }
     }
 }
@@ -419,7 +419,7 @@ impl ManifestManager {
         // SAFETY(rescrv):  Mutex poisoning.
         let mut staging = self.staging.lock().unwrap();
         if staging.tearing_down {
-            let _ = tx.send(Some(Error::LogContentionDurable));
+            let _ = tx.send(Some(Error::LogContentionFailure));
         } else {
             staging.fragments.push((fragment, tx));
         }
@@ -456,7 +456,7 @@ impl ManifestManager {
                 // Compaction can advance just the archive pointer. Rebase
                 // only when the entire remaining manifest is identical.
                 // Any other change requires the normal recovery protocol.
-                if matches!(installed, Err(Error::LogContentionDurable)) {
+                if matches!(installed, Err(Error::LogContentionFailure)) {
                     if let Ok(ManifestRefresh::Changed(view)) =
                         Self::refresh(&self.throttle, &self.storage, &self.prefix, &old_e_tag).await
                     {
@@ -618,21 +618,21 @@ impl ManifestManager {
                 }
                 Ok(None) => {
                     // Reload the manifest to obtain a witness for the next update.
-                    return Err(Error::LogContentionDurable);
+                    return Err(Error::LogContentionFailure);
                 }
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
                     tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
                     // The writer must reconcile the uploaded fragment with the
                     // winning manifest before confirming an append.
-                    return Err(Error::LogContentionDurable);
+                    return Err(Error::LogContentionFailure);
                 }
                 Err(e) => {
                     tracing::error!("error uploading manifest: {e:?}");
                     let backoff = exp_backoff.next();
                     if backoff > Duration::from_secs(60) || retry_count >= 3 {
                         // Force recovery after exhausting the manifest retries.
-                        return Err(Error::LogContentionDurable);
+                        return Err(Error::LogContentionFailure);
                     }
                     tokio::time::sleep(backoff).await;
                 }
@@ -655,10 +655,10 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             )
         };
         for (_, tx) in fragments {
-            let _ = tx.send(Some(Error::LogContentionDurable));
+            let _ = tx.send(Some(Error::LogContentionFailure));
         }
         if let Some((_, tx)) = garbage {
-            let _ = tx.send(Some(Error::LogContentionDurable));
+            let _ = tx.send(Some(Error::LogContentionFailure));
         }
     }
 
@@ -693,7 +693,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             .await
         {
             // Reopen after either outcome to reset staging and check the next slot.
-            Ok(_) | Err(Error::LogContentionDurable) => Err(Error::LogContentionRetry),
+            Ok(_) | Err(Error::LogContentionFailure) => Err(Error::LogContentionRetry),
             Err(err) => Err(err),
         }
     }

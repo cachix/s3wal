@@ -86,6 +86,23 @@ pub struct UploadResult {
     pub num_bytes: usize,
 }
 
+impl UploadResult {
+    pub(crate) fn publication_pending(self, pointer: &impl FragmentPointer, count: usize) -> Error {
+        let Some(start) = pointer.fragment_start() else {
+            // Without the assigned range we cannot confirm this upload.
+            return Error::LogContentionFailure;
+        };
+        Error::PublicationPending(Arc::new(Fragment {
+            path: self.path,
+            seq_no: pointer.identifier(),
+            start,
+            limit: start + count,
+            num_bytes: self.num_bytes as u64,
+            setsum: self.setsum,
+        }))
+    }
+}
+
 #[async_trait::async_trait]
 pub trait FragmentUploader<FP: FragmentPointer>: Send + Sync + 'static {
     /// upload a fragment

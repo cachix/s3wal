@@ -451,9 +451,9 @@ reuse the prefix during a sweep.
 
 For custom `MarkDirty` hooks, `Error::LogContentionDurable` confirms only
 the notification. The writer still has to publish the records. A low-level
-uploader can return `Error::PublicationPending` when it stored a fragment
-but the hook failed. An ordinary append attempts recovery before reporting
-its outcome. Make the hook safe to repeat during recovery.
+uploader returns `Error::PublicationPending(fragment)` when it stored a
+fragment but the hook failed. The error carries the uploaded fragment's
+metadata for reconciliation. Make the hook safe to repeat during recovery.
 
 Use `error.retry_advice()` on append errors. Back off for `Retry`, avoid
 resubmission for `Durable`, and inspect the operation ID for `Reconcile`.
@@ -482,8 +482,14 @@ After a publication error, the writer checks the manifest for the uploaded
 fragment. A match requires the same sequence number, path, position range,
 byte length and setsum. This lets a writer confirm its append even if a
 later fragment is still being published. The next write must still check
-the tail for orphans. If the fragment is no longer listed directly, the
-writer follows the full recovery and retention checks.
+the tail for orphans. If a peer has moved the fragment into a snapshot,
+the writer checks the entry there.
+
+Another operation can reopen the writer while the upload is still in
+flight. In that case the writer loads a fresh manifest before confirming
+the upload. If the entry is missing, retired, unreadable or different,
+the append returns `Contended(Indeterminate)`. A later recovery may still
+publish a pending upload.
 
 Dropping an append future stops waiting for the result. A queued or
 in-flight append can still commit. A rejected fragment-start condition
@@ -534,7 +540,9 @@ When the cutoff exceeds the end of the collector's cached manifest, the
 collector checks the latest manifest before planning or applying a saved
 plan. This lets a long-lived collector follow other writers. If an active
 append prevents the collector from adopting the required view, retry
-collection after `Error::Backoff`.
+collection after `Error::Backoff`. If a conditional manifest update loses
+a race or its result is uncertain, GC returns `Error::LogContentionFailure`.
+Run collection again to reconcile the saved plan with the latest manifest.
 
 For plans that remove or rewrite snapshots, the S3 collector refreshes
 the manifest before the conditional write. A concurrent append can leave
