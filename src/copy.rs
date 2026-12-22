@@ -50,7 +50,8 @@ pub async fn copy<
                 let messages = messages.into_iter().map(|(_, d)| d).collect::<Vec<_>>();
                 fragment_publisher
                     .upload_fragment(&pointer, messages, fragment_attributes, ts)
-                    .await?;
+                    .await
+                    .map_err(ManifestReservation::upload_error)?;
                 Ok(fragment)
             });
         }

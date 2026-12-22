@@ -1,4 +1,5 @@
 mod initialization;
+mod mark_dirty;
 
 use futures::{stream::BoxStream, TryStreamExt};
 use s3wal::object_store::{memory::InMemory, path::Path, *};

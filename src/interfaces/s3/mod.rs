@@ -283,6 +283,17 @@ impl<'a> ManifestReservation<'a> {
         Ok(Self { storage, path, tag })
     }
 
+    // A reserved log cannot recover orphan uploads. Only the importer can
+    // replace the marker, and it has not attempted that update yet.
+    pub(crate) fn upload_error(error: Error) -> Error {
+        match error {
+            Error::PublicationPending | Error::LogContentionDurable => {
+                Error::InitializationIncomplete
+            }
+            other => other,
+        }
+    }
+
     pub(crate) async fn publish(self, manifest: &Manifest) -> Result<(), Error> {
         self.storage
             .put_bytes(

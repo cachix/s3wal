@@ -78,6 +78,11 @@ succeeded even if its reply was lost. If the importer has stopped and
 the marker remains, retry with a fresh prefix. Leave the marker in place
 so delayed uploads cannot be recovered as ordinary appends.
 
+If a custom `MarkDirty` hook fails after a fragment upload, the importer
+returns `Error::InitializationIncomplete` and leaves the marker in place.
+Bootstrap also accepts a separate notification hook that runs after
+publication. If that final hook fails, the log is already readable.
+
 ### Validate an append with a fragment pin
 
 Call `log.acquire_fragment_pin(reserved_bytes).await?` before validating
@@ -443,6 +448,12 @@ Never use age alone to expire archive objects. Never restore, destroy or
 reuse the prefix during a sweep.
 
 ## Append outcomes
+
+For custom `MarkDirty` hooks, `Error::LogContentionDurable` confirms only
+the notification. The writer still has to publish the records. A low-level
+uploader can return `Error::PublicationPending` when it stored a fragment
+but the hook failed. An ordinary append attempts recovery before reporting
+its outcome. Make the hook safe to repeat during recovery.
 
 Use `error.retry_advice()` on append errors. Back off for `Retry`, avoid
 resubmission for `Durable`, and inspect the operation ID for `Reconcile`.

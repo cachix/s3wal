@@ -143,21 +143,10 @@ pub enum Error {
     MismatchedLogTarget,
     #[error("scanned region is garbage collected")]
     GarbageCollected,
-    // NOTE(rescrv):  Durable means the contention occurs only on the manifest.  A manifest-scoped
-    // op may return this case and assume higher ups translate it to failure.  This is hypothetical
-    // and a note to the future because in the code as of this comment the data is always durable
-    // before any manifest contention can happen.
-    //
-    // There are three cases:
-    // - The operation does not need to be retried because it is durable, but we need to internally
-    //   propagate state to correct for the log contention.
-    // - The operation needs to be retried because there was explicit contention writing the
-    //   fragement.  We need to retry, but can return this error to the user.
-    // - The operation is in an ambiguous state and we cannot advise the user either way.  Fail the
-    //   write and let a higher level protocol handle it.
-    //
-    // By observation, manifest contention on the write path is always LogContentionDurable.  If
-    // you change the write path you need to audit where it gets returned.
+    /// The fragment was stored. Check the manifest before resubmitting.
+    #[error("fragment stored but publication unconfirmed")]
+    PublicationPending,
+    /// An append returning this error has confirmed publication.
     #[error("log contention, but your data is durable")]
     LogContentionDurable,
     #[error("log contention, and your operation may be retried")]
@@ -231,9 +220,10 @@ impl Error {
         match self {
             Self::LogContentionRetry | Self::Backoff => RetryAdvice::Retry,
             Self::LogContentionDurable => RetryAdvice::Durable,
-            Self::LogContentionFailure | Self::StorageError(_) | Self::Internal { .. } => {
-                RetryAdvice::Reconcile
-            }
+            Self::PublicationPending
+            | Self::LogContentionFailure
+            | Self::StorageError(_)
+            | Self::Internal { .. } => RetryAdvice::Reconcile,
             _ => RetryAdvice::Stop,
         }
     }
