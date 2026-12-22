@@ -564,6 +564,92 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
 }
 
 #[tokio::test]
+async fn delayed_upload_must_be_published_even_if_the_writer_reopened() {
+    for replaced in [false, true] {
+        let (gate, store) = network();
+        let writer = open(&store, "writer").await;
+        writer.append(vec![1]).await.unwrap();
+        let peer = open(&store, "peer").await;
+        let delayed = gate
+            .hold(
+                At::BeforeCreate,
+                writer.append_with_options_outcome(vec![42], None),
+            )
+            .await;
+        collect(&peer, 2).await;
+        if replaced {
+            // Losing the GC update retires the epoch with our outstanding PUT.
+            assert!(matches!(
+                writer.garbage_collect(&Default::default(), None).await,
+                Err(s3wal::Error::LogContentionFailure)
+            ));
+            drop(writer.acquire_fragment_pin(1).await.unwrap());
+        }
+        gate.resume.notify_one();
+        let result = delayed.await.unwrap();
+        let reader = s3wal::open_reader(gate.clone(), PREFIX).await.unwrap();
+        let tail = reader.next_write_timestamp().await.unwrap();
+        if replaced {
+            assert_eq!(tail, pos(2));
+            assert_eq!(
+                result,
+                s3wal::AppendOutcome::Contended(s3wal::AppendContention::Indeterminate)
+            );
+        } else {
+            assert_eq!(tail, pos(3));
+            assert_eq!(
+                result,
+                s3wal::AppendOutcome::Contended(s3wal::AppendContention::Durable)
+            );
+        }
+        // A new writer can still recover an unpublished upload exactly once.
+        assert_eq!(replay(&store, 2).await, [42]);
+    }
+}
+
+#[tokio::test]
+async fn delayed_upload_cannot_resurrect_a_slot_retired_after_reopen() {
+    let (gate, store) = network();
+    let writer = open(&store, "writer").await;
+    writer.append(vec![1]).await.unwrap();
+    let peer = open(&store, "peer").await;
+    let delayed = gate
+        .hold(
+            At::BeforeCreate,
+            writer.append_with_options_outcome(vec![42], None),
+        )
+        .await;
+    collect(&peer, 2).await;
+    assert!(matches!(
+        writer.garbage_collect(&Default::default(), None).await,
+        Err(s3wal::Error::LogContentionFailure)
+    ));
+    let pin = writer.acquire_fragment_pin(1).await.unwrap();
+    // The replacement still sees slot 2 as next, even after the peer
+    // fills it, finishes the stale plan and collects that slot too.
+    assert_eq!(peer.append(vec![31]).await.unwrap(), pos(2));
+    collect(&peer, 3).await;
+    collect(&peer, 3).await;
+    assert_eq!(peer.append(vec![32]).await.unwrap(), pos(3));
+    let slot = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
+    assert!(matches!(
+        store.get(&slot).await,
+        Err(Error::NotFound { .. })
+    ));
+    gate.resume.notify_one();
+    assert_eq!(
+        delayed.await.unwrap(),
+        s3wal::AppendOutcome::Contended(s3wal::AppendContention::Indeterminate)
+    );
+    drop(pin);
+    assert!(matches!(
+        store.get(&slot).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(replay(&store, 3).await, [32]);
+}
+
+#[tokio::test]
 async fn refreshed_collection_still_requires_a_conditional_write() {
     let (gate, store) = network();
     let writer = crate::gc_recovery::seed(&store, 3).await;
@@ -579,7 +665,7 @@ async fn refreshed_collection_still_requires_a_conditional_write() {
     gate.resume.notify_one();
     assert!(matches!(
         pending.await,
-        Err(s3wal::Error::LogContentionDurable)
+        Err(s3wal::Error::LogContentionFailure)
     ));
     assert_eq!(crate::gc_recovery::replay(&store, 1).await, [1, 2, 3, 4]);
 }

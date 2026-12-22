@@ -726,6 +726,45 @@ async fn another_fragment_at_the_same_position_is_not_proof_of_publication() {
 }
 
 #[tokio::test]
+async fn delayed_upload_must_match_the_fragment_in_a_snapshot() {
+    use crate::gc_recovery::{open, PREFIX};
+    for replace in [false, true] {
+        let store = Arc::new(FaultStore {
+            fault: Fault::DelayFragmentAck,
+            ..Default::default()
+        });
+        let storage = Arc::new(s3wal::Storage::new(store.clone()));
+        let first = open(&storage, "first").await;
+        let append = first.append_with_options_outcome(vec![1], None);
+        let race = async {
+            store.stored.notified().await;
+            if replace {
+                // Simulate loss of the first upload before the peer opens.
+                let key = s3wal::prefixed_fragment_path(PREFIX, s3wal::FragmentSeqNo::BEGIN);
+                storage.delete(&key).await.unwrap();
+            }
+            let peer = open(&storage, "peer").await;
+            if replace {
+                peer.append(vec![9]).await.unwrap();
+            }
+            for value in 2..=6 {
+                peer.append(vec![value]).await.unwrap();
+            }
+            let root = peer.manifest_and_witness().await.unwrap().manifest;
+            assert_eq!(root.snapshots[0].start, LogPosition::from_offset(1));
+            store.resume.notify_one();
+        };
+        let (result, ()) = tokio::join!(append, race);
+        let expected = if replace {
+            AppendContention::Indeterminate
+        } else {
+            AppendContention::Durable
+        };
+        assert_eq!(result.unwrap(), AppendOutcome::Contended(expected));
+    }
+}
+
+#[tokio::test]
 async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
     let store = Arc::new(FaultStore {
         fault: Fault::DeleteUnavailable,

@@ -5,7 +5,7 @@ pub(crate) use once::{archive::valid_hash, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt, TryStreamExt};
@@ -592,47 +592,17 @@ impl<
                 Ok(out) => {
                     return Ok(out);
                 }
-                Err(Error::PublicationPending | Error::LogContentionDurable) => {
+                Err(Error::PublicationPending(uploaded)) => {
                     self.shutdown_epoch(epoch);
-                    // A stale writer can recreate a key that GC has already
-                    // deleted. Recovery skips that slot, so a successful PUT
-                    // alone cannot establish that the append was published.
                     tracing::debug!(name: "append_reconcile", "checking publication after upload");
-                    let Some((recovered, _)) = self
-                        .open_unless_published(writer.failed_publication.get())
-                        .await
-                        .map_err(|_| Error::LogContentionFailure)?
-                    else {
-                        tracing::debug!(name: "append_already_published", "found uploaded fragment in manifest");
-                        return Err(Error::LogContentionDurable);
-                    };
-                    let previous = writer
-                        .manifest_and_witness()
-                        .await
-                        .map_err(|_| Error::LogContentionFailure)?;
-                    let current = recovered
-                        .manifest_and_witness()
-                        .await
-                        .map_err(|_| Error::LogContentionFailure)?;
-                    let attempted = previous
-                        .manifest
-                        .next_fragment_seq_no()
-                        .ok_or(Error::LogContentionFailure)?;
-                    if current
-                        .manifest
-                        .initial_seq_no
-                        .is_some_and(|first| attempted < first)
-                    {
-                        if let Err(error) = recovered.cleanup_retired_fragment(attempted).await {
-                            tracing::warn!(%error, %attempted, "could not remove retired fragment");
-                        }
-                        return Err(Error::LogContentionFailure);
-                    }
-                    return Err(Error::LogContentionDurable);
+                    return Err(match self.confirm_publication(&uploaded).await {
+                        Ok(()) => Error::LogContentionDurable,
+                        Err(_) => Error::LogContentionFailure,
+                    });
                 }
                 Err(Error::LogContentionFailure) => {
                     self.shutdown_epoch(epoch);
-                    tracing::debug!(name: "append_unresolved", "append could not confirm upload");
+                    tracing::debug!(name: "append_unresolved", "could not confirm publication");
                     return Err(Error::LogContentionFailure);
                 }
                 Err(Error::LogContentionRetry) => {
@@ -656,6 +626,50 @@ impl<
             }
         }
         Err(Error::LogContentionFailure)
+    }
+
+    async fn confirm_publication(&self, uploaded: &Fragment) -> Result<(), Error> {
+        let Some((writer, _)) = self.open_unless_published(Some(uploaded)).await? else {
+            tracing::debug!(name: "append_already_published", "found uploaded fragment in manifest");
+            return Ok(());
+        };
+        // A replacement writer may have opened before the PUT completed.
+        // Its cached tail can predate both the upload and a peer's GC.
+        let current = writer.checked_manifest().await?;
+        if current
+            .initial_seq_no
+            .is_some_and(|first| uploaded.seq_no < first)
+        {
+            if let Err(error) = writer.cleanup_retired_fragment(uploaded.seq_no).await {
+                tracing::warn!(%error, attempted = %uploaded.seq_no, "could not remove retired fragment");
+            }
+            return Err(Error::LogContentionFailure);
+        }
+        self.verify_published_fragment(&current, uploaded).await
+    }
+
+    async fn verify_published_fragment(
+        &self,
+        current: &Manifest,
+        uploaded: &Fragment,
+    ) -> Result<(), Error> {
+        if current.fragments.contains(uploaded) {
+            return Ok(());
+        }
+        // A peer may have rolled the upload into a snapshot already.
+        let limits = crate::Limits {
+            max_records: Some(1),
+            ..crate::Limits::UNLIMITED
+        };
+        let fragments = self
+            .reader(Default::default())
+            .await?
+            .scan_with_cache(current, uploaded.start, limits, &mut false)
+            .await?;
+        if fragments.first() != Some(uploaded) {
+            return Err(Error::LogContentionFailure);
+        }
+        Ok(())
     }
 
     fn shutdown_epoch(&self, epoch: u64) {
@@ -709,9 +723,13 @@ impl<
                 self.new_manifest_publisher.manifest_target(),
                 &batch_manager,
             )?;
-            // Reuse the load from the confirmation unless a concurrent
-            // manifest reader still holds it. Recovery needs exclusive access.
-            let manifest_manager = match pending.and_then(Arc::into_inner) {
+            // Tail recovery can reuse a previous confirmation's load when
+            // it has exclusive access. Another delayed PUT needs a fresh
+            // view because that load may predate the PUT.
+            let manifest_manager = match pending
+                .filter(|_| uploaded.is_none())
+                .and_then(Arc::into_inner)
+            {
                 Some(publisher) => publisher,
                 None => self.new_manifest_publisher.open_publisher().await?,
             };
@@ -721,18 +739,10 @@ impl<
             )?;
             if let Some(fragment) = uploaded {
                 let current = manifest_manager.manifest_and_witness().await?.manifest;
-                if let Some(published) = current
-                    .fragments
-                    .iter()
-                    .find(|f| f.seq_no == fragment.seq_no)
+                if current.oldest_timestamp() <= fragment.start
+                    && fragment.start < current.next_write_timestamp()
                 {
-                    if published != fragment
-                        || current
-                            .initial_seq_no
-                            .is_some_and(|first| fragment.seq_no < first)
-                    {
-                        return Err(Error::LogContentionFailure);
-                    }
+                    self.verify_published_fragment(&current, fragment).await?;
                     self.inner.lock().unwrap().pending = Some(Arc::new(manifest_manager));
                     return Ok(None);
                 }
@@ -807,8 +817,6 @@ pub(crate) struct OnceLogWriter<
     /// LogWriter is intentionally cheap to construct and destroy.
     /// Reopen the log to change the options.
     options: LogWriterOptions,
-    /// One batch is active per epoch. Failed publication closes the epoch.
-    failed_publication: OnceLock<Fragment>,
     /// True iff the log is done.
     done: AtomicBool,
     /// Signalled when the last flusher or in-flight append releases this epoch.
@@ -834,7 +842,6 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         manifest_manager.recover().await?;
         let this = Arc::new(Self {
             options,
-            failed_publication: OnceLock::new(),
             done,
             closed: Arc::default(),
             manifest_manager,
@@ -883,7 +890,6 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         let done = AtomicBool::new(false);
         Ok(Arc::new(Self {
             options,
-            failed_publication: OnceLock::new(),
             done,
             closed: Arc::default(),
             manifest_manager,
@@ -1051,18 +1057,8 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 // The fragment is already stored. Even if snapshot creation
                 // failed, recovery can publish it. Never replay these records.
                 tracing::warn!(%error, "publication failed after fragment creation");
-                if let Some(start) = pointer.fragment_start() {
-                    let _ = self.failed_publication.set(Fragment {
-                        path: upload_result.path,
-                        seq_no: pointer.identifier(),
-                        start,
-                        limit: start + messages_len,
-                        num_bytes: upload_result.num_bytes as u64,
-                        setsum: upload_result.setsum,
-                    });
-                }
                 self.shutdown();
-                Error::PublicationPending
+                upload_result.publication_pending(&pointer, messages_len)
             })?;
         // Record the records/batches written.
         self.batch_manager.finish_write().await;

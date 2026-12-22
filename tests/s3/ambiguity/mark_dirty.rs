@@ -128,8 +128,10 @@ async fn failed_hook_after_upload_requires_reconciliation() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::PublicationPending));
     assert_eq!(error.retry_advice(), RetryAdvice::Reconcile);
+    let Error::PublicationPending(uploaded) = error else {
+        panic!("missing upload metadata: {error:?}");
+    };
     assert_published(store.clone(), &[]).await;
     open(store.clone(), "target")
         .await
@@ -137,6 +139,15 @@ async fn failed_hook_after_upload_requires_reconciliation() {
         .close()
         .await
         .unwrap();
+    let reader = open_reader(store.clone(), "target").await.unwrap();
+    let fragments = reader
+        .scan(LogPosition::from_offset(1), s3wal::Limits::UNLIMITED)
+        .await
+        .unwrap();
+    assert_eq!(
+        fragments.as_slice(),
+        std::slice::from_ref(uploaded.as_ref())
+    );
     assert_published(store, &[42]).await;
 }
 

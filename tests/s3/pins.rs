@@ -161,7 +161,7 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
             .unwrap();
         assert!(matches!(
             log.garbage_collect(&Default::default(), None).await,
-            Err(Error::LogContentionDurable)
+            Err(Error::LogContentionFailure)
         ));
 
         let fresh = log.acquire_fragment_pin(1).await.unwrap();

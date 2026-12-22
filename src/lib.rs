@@ -145,7 +145,7 @@ pub enum Error {
     GarbageCollected,
     /// The fragment was stored. Check the manifest before resubmitting.
     #[error("fragment stored but publication unconfirmed")]
-    PublicationPending,
+    PublicationPending(Arc<Fragment>),
     /// An append returning this error has confirmed publication.
     #[error("log contention, but your data is durable")]
     LogContentionDurable,
@@ -220,7 +220,7 @@ impl Error {
         match self {
             Self::LogContentionRetry | Self::Backoff => RetryAdvice::Retry,
             Self::LogContentionDurable => RetryAdvice::Durable,
-            Self::PublicationPending
+            Self::PublicationPending(_)
             | Self::LogContentionFailure
             | Self::StorageError(_)
             | Self::Internal { .. } => RetryAdvice::Reconcile,

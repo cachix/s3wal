@@ -249,7 +249,7 @@ async fn fragment_only_plan_still_counts_conflicts() {
     writer.append(vec![3]).await.unwrap();
     assert!(matches!(
         profile.collect(&stale, LogPosition::from_offset(2)).await,
-        Err(Error::LogContentionDurable)
+        Err(Error::LogContentionFailure)
     ));
     assert_eq!(profile.retry.conflicts, 1);
     assert_eq!(profile.retry.refreshes, 0);
