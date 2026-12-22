@@ -529,10 +529,20 @@ path.
 Use `garbage_collect` with a cursor marking the first record a reader still
 needs. The collector uses the lowest cursor and the optional `keep_at_least`
 bound, and only removes complete fragments. Advance cursors monotonically.
-A new cursor cannot restore records already removed from the manifest.
 For a log bootstrapped at offset 0, the first intrinsic cursor can start
 at 0 with `allow_rollback` set to `false`. The rollback check applies
 only once a cursor exists.
+
+The collector reads the cursors again before publishing a saved plan.
+If a cursor now needs a record the plan would retire, collection returns
+`Error::GarbageCollectionPrecondition`. Run `garbage_collect` again with
+the same `keep_at_least` bound to recompute the plan.
+
+Pause collection while registering a reader that needs older records or
+moving a cursor backward. Cursor updates and the manifest write use
+separate objects, so a change can race the final check. A new cursor
+cannot restore records already removed from the manifest or prevent
+cleanup of those records.
 
 Cursor names must contain at least one character and use only ASCII
 letters, digits and underscores. Deserialization follows the same rules as

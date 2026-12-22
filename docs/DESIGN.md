@@ -108,7 +108,8 @@ records.
 
 1. Compute the removable prefix, write any replacement snapshots and
    save the deletion plan in `gc/GARBAGE`.
-2. Conditionally update the manifest to advance the retained range.
+2. Recheck the cursors, then conditionally update the manifest to advance
+   the retained range.
 3. Verify that the published boundary covers the plan, delete retired
    objects and clear the plan only if its ETag still matches.
 
