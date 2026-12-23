@@ -1474,6 +1474,81 @@ async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
 }
 
 #[tokio::test]
+async fn claim_refresh_prevents_recreating_retired_fragments() {
+    for grouped in [false, true] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        let pending = gate
+            .hold(At::Claimed, async {
+                if grouped {
+                    peer.append_keyed(vec![("a", vec![2]), ("b", vec![3])])
+                        .await
+                } else {
+                    peer.append_many_once("batch", vec![vec![2], vec![3]])
+                        .await
+                        .map(|p| vec![p])
+                }
+            })
+            .await;
+        owner.append(vec![1]).await.unwrap();
+        collect(&owner, 2).await;
+        gate.resume.notify_one();
+        let result = pending.await;
+        assert!(
+            matches!(result, Err(s3wal::Error::IdempotencyExpired)),
+            "{result:?}"
+        );
+        assert_eq!(
+            owner.cleanup_retired_fragments().await.unwrap(),
+            0,
+            "grouped={grouped}"
+        );
+        assert_eq!(peer.append_once("next", vec![4]).await.unwrap(), pos(2));
+        assert_eq!(replay(&store, 2).await, [4]);
+    }
+}
+
+#[tokio::test]
+async fn claim_refresh_follows_a_peer_completion_after_collection() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let pending = gate
+        .hold(At::Claimed, peer.append_once("shared", vec![1]))
+        .await;
+    assert_eq!(owner.append_once("shared", vec![1]).await.unwrap(), pos(1));
+    collect(&owner, 2).await;
+    gate.resume.notify_one();
+    assert_eq!(pending.await.unwrap(), pos(1));
+    assert_eq!(owner.cleanup_retired_fragments().await.unwrap(), 0);
+    assert_eq!(replay(&store, 2).await, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn claim_refresh_does_not_replace_a_missing_published_fragment() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let pending = gate
+        .hold(At::Claimed, peer.append_once("peer", vec![2]))
+        .await;
+    owner.append(vec![1]).await.unwrap();
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let saved = store.get(&path).await.unwrap();
+    store.delete(&path).await.unwrap();
+    gate.resume.notify_one();
+    let result = pending.await;
+    assert!(matches!(
+        store.get(&path).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert!(
+        matches!(result, Err(s3wal::Error::StorageError(e)) if matches!(e.as_ref(), Error::NotFound { .. }))
+    );
+    store
+        .put_bytes(&path, saved.as_ref().clone(), PutMode::Create.into())
+        .await
+        .unwrap();
+    assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [1, 2]);
+}
+
+#[tokio::test]
 async fn published_slot_skips_stale_recovery_write() {
     let (gate, store, owner, peer) = competing_writers().await;
     let delayed = gate
@@ -1484,8 +1559,9 @@ async fn published_slot_skips_stale_recovery_write() {
     let reads = gate.reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(delayed.await.unwrap(), pos(2));
-    // Generation fence, conditional GET, winning fragment and retention check.
-    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 4);
+    // The generation check already located the winner. Only the fragment
+    // read and retention check are needed after it.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 3);
     assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
     assert_eq!(replay(&store, 1).await, [1, 2]);

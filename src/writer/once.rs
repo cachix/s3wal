@@ -452,7 +452,7 @@ impl S3LogWriter {
             self.admit_claim().await;
             self.claim_manager().await
         };
-        let manager = match turn.join_with(self, 0, read).await {
+        let mut manager = match turn.join_with(self, 0, read).await {
             Some(prepared) => prepared?,
             None => read().await?,
         };
@@ -461,7 +461,7 @@ impl S3LogWriter {
             .save(&factory.storage, path, PutMode::Create)
             .await?;
         if tag.is_some() {
-            self.fence(&manager).await?;
+            self.refresh_claim(&mut manager).await?;
         }
         Ok(tag.map(|tag| (manager, receipt, tag)))
     }

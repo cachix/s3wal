@@ -253,11 +253,14 @@ a move. Ordinary appends keep their usual batching and make no receipt
 requests.
 
 An active `Latency` or `Throughput` writer normally uses four conditional
-PUTs and one conditional manifest GET for a new key. It tries to create the receipt directly and uses the
-last stable manifest's ETag for publication. After a second of inactivity
-it reads a fresh manifest before claiming a key. Choose `MultiWriter`
-for independent writers sharing a log. This profile always refreshes
-the manifest before a claim, at the cost of one additional GET.
+PUTs and one conditional manifest GET for a new key. After creating the
+receipt, the writer checks the manifest for a newer archive or a peer's
+publication. If the proposed slot has already been published, the writer
+reconciles the claim without attempting to recreate that fragment.
+After a second of inactivity it reads a fresh manifest before claiming
+a key. Choose `MultiWriter` for independent writers sharing a log. This
+profile always refreshes the manifest before a claim, at the cost of one
+additional GET.
 
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
