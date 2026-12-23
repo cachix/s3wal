@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
@@ -12,7 +13,7 @@ pub static INTRINSIC_CURSOR: CursorName =
 
 //////////////////////////////////////////// CursorName ////////////////////////////////////////////
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "String")]
 pub struct CursorName<'a>(Cow<'a, str>);
 
@@ -45,15 +46,6 @@ impl CursorName<'_> {
         }
     }
 
-    pub fn path(&self) -> String {
-        format!("cursor/{}.json", self.0)
-    }
-
-    pub fn from_path(path: &str) -> Option<Self> {
-        let cursor_name = path.strip_prefix("cursor/")?.strip_suffix(".json")?;
-        CursorName::new(cursor_name)
-    }
-
     pub fn is_valid(&self) -> bool {
         Self::validate(&self.0)
     }
@@ -63,20 +55,25 @@ impl CursorName<'_> {
     }
 }
 
+impl std::borrow::Borrow<str> for CursorName<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 /////////////////////////////////////////// CursorWitness //////////////////////////////////////////
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CursorWitness {
-    e_tag: ETag,
+    revision: String,
     pub cursor: Cursor,
 }
 
 impl CursorWitness {
-    /// This method constructs a witness that will likely fail, but that contains a new cursor.
-    /// Useful in tests and not much else.
+    /// Construct a test witness without a matching cursor revision.
     pub fn default_etag_with_cursor(cursor: Cursor) -> Self {
         Self {
-            e_tag: ETag("NO MATCH".to_string()),
+            revision: "NO MATCH".to_string(),
             cursor,
         }
     }
@@ -107,6 +104,30 @@ impl Default for Cursor {
 
 //////////////////////////////////////////// CursorStore ///////////////////////////////////////////
 
+pub(crate) const REGISTRY_PATH: &str = "cursor/REGISTRY";
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct Registry {
+    cursors: BTreeMap<CursorName<'static>, CursorWitness>,
+    reservation: Option<Reservation>,
+}
+
+// A collector can only publish against this exact manifest ETag. Any
+// subsequent manifest write invalidates an abandoned reservation.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Reservation {
+    manifest: ETag,
+    first_to_keep: LogPosition,
+}
+
+impl Registry {
+    fn cutoff(&self) -> Option<LogPosition> {
+        self.cursors.values().map(|w| w.cursor.position).min()
+    }
+}
+
+/// A conditional registry shared by all readers and the S3 collector.
+/// Witnesses track individual readers across unrelated registry writes.
 pub struct CursorStore {
     storage: Arc<Storage>,
     prefix: String,
@@ -134,98 +155,183 @@ impl CursorStore {
         }
     }
 
-    pub async fn load(&self, name: &CursorName<'_>) -> Result<Option<CursorWitness>, Error> {
-        // SAFETY(rescrv):  Semaphore poisoning.
-        let _permit = self.semaphore.acquire().await.unwrap();
-        let path = format!("{}/{}", self.prefix, name.path());
-        let (data, e_tag) = match self.storage.get_with_e_tag(&path).await.map_err(Arc::new) {
-            Ok((data, e_tag)) => (data, e_tag),
-            Err(err) => match &*err {
-                StorageError::NotFound { path: _, source: _ } => return Ok(None),
-                _ => return Err(err.into()),
-            },
-        };
-        let Some(e_tag) = e_tag else {
-            return Err(Error::CorruptCursor(format!(
-                "Missing ETag for cursor {}",
-                name.0
-            )));
-        };
-        let cursor: Cursor = serde_json::from_slice(&data).map_err(|e| {
-            Error::CorruptCursor(format!("Failed to deserialize cursor {}: {}", name.0, e))
-        })?;
-        Ok(Some(CursorWitness { e_tag, cursor }))
+    fn path(&self) -> String {
+        format!("{}/{REGISTRY_PATH}", self.prefix)
     }
 
+    async fn read(&self) -> Result<(Registry, Option<ETag>), Error> {
+        let (bytes, tag) = match self.storage.get_with_e_tag(&self.path()).await {
+            Ok(data) => data,
+            Err(StorageError::NotFound { .. }) => return Ok((Registry::default(), None)),
+            Err(e) => return Err(Arc::new(e).into()),
+        };
+        let tag = tag.ok_or_else(|| Error::CorruptCursor("missing registry ETag".into()))?;
+        let registry = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::CorruptCursor(format!("invalid cursor registry: {e}")))?;
+        Ok((registry, Some(tag)))
+    }
+
+    // Only a conditional conflict is safe to retry. Re-read all cursors
+    // and the reservation together before rebuilding the update.
+    async fn write(&self, registry: &Registry, tag: Option<&ETag>) -> Result<bool, Error> {
+        let data = serde_json::to_vec(registry)
+            .map_err(|e| Error::CorruptCursor(format!("cannot encode cursor registry: {e}")))?;
+        let mode = tag.map_or(PutMode::Create, ETag::update);
+        match self
+            .storage
+            .put_bytes(&self.path(), data, PutOptions::from(mode))
+            .await
+        {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Err(Error::CorruptCursor("missing registry ETag".into())),
+            Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
+                Ok(false)
+            }
+            Err(e) => Err(Arc::new(e).into()),
+        }
+    }
+
+    pub async fn load(&self, name: &CursorName<'_>) -> Result<Option<CursorWitness>, Error> {
+        let _permit = self.semaphore.acquire().await.unwrap();
+        Ok(self.read().await?.0.cursors.remove(name.0.as_ref()))
+    }
+
+    /// Register a reader. A conflicting GC reservation returns [`Error::Backoff`].
+    /// Positions already retired return [`Error::GarbageCollected`].
     pub async fn init(
         &self,
         name: &CursorName<'_>,
         cursor: Cursor,
     ) -> Result<CursorWitness, Error> {
-        // Semaphore taken by put.
-        self.put(name, cursor, PutOptions::from(PutMode::Create))
-            .await
+        self.put(name, cursor, None).await
     }
 
+    /// Replace the witnessed revision. Moving backward has the same
+    /// retention checks as [`Self::init`].
     pub async fn save(
         &self,
         name: &CursorName<'_>,
         cursor: &Cursor,
         witness: &CursorWitness,
     ) -> Result<CursorWitness, Error> {
-        // Semaphore taken by put.
-        self.put(
-            name,
-            cursor.clone(),
-            PutOptions::from(witness.e_tag.update()),
-        )
-        .await
+        self.put(name, cursor.clone(), Some(witness)).await
     }
 
     async fn put(
         &self,
         name: &CursorName<'_>,
         mut cursor: Cursor,
-        options: PutOptions,
+        expected: Option<&CursorWitness>,
     ) -> Result<CursorWitness, Error> {
-        // SAFETY(rescrv):  Semaphore poisoning.
         let _permit = self.semaphore.acquire().await.unwrap();
+        let name = CursorName(Cow::Owned(name.0.to_string()));
         cursor.writer = self.writer.clone();
-        let path = format!("{}/{}", self.prefix, name.path());
-        let data = serde_json::to_vec(&cursor).map_err(|err| {
-            Error::CorruptCursor(format!("Failed to serialize cursor {}: {}", name.0, err))
-        })?;
-        let e_tag = self
-            .storage
-            .put_bytes(&path, data, options)
-            .await
-            .map_err(Arc::new)?;
-        let Some(e_tag) = e_tag else {
-            return Err(Error::CorruptCursor(format!(
-                "Missing ETag for cursor {}",
-                name.0
-            )));
+        let next = CursorWitness {
+            revision: uuid::Uuid::new_v4().to_string(),
+            cursor,
         };
-        Ok(CursorWitness { e_tag, cursor })
+        for _ in 0..8 {
+            let (mut registry, tag) = self.read().await?;
+            let current = registry.cursors.get(&name);
+            if current.map(|w| &w.revision) != expected.map(|w| &w.revision) {
+                let path = self.path();
+                let error = if expected.is_some() {
+                    StorageError::Precondition {
+                        path,
+                        source: "cursor witness changed".into(),
+                    }
+                } else {
+                    StorageError::AlreadyExists {
+                        path,
+                        source: "cursor already exists".into(),
+                    }
+                };
+                return Err(Arc::new(error).into());
+            }
+            // Forward progress is always safe. For a new reader or a
+            // rollback, check both committed and in-flight retirements.
+            if current.is_none_or(|old| next.cursor.position < old.cursor.position) {
+                if let Some((manifest, witness)) = crate::interfaces::s3::manifest_load(
+                    &Default::default(),
+                    &self.storage,
+                    &self.prefix,
+                )
+                .await?
+                {
+                    if next.cursor.position < manifest.oldest_timestamp() {
+                        return Err(Error::GarbageCollected);
+                    }
+                    if registry.reservation.as_ref().is_some_and(|r| {
+                        r.manifest == witness && next.cursor.position < r.first_to_keep
+                    }) {
+                        return Err(Error::Backoff);
+                    }
+                }
+            }
+            registry.cursors.insert(name.clone(), next.clone());
+            if self.write(&registry, tag.as_ref()).await? {
+                return Ok(next);
+            }
+        }
+        Err(Error::Backoff)
     }
 
     pub async fn list(&self) -> Result<Vec<CursorName<'_>>, Error> {
-        let curdir = format!("{}/cursor/", self.prefix);
-        let paths = self.storage.list_prefix(&curdir).await.map_err(Arc::new)?;
-        let mut cursors = vec![];
-        for path in paths {
-            if let Some(mut cursor) = path.strip_prefix(&self.prefix) {
-                cursor = cursor.trim_start_matches('/');
-                if let Some(cursor_name) = CursorName::from_path(cursor) {
-                    cursors.push(cursor_name)
-                } else {
-                    return Err(Error::CorruptCursor(format!(
-                        "do not understand cursor at {path}"
-                    )));
-                }
+        let _permit = self.semaphore.acquire().await.unwrap();
+        Ok(self.read().await?.0.cursors.into_keys().collect())
+    }
+
+    pub(crate) async fn cutoff(&self) -> Result<Option<LogPosition>, Error> {
+        // Never skip an older per-reader object during a format change.
+        let dir = format!("{}/cursor/", self.prefix);
+        let path = self.path();
+        for key in self.storage.list_prefix(&dir).await.map_err(Arc::new)? {
+            if key != path {
+                return Err(Error::CorruptCursor(format!(
+                    "unexpected cursor object {key}"
+                )));
             }
         }
-        Ok(cursors)
+        Ok(self.read().await?.0.cutoff())
+    }
+
+    pub(crate) async fn reserve(
+        &self,
+        manifest: &ETag,
+        first_to_keep: LogPosition,
+    ) -> Result<(), Error> {
+        let (mut registry, tag) = self.read().await?;
+        if registry
+            .cutoff()
+            .is_none_or(|cutoff| cutoff < first_to_keep)
+        {
+            return Err(Error::LogContentionFailure);
+        }
+        if let Some(previous) = &registry.reservation {
+            if &previous.manifest == manifest {
+                // A delayed PUT for the same base can still win. Never
+                // lower its reservation, even when retrying a smaller plan.
+                if previous.first_to_keep >= first_to_keep {
+                    return Ok(());
+                }
+            } else if !self
+                .storage
+                .confirm_same(&crate::manifest::manifest_path(&self.prefix), manifest)
+                .await
+                .map_err(Arc::new)?
+            {
+                // An old collector must not replace a newer reservation.
+                return Err(Error::LogContentionFailure);
+            }
+        }
+        registry.reservation = Some(Reservation {
+            manifest: manifest.clone(),
+            first_to_keep,
+        });
+        if !self.write(&registry, tag.as_ref()).await? {
+            return Err(Error::LogContentionFailure);
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +344,6 @@ mod tests {
     #[test]
     fn intrinsic_cursor_is_valid() {
         assert!(INTRINSIC_CURSOR.is_valid());
-        assert_eq!(INTRINSIC_CURSOR.path(), "cursor/compaction.json");
     }
 
     #[test]
@@ -295,14 +400,6 @@ mod tests {
                 limit.min(tokio::sync::Semaphore::MAX_PERMITS)
             );
         }
-    }
-
-    #[test]
-    fn cursor_path_round_trip() {
-        let name = super::CursorName::new("test_cursor").unwrap();
-        let path = name.path();
-        let parsed_name = super::CursorName::from_path(&path).unwrap();
-        assert_eq!(name.0, parsed_name.0);
     }
 
     #[tokio::test]

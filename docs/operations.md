@@ -538,11 +538,22 @@ If a cursor now needs a record the plan would retire, collection returns
 `Error::GarbageCollectionPrecondition`. Run `garbage_collect` again with
 the same `keep_at_least` bound to recompute the plan.
 
-Pause collection while registering a reader that needs older records or
-moving a cursor backward. Cursor updates and the manifest write use
-separate objects, so a change can race the final check. A new cursor
-cannot restore records already removed from the manifest or prevent
-cleanup of those records.
+Before advancing the manifest the S3 collector reserves the first retained
+position in `cursor/REGISTRY`. A new cursor or rollback below that position
+returns `Error::Backoff` while the reservation is active. Retry after the
+manifest changes. If a collector stopped after reserving the range, run
+collection again to finish the saved plan. A successful append also
+invalidates the old reservation. There is no time-based expiry.
+
+Once the manifest has retired a position, registering or moving a cursor
+there returns `Error::GarbageCollected`. Recover the consumer from a
+checkpoint within the retained range. A cursor at the first retained
+position is valid even while collection is in progress.
+
+Cursor updates retry conditional conflicts with unrelated readers up to
+eight attempts. On `Error::Backoff`, retry with backoff. If another writer
+changed the same cursor, reload its witness before deciding whether to
+advance it.
 
 Cursor names must contain at least one character and use only ASCII
 letters, digits and underscores. Deserialization follows the same rules as
@@ -676,8 +687,11 @@ Use a fresh prefix within one bucket for each log. The JSON root at
 `manifest/MANIFEST` wraps its fields under `s3wal-v2`. Receipt compaction
 sets the optional `receipt_archive` field to the digest of the archive root.
 The optional `gc_plan_digest` identifies the last committed collection.
-Start with a fresh prefix or finish any pending cleanup before switching
-from a build that did not record this digest.
+
+This unreleased format replaces individual `cursor/<name>.json` objects
+with `cursor/REGISTRY`. Use a fresh prefix and upgrade all clients
+together. Collection rejects unexpected objects under `cursor/` with
+`CorruptCursor`. There is no automatic conversion of earlier checkpoints.
 
 Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed

@@ -152,13 +152,13 @@ async fn restart_after_manifest_update_finishes_physical_deletion() {
     assert!(storage.get(&path).await.is_ok());
     let resumed = open(&storage, "resumed").await;
     // A late cursor cannot undo a committed retirement or block its cleanup.
-    resumed
+    let result = resumed
         .reader(Default::default())
         .await
         .unwrap()
         .update_intrinsic_cursor(pos(1), 1, "late", false)
-        .await
-        .unwrap();
+        .await;
+    assert!(matches!(result, Err(Error::GarbageCollected)));
     resumed.garbage_collect(&gc, Some(pos(2))).await.unwrap();
     assert!(matches!(
         storage.get(&path).await,
@@ -472,6 +472,23 @@ async fn concurrent_writers_recover_orphan_and_interrupted_collection() {
     for (position, value) in writes {
         assert_eq!(values[(position.offset() - 6) as usize], value);
     }
+}
+
+#[tokio::test]
+async fn collection_refuses_legacy_cursor_objects() {
+    let storage = Arc::new(crate::support::storage());
+    let writer = seed(&storage, 4).await;
+    storage
+        .put_bytes(
+            &format!("{PREFIX}/cursor/legacy.json"),
+            serde_json::to_vec(&Cursor::default()).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let result = writer.garbage_collect(&Default::default(), None).await;
+    assert!(matches!(result, Err(Error::CorruptCursor(_))), "{result:?}");
+    assert_eq!(replay(&storage, 1).await, [1, 2, 3, 4]);
 }
 
 #[tokio::test]

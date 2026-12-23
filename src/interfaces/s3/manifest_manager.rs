@@ -455,7 +455,7 @@ impl ManifestManager {
                         continue;
                     }
                 }
-                let mut installed = self.install(Some(&old_e_tag), &new_manifest).await;
+                let mut installed = self.install_work(&base, &old_e_tag, &new_manifest).await;
                 // Compaction can advance just the archive pointer. Rebase
                 // only when the entire remaining manifest is identical.
                 // Any other change requires the normal recovery protocol.
@@ -469,7 +469,8 @@ impl ManifestManager {
                             if view.manifest == base {
                                 crate::metrics::event("publication_rebase");
                                 new_manifest.receipt_archive = generation.clone();
-                                installed = self.install(Some(&view.witness), &new_manifest).await;
+                                installed =
+                                    self.install_work(&base, &view.witness, &new_manifest).await;
                             }
                         }
                     }
@@ -502,6 +503,32 @@ impl ManifestManager {
         if iters > 3 {
             tracing::event!(tracing::Level::INFO, name = "do work iterated", iters =? iters);
         }
+    }
+
+    async fn install_work(
+        &self,
+        base: &Manifest,
+        witness: &ETag,
+        next: &Manifest,
+    ) -> Result<ETag, Error> {
+        // Only apply_garbage changes the first retained fragment. Reserve
+        // against the exact conditional PUT, including a retry after
+        // compaction and a collection batched with an append.
+        if next.initial_seq_no != base.initial_seq_no {
+            self.cursor_store()
+                .reserve(witness, next.oldest_timestamp())
+                .await?;
+        }
+        self.install(Some(witness), next).await
+    }
+
+    fn cursor_store(&self) -> CursorStore {
+        CursorStore::new(
+            CursorStoreOptions::default(),
+            Arc::clone(&self.storage),
+            self.prefix.clone(),
+            self.writer.clone(),
+        )
     }
 
     pub fn count_waiters(&self) -> usize {
@@ -959,13 +986,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     }
 
     async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
-        let cursor_store = CursorStore::new(
-            CursorStoreOptions::default(),
-            Arc::clone(&self.storage),
-            self.prefix.clone(),
-            self.writer.clone(),
-        );
-        let witness = cursor_store.load(&INTRINSIC_CURSOR).await?;
+        let witness = self.cursor_store().load(&INTRINSIC_CURSOR).await?;
         Ok(witness.map(|w| w.cursor.position))
     }
 }

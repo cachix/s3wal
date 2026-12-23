@@ -108,10 +108,17 @@ records.
 
 1. Compute the removable prefix, write any replacement snapshots and
    save the deletion plan in `gc/GARBAGE`.
-2. Recheck the cursors, then conditionally update the manifest to advance
-   the retained range.
+2. Reserve the proposed boundary in `cursor/REGISTRY` and conditionally
+   update the manifest to advance the retained range.
 3. Verify that the published boundary covers the plan, delete retired
    objects and clear the plan only if its ETag still matches.
+
+Reader registration, rollback and GC use conditional writes to the
+[same registry](../src/cursors.rs). If the reader wins, the collector
+must respect the new position. If the collector wins, a reader requesting
+older records must retry. The reservation identifies the manifest ETag
+the collector will replace. A competing manifest write invalidates that
+reservation and prevents the delayed collector from publishing.
 
 After a crash, the [recovery path](../src/writer.rs) checks the saved plan
 against the published manifest. It can finish committed deletions or
@@ -119,6 +126,11 @@ recompute an unpublished plan if the retention bound changed. A new
 cursor cannot restore records the manifest has already retired.
 
 ## Scaling and tradeoffs
+
+Each cursor update reads and rewrites the registry. Readers on the same
+log contend for this write, and the object grows with the number of
+readers. A witness tracks a single reader's revision, so another reader's
+update does not invalidate it.
 
 Every writer, collector and receipt compactor for a prefix publishes
 through the same manifest. A shared writer batches concurrent appends,
