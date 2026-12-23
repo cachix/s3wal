@@ -648,7 +648,16 @@ impl S3LogWriter {
                 Error::LogContentionRetry
                 | Error::LogContentionDurable
                 | Error::LogContentionFailure,
-            ) => return Ok(Publication::Retry),
+            ) => {
+                // A successful fragment PUT can have landed after GC deleted
+                // this slot. Check the persisted boundary before moving or
+                // completing any claim, including a claim a peer already moved.
+                let Some(current) = self.stream_reader().manifest_and_witness().await? else {
+                    return Err(Error::UninitializedLog);
+                };
+                super::cleanup_retired_fragment(publisher, &current.manifest, slot).await;
+                return Ok(Publication::Occupied(current));
+            }
             Err(e) => return Err(e),
         }
         Ok(Publication::Published(publisher.latest()))

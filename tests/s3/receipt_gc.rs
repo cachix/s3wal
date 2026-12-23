@@ -1465,20 +1465,23 @@ async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
     gate.resume.notify_one();
     assert_eq!(moved.await.unwrap(), pos(3));
     assert_eq!(owner.manifest_and_witness().await.unwrap(), stable);
-    // A delayed PUT can recreate a retired key. The sweep must preserve
-    // the live fragment, including across restart.
-    owner.cleanup_retired_fragments().await.unwrap();
+    assert_eq!(owner.cleanup_retired_fragments().await.unwrap(), 0);
     assert_eq!(replay(&store, 3).await, [3]);
     let audit = open(&store, "audit").await;
     assert_eq!(audit.append_once("peer", vec![3]).await.unwrap(), pos(3));
 }
 
 #[tokio::test]
-async fn claim_refresh_prevents_recreating_retired_fragments() {
-    for grouped in [false, true] {
+async fn delayed_keyed_writes_leave_no_retired_fragments() {
+    for (pause, grouped) in [
+        (At::Claimed, false),
+        (At::Claimed, true),
+        (At::BeforeCreate, false),
+        (At::BeforeCreate, true),
+    ] {
         let (gate, store, owner, peer) = competing_writers().await;
         let pending = gate
-            .hold(At::Claimed, async {
+            .hold(pause, async {
                 if grouped {
                     peer.append_keyed(vec![("a", vec![2]), ("b", vec![3])])
                         .await
@@ -1500,7 +1503,7 @@ async fn claim_refresh_prevents_recreating_retired_fragments() {
         assert_eq!(
             owner.cleanup_retired_fragments().await.unwrap(),
             0,
-            "grouped={grouped}"
+            "{pause:?} grouped={grouped}"
         );
         assert_eq!(peer.append_once("next", vec![4]).await.unwrap(), pos(2));
         assert_eq!(replay(&store, 2).await, [4]);
@@ -1723,6 +1726,54 @@ async fn cancelled_coalescing_leader_does_not_strand_its_followers() {
 }
 
 #[tokio::test]
+async fn collector_replans_when_a_peer_splits_a_snapshot_during_traversal() {
+    let (gate, store, first) = setup().await;
+    let second = open(&store, "collector").await;
+    advance_cursor(&first, 4).await;
+    let options = Default::default();
+    let blocked = gate
+        .hold(At::BeforeSnapshot, second.garbage_collect(&options, None))
+        .await;
+    first.garbage_collect(&options, Some(pos(3))).await.unwrap();
+    gate.resume.notify_one();
+    blocked.await.unwrap();
+    assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn replay_survives_a_snapshot_split_without_extending_its_range() {
+    use futures::TryStreamExt;
+    let (gate, store, writer) = setup().await;
+    let reader = open(&store, "reader").await;
+    let mut stream = reader.replay_from(pos(3));
+    let blocked = gate.hold(At::BeforeSnapshot, stream.try_next()).await;
+    collect(&writer, 3).await;
+    assert_eq!(writer.append(vec![5]).await.unwrap(), pos(5));
+    gate.resume.notify_one();
+    assert_eq!(blocked.await.unwrap().unwrap().position, pos(3));
+    assert_eq!(stream.try_next().await.unwrap().unwrap().position, pos(4));
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replay_reports_a_missing_snapshot_when_retention_is_unchanged() {
+    use futures::TryStreamExt;
+    let (gate, store, writer) = setup().await;
+    let reader = open(&store, "reader").await;
+    let mut stream = reader.replay_from(pos(3));
+    let blocked = gate.hold(At::BeforeSnapshot, stream.try_next()).await;
+    let view = writer.manifest_and_witness().await.unwrap();
+    let snapshot = &view.manifest.snapshots[0].path_to_snapshot;
+    store.delete(&format!("{PREFIX}/{snapshot}")).await.unwrap();
+    writer.append(vec![5]).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        blocked.await,
+        Err(s3wal::Error::CorruptManifest(_))
+    ));
+}
+
+#[tokio::test]
 async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
     use futures::TryStreamExt;
     let (gate, store) = network();
@@ -1731,7 +1782,7 @@ async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
     let blocked = gate.hold(At::BeforeFragment, stream.try_next()).await;
     collect(&writer, 9).await;
     gate.resume.notify_one();
-    assert!(blocked.await.is_err());
+    assert!(matches!(blocked.await, Err(s3wal::Error::GarbageCollected)));
     assert_eq!(replay(&store, 9).await, [9, 10, 11, 12]);
 }
 

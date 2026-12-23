@@ -369,8 +369,10 @@ impl ManifestManager {
             && staging.garbage.is_none()
             && staging.fragments.is_empty()
             && staging.next_seq_no_to_assign == staging.next_seq_no_to_apply
-            && view.manifest.next_write_timestamp() > staging.next_log_position
+            && view.manifest.next_write_timestamp() >= staging.next_log_position
             && view.manifest.oldest_timestamp() >= staging.stable.manifest.oldest_timestamp()
+            && (view.manifest.next_write_timestamp() > staging.next_log_position
+                || view.manifest.oldest_timestamp() > staging.stable.manifest.oldest_timestamp())
         {
             if let Ok(updated) = Staging::new(view) {
                 *staging = updated;
@@ -378,31 +380,24 @@ impl ManifestManager {
         }
     }
 
-    // A peer may have published all the records the cursor now covers.
-    // Planning against an older tail can report no work indefinitely.
-    async fn refresh_for_gc(
-        &self,
-        cutoff: LogPosition,
-        snapshots_changed: bool,
-    ) -> Result<(), Error> {
-        let witness = {
-            let staging = self.staging.lock().unwrap();
-            if !snapshots_changed && cutoff <= staging.stable.manifest.next_write_timestamp() {
-                return Ok(());
-            }
-            staging.stable.witness.clone()
-        };
+    // A peer can advance either end of the retained range. In particular,
+    // a collector can replace snapshots without moving the tail.
+    async fn refresh_for_gc(&self, cutoff: LogPosition) -> Result<(), Error> {
+        let witness = self.staging.lock().unwrap().stable.witness.clone();
         match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
             .instrument(tracing::debug_span!("gc_refresh"))
             .await?
         {
             ManifestRefresh::Changed(latest) => {
                 let required = cutoff.min(latest.manifest.next_write_timestamp());
+                let oldest = latest.manifest.oldest_timestamp();
                 self.observe_publication(*latest);
                 // An in-flight append can prevent adoption. Leave its slot
                 // intact and let the caller retry instead of using a stale tail.
                 let staging = self.staging.lock().unwrap();
-                if staging.stable.manifest.next_write_timestamp() < required {
+                if staging.stable.manifest.next_write_timestamp() < required
+                    || staging.stable.manifest.oldest_timestamp() < oldest
+                {
                     return Err(Error::Backoff);
                 }
             }
@@ -843,10 +838,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
         // A saved plan may come from another collector. Snapshot traversal
         // can also outlive several appends. Publication still uses If-Match.
-        let snapshots_changed =
-            !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty();
-        self.refresh_for_gc(garbage.first_to_keep, snapshots_changed)
-            .await?;
+        self.refresh_for_gc(garbage.first_to_keep).await?;
         let (current, planned) = {
             let staging = self.staging.lock().unwrap();
             (
@@ -913,11 +905,25 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         _options: &GarbageCollectionOptions,
         first_to_keep: LogPosition,
     ) -> Result<Option<Garbage>, Error> {
-        self.refresh_for_gc(first_to_keep, false).await?;
+        self.refresh_for_gc(first_to_keep).await?;
         let stable = self.staging.lock().unwrap().stable.manifest.clone();
         // Route cache hits through snapshot_load so they get the same
         // pointer and layout checks as objects fetched from storage.
-        let plan = Garbage::new(&stable, &(), self, first_to_keep).await?;
+        let plan = match Garbage::new(&stable, &(), self, first_to_keep).await {
+            Err(Error::ScrubError(error))
+                if matches!(*error, crate::ScrubError::MissingSnapshot { .. }) =>
+            {
+                // A competing collector may have removed the source during
+                // traversal. Retry once, only on proof of newer retention.
+                self.refresh_for_gc(first_to_keep).await?;
+                let current = self.latest().manifest;
+                if current.oldest_timestamp() <= stable.oldest_timestamp() {
+                    return Err(Error::ScrubError(error));
+                }
+                Garbage::new(&current, &(), self, first_to_keep).await?
+            }
+            result => result?,
+        };
         let digest = plan.as_ref().map(Garbage::digest).transpose()?;
         self.staging.lock().unwrap().planned_gc_digest = digest;
         Ok(plan)

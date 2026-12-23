@@ -37,6 +37,9 @@ struct Replay {
     reader: LogReader,
     next: LogPosition,
     follow: bool,
+    // A replacement snapshot can come from a later manifest. Finite
+    // replay still stops at the end captured by its first poll.
+    end: Option<LogPosition>,
     view: Option<ManifestAndWitness>,
     previous: Option<crate::FragmentSeqNo>,
     fragments: Peekable<IntoIter<Fragment>>,
@@ -73,7 +76,15 @@ impl Replay {
                         "fragment sequence gap during replay".into(),
                     ));
                 }
-                let rows = rows?;
+                let rows = match rows {
+                    Err(Error::StorageError(e))
+                        if matches!(e.as_ref(), crate::StorageError::NotFound { .. })
+                            && reader.oldest_timestamp().await? > self.next =>
+                    {
+                        return Err(Error::GarbageCollected);
+                    }
+                    result => result?,
+                };
                 self.previous = Some(fragment.seq_no);
                 self.records = rows.into_iter();
                 continue;
@@ -129,18 +140,43 @@ impl Replay {
                     .offset()
                     .saturating_sub(self.next.offset()),
             );
-            if self.next < manifest.next_write_timestamp() {
+            let end = if self.follow {
+                manifest.next_write_timestamp()
+            } else {
+                *self
+                    .end
+                    .get_or_insert_with(|| manifest.next_write_timestamp())
+            };
+            if self.next < end {
                 // Bound snapshot traversal and metadata, even on a long log.
                 let limits = Limits {
-                    max_records: Some((manifest.next_write_timestamp() - self.next).min(1024)),
+                    max_records: Some((end - self.next).min(1024)),
                     max_files: Some(128),
                     ..Limits::UNLIMITED
                 };
-                self.fragments = reader
+                let found = reader
                     .scan_with_cache(manifest, self.next, limits, &mut false)
-                    .await?
-                    .into_iter()
-                    .peekable();
+                    .await;
+                let fragments = match found {
+                    Err(error @ Error::CorruptManifest(_)) => {
+                        // GC can split a snapshot and delete its old path
+                        // while retaining every requested record. Retry only
+                        // when the lower bound actually advanced.
+                        match reader.refresh_manifest(view).await? {
+                            ManifestRefresh::Changed(new)
+                                if new.manifest.oldest_timestamp()
+                                    > manifest.oldest_timestamp() =>
+                            {
+                                self.view = Some(*new);
+                                continue;
+                            }
+                            ManifestRefresh::Missing => return Err(Error::UninitializedLog),
+                            _ => return Err(error),
+                        }
+                    }
+                    result => result?,
+                };
+                self.fragments = fragments.into_iter().peekable();
                 if self.fragments.len() == 0 {
                     return Err(Error::CorruptManifest("missing replay range".into()));
                 }
@@ -171,6 +207,7 @@ fn records(
         reader: reader.for_replay(),
         next,
         follow,
+        end: None,
         view,
         previous: None,
         fragments: IntoIter::default().peekable(),
