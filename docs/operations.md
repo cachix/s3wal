@@ -565,18 +565,19 @@ letters, digits and underscores. Deserialization follows the same rules as
 `CursorName::new`. If an existing cursor has an invalid name, collection
 stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
-The S3 collector checks the manifest with a conditional GET before planning
-and again before applying a saved plan. This lets a long-lived collector
-follow peer appends and retirements. If another collector removes a source
-snapshot during planning, the collector retries planning once when it can
-verify that the retention boundary advanced. If an active append
-prevents the collector from adopting the required view, retry
+When the cutoff exceeds the end of the collector's cached manifest, the
+collector checks the latest manifest before planning or applying a saved
+plan. If a source snapshot disappears during planning, the collector
+retries once when it can verify that the retention boundary advanced.
+If an active append prevents adoption of the required view, retry
 collection after `Error::Backoff`. If a conditional manifest update loses
 a race or its result is uncertain, GC returns `Error::LogContentionFailure`.
 Run collection again to reconcile the saved plan with the latest manifest.
 
-A concurrent append can leave the plan valid. If rollover invalidates
-it, retry collection from the beginning on `GarbageCollectionPrecondition`.
+The S3 collector also refreshes the manifest before applying a plan
+from another collector or one that changes snapshots. A concurrent
+append can leave the plan valid. If rollover invalidates it, retry
+collection from the beginning on `GarbageCollectionPrecondition`.
 
 Before publishing a split or resuming cleanup, the collector reads the
 replacement snapshots directly from storage. It can recreate missing

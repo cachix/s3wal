@@ -382,8 +382,14 @@ impl ManifestManager {
 
     // A peer can advance either end of the retained range. In particular,
     // a collector can replace snapshots without moving the tail.
-    async fn refresh_for_gc(&self, cutoff: LogPosition) -> Result<(), Error> {
-        let witness = self.staging.lock().unwrap().stable.witness.clone();
+    async fn refresh_for_gc(&self, cutoff: LogPosition, force: bool) -> Result<(), Error> {
+        let witness = {
+            let staging = self.staging.lock().unwrap();
+            if !force && cutoff <= staging.stable.manifest.next_write_timestamp() {
+                return Ok(());
+            }
+            staging.stable.witness.clone()
+        };
         match Self::refresh(&self.throttle, &self.storage, &self.prefix, &witness)
             .instrument(tracing::debug_span!("gc_refresh"))
             .await?
@@ -838,7 +844,12 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     async fn apply_garbage(&self, garbage: Garbage) -> Result<(), Error> {
         // A saved plan may come from another collector. Snapshot traversal
         // can also outlive several appends. Publication still uses If-Match.
-        self.refresh_for_gc(garbage.first_to_keep).await?;
+        let digest = garbage.digest()?;
+        let local = self.staging.lock().unwrap().planned_gc_digest.as_ref() == Some(&digest);
+        let snapshots_changed =
+            !garbage.snapshots_to_drop.is_empty() || !garbage.snapshots_to_make.is_empty();
+        self.refresh_for_gc(garbage.first_to_keep, !local || snapshots_changed)
+            .await?;
         let (current, planned) = {
             let staging = self.staging.lock().unwrap();
             (
@@ -849,9 +860,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         // A saved plan from a different collector needs independent
         // validation before its deletion list can become authoritative.
         // Committed plans may already have deleted some source snapshots.
-        if !current.garbage_applied(&garbage)?
-            && planned.as_deref() != Some(garbage.digest()?.as_str())
-        {
+        if !current.garbage_applied(&garbage)? && planned.as_ref() != Some(&digest) {
             current.apply_garbage(garbage.clone())?;
             let expected = if garbage.snapshot_only() {
                 Some(Garbage::bug_patch_construct_garbage_from_manifest(
@@ -905,7 +914,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         _options: &GarbageCollectionOptions,
         first_to_keep: LogPosition,
     ) -> Result<Option<Garbage>, Error> {
-        self.refresh_for_gc(first_to_keep).await?;
+        self.refresh_for_gc(first_to_keep, false).await?;
         let stable = self.staging.lock().unwrap().stable.manifest.clone();
         // Route cache hits through snapshot_load so they get the same
         // pointer and layout checks as objects fetched from storage.
@@ -915,7 +924,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
             {
                 // A competing collector may have removed the source during
                 // traversal. Retry once, only on proof of newer retention.
-                self.refresh_for_gc(first_to_keep).await?;
+                self.refresh_for_gc(first_to_keep, true).await?;
                 let current = self.latest().manifest;
                 if current.oldest_timestamp() <= stable.oldest_timestamp() {
                     return Err(Error::ScrubError(error));
