@@ -314,7 +314,7 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        self.fence(&manager).await?;
+        stale |= self.refresh_claim(&mut manager).await?;
         if self.receipt_index().await? != checked {
             let mut retired = false;
             let mut conflict = false;
@@ -344,7 +344,7 @@ impl S3LogWriter {
         let view = loop {
             let conflict = if stale {
                 stale = false;
-                None
+                Some(manager.latest())
             } else {
                 let (bytes, sum) = crate::fragment::encode_with_id(
                     group.position,

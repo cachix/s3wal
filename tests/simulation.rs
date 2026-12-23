@@ -455,7 +455,8 @@ async fn stale_view_after_gc_fails_closed_and_refreshes_the_writer() {
         ));
     }
     assert_eq!(stale.append_once("other", vec![8]).await.unwrap(), pos(3));
-    assert_eq!(other.cleanup_retired_fragments().await.unwrap(), 1);
+    // The post-claim manifest read already saw retention advance.
+    assert_eq!(other.cleanup_retired_fragments().await.unwrap(), 0);
     let records = stale
         .replay_from(pos(2))
         .try_collect::<Vec<_>>()

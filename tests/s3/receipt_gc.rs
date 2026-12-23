@@ -1465,12 +1465,90 @@ async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
     gate.resume.notify_one();
     assert_eq!(moved.await.unwrap(), pos(3));
     assert_eq!(owner.manifest_and_witness().await.unwrap(), stable);
-    // A delayed PUT can recreate a retired key. The sweep must preserve
-    // the live fragment, including across restart.
-    owner.cleanup_retired_fragments().await.unwrap();
+    assert_eq!(owner.cleanup_retired_fragments().await.unwrap(), 0);
     assert_eq!(replay(&store, 3).await, [3]);
     let audit = open(&store, "audit").await;
     assert_eq!(audit.append_once("peer", vec![3]).await.unwrap(), pos(3));
+}
+
+#[tokio::test]
+async fn delayed_keyed_writes_leave_no_retired_fragments() {
+    for (pause, grouped) in [
+        (At::Claimed, false),
+        (At::Claimed, true),
+        (At::BeforeCreate, false),
+        (At::BeforeCreate, true),
+    ] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        let pending = gate
+            .hold(pause, async {
+                if grouped {
+                    peer.append_keyed(vec![("a", vec![2]), ("b", vec![3])])
+                        .await
+                } else {
+                    peer.append_many_once("batch", vec![vec![2], vec![3]])
+                        .await
+                        .map(|p| vec![p])
+                }
+            })
+            .await;
+        owner.append(vec![1]).await.unwrap();
+        collect(&owner, 2).await;
+        gate.resume.notify_one();
+        let result = pending.await;
+        assert!(
+            matches!(result, Err(s3wal::Error::IdempotencyExpired)),
+            "{result:?}"
+        );
+        assert_eq!(
+            owner.cleanup_retired_fragments().await.unwrap(),
+            0,
+            "{pause:?} grouped={grouped}"
+        );
+        assert_eq!(peer.append_once("next", vec![4]).await.unwrap(), pos(2));
+        assert_eq!(replay(&store, 2).await, [4]);
+    }
+}
+
+#[tokio::test]
+async fn claim_refresh_follows_a_peer_completion_after_collection() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let pending = gate
+        .hold(At::Claimed, peer.append_once("shared", vec![1]))
+        .await;
+    assert_eq!(owner.append_once("shared", vec![1]).await.unwrap(), pos(1));
+    collect(&owner, 2).await;
+    gate.resume.notify_one();
+    assert_eq!(pending.await.unwrap(), pos(1));
+    assert_eq!(owner.cleanup_retired_fragments().await.unwrap(), 0);
+    assert_eq!(replay(&store, 2).await, Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn claim_refresh_does_not_replace_a_missing_published_fragment() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let pending = gate
+        .hold(At::Claimed, peer.append_once("peer", vec![2]))
+        .await;
+    owner.append(vec![1]).await.unwrap();
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let saved = store.get(&path).await.unwrap();
+    store.delete(&path).await.unwrap();
+    gate.resume.notify_one();
+    let result = pending.await;
+    assert!(matches!(
+        store.get(&path).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert!(
+        matches!(result, Err(s3wal::Error::StorageError(e)) if matches!(e.as_ref(), Error::NotFound { .. }))
+    );
+    store
+        .put_bytes(&path, saved.as_ref().clone(), PutMode::Create.into())
+        .await
+        .unwrap();
+    assert_eq!(peer.append_once("peer", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(replay(&store, 1).await, [1, 2]);
 }
 
 #[tokio::test]
@@ -1484,8 +1562,9 @@ async fn published_slot_skips_stale_recovery_write() {
     let reads = gate.reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(delayed.await.unwrap(), pos(2));
-    // Generation fence, conditional GET, winning fragment and retention check.
-    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 4);
+    // The generation check already located the winner. Only the fragment
+    // read and retention check are needed after it.
+    assert_eq!(gate.reads.load(Ordering::Relaxed) - reads, 3);
     assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), before + 1);
     assert_eq!(gate.manifest_conflicts.load(Ordering::Relaxed), 0);
     assert_eq!(replay(&store, 1).await, [1, 2]);
@@ -1647,6 +1726,54 @@ async fn cancelled_coalescing_leader_does_not_strand_its_followers() {
 }
 
 #[tokio::test]
+async fn collector_replans_when_a_peer_splits_a_snapshot_during_traversal() {
+    let (gate, store, first) = setup().await;
+    let second = open(&store, "collector").await;
+    advance_cursor(&first, 4).await;
+    let options = Default::default();
+    let blocked = gate
+        .hold(At::BeforeSnapshot, second.garbage_collect(&options, None))
+        .await;
+    first.garbage_collect(&options, Some(pos(3))).await.unwrap();
+    gate.resume.notify_one();
+    blocked.await.unwrap();
+    assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn replay_survives_a_snapshot_split_without_extending_its_range() {
+    use futures::TryStreamExt;
+    let (gate, store, writer) = setup().await;
+    let reader = open(&store, "reader").await;
+    let mut stream = reader.replay_from(pos(3));
+    let blocked = gate.hold(At::BeforeSnapshot, stream.try_next()).await;
+    collect(&writer, 3).await;
+    assert_eq!(writer.append(vec![5]).await.unwrap(), pos(5));
+    gate.resume.notify_one();
+    assert_eq!(blocked.await.unwrap().unwrap().position, pos(3));
+    assert_eq!(stream.try_next().await.unwrap().unwrap().position, pos(4));
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replay_reports_a_missing_snapshot_when_retention_is_unchanged() {
+    use futures::TryStreamExt;
+    let (gate, store, writer) = setup().await;
+    let reader = open(&store, "reader").await;
+    let mut stream = reader.replay_from(pos(3));
+    let blocked = gate.hold(At::BeforeSnapshot, stream.try_next()).await;
+    let view = writer.manifest_and_witness().await.unwrap();
+    let snapshot = &view.manifest.snapshots[0].path_to_snapshot;
+    store.delete(&format!("{PREFIX}/{snapshot}")).await.unwrap();
+    writer.append(vec![5]).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(
+        blocked.await,
+        Err(s3wal::Error::CorruptManifest(_))
+    ));
+}
+
+#[tokio::test]
 async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
     use futures::TryStreamExt;
     let (gate, store) = network();
@@ -1655,7 +1782,7 @@ async fn slow_prefetched_reader_cannot_skip_a_collected_range() {
     let blocked = gate.hold(At::BeforeFragment, stream.try_next()).await;
     collect(&writer, 9).await;
     gate.resume.notify_one();
-    assert!(blocked.await.is_err());
+    assert!(matches!(blocked.await, Err(s3wal::Error::GarbageCollected)));
     assert_eq!(replay(&store, 9).await, [9, 10, 11, 12]);
 }
 

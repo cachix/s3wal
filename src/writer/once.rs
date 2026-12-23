@@ -452,7 +452,7 @@ impl S3LogWriter {
             self.admit_claim().await;
             self.claim_manager().await
         };
-        let manager = match turn.join_with(self, 0, read).await {
+        let mut manager = match turn.join_with(self, 0, read).await {
             Some(prepared) => prepared?,
             None => read().await?,
         };
@@ -461,7 +461,7 @@ impl S3LogWriter {
             .save(&factory.storage, path, PutMode::Create)
             .await?;
         if tag.is_some() {
-            self.fence(&manager).await?;
+            self.refresh_claim(&mut manager).await?;
         }
         Ok(tag.map(|tag| (manager, receipt, tag)))
     }
@@ -648,7 +648,16 @@ impl S3LogWriter {
                 Error::LogContentionRetry
                 | Error::LogContentionDurable
                 | Error::LogContentionFailure,
-            ) => return Ok(Publication::Retry),
+            ) => {
+                // A successful fragment PUT can have landed after GC deleted
+                // this slot. Check the persisted boundary before moving or
+                // completing any claim, including a claim a peer already moved.
+                let Some(current) = self.stream_reader().manifest_and_witness().await? else {
+                    return Err(Error::UninitializedLog);
+                };
+                super::cleanup_retired_fragment(publisher, &current.manifest, slot).await;
+                return Ok(Publication::Occupied(current));
+            }
             Err(e) => return Err(e),
         }
         Ok(Publication::Published(publisher.latest()))

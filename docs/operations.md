@@ -41,8 +41,10 @@ the S3-backed `LogReader`.
 Read with `futures::TryStreamExt::try_next`. The stream checks each fragment
 against the manifest and delivers records in order. Errors end the
 stream. A start before the oldest retained position returns
-`Error::GarbageCollected`. Replay does not pin data. Keep a cursor for
-a slow consumer so collection cannot remove unread fragments.
+`Error::GarbageCollected`. If collection replaces a snapshot while keeping
+the requested range, replay can follow the replacement. Finite replay
+still stops at its original end. Replay does not pin data. Keep a cursor
+for a slow consumer so collection cannot remove unread fragments.
 
 The lower-level `scan` API returns fragments starting with the fragment that contains the
 requested position. `read_records` returns the whole fragment. When
@@ -253,11 +255,14 @@ a move. Ordinary appends keep their usual batching and make no receipt
 requests.
 
 An active `Latency` or `Throughput` writer normally uses four conditional
-PUTs and one conditional manifest GET for a new key. It tries to create the receipt directly and uses the
-last stable manifest's ETag for publication. After a second of inactivity
-it reads a fresh manifest before claiming a key. Choose `MultiWriter`
-for independent writers sharing a log. This profile always refreshes
-the manifest before a claim, at the cost of one additional GET.
+PUTs and one conditional manifest GET for a new key. After creating the
+receipt, the writer checks the manifest for a newer archive or a peer's
+publication. If the proposed slot has already been published, the writer
+reconciles the claim without attempting to recreate that fragment.
+After a second of inactivity it reads a fresh manifest before claiming
+a key. Choose `MultiWriter` for independent writers sharing a log. This
+profile always refreshes the manifest before a claim, at the cost of one
+additional GET.
 
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
@@ -562,16 +567,17 @@ stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
 When the cutoff exceeds the end of the collector's cached manifest, the
 collector checks the latest manifest before planning or applying a saved
-plan. This lets a long-lived collector follow other writers. If an active
-append prevents the collector from adopting the required view, retry
+plan. If a source snapshot disappears during planning, the collector
+retries once when it can verify that the retention boundary advanced.
+If an active append prevents adoption of the required view, retry
 collection after `Error::Backoff`. If a conditional manifest update loses
 a race or its result is uncertain, GC returns `Error::LogContentionFailure`.
 Run collection again to reconcile the saved plan with the latest manifest.
 
-For plans that remove or rewrite snapshots, the S3 collector refreshes
-the manifest before the conditional write. A concurrent append can leave
-the plan valid. If rollover invalidates it, retry collection from the
-beginning on `GarbageCollectionPrecondition`.
+The S3 collector also refreshes the manifest before applying a plan
+from another collector or one that changes snapshots. A concurrent
+append can leave the plan valid. If rollover invalidates it, retry
+collection from the beginning on `GarbageCollectionPrecondition`.
 
 Before publishing a split or resuming cleanup, the collector reads the
 replacement snapshots directly from storage. It can recreate missing
@@ -609,10 +615,13 @@ The manifest is trusted. Anyone who can replace both objects can also
 replace the digest. Restrict write access to the log prefix to trusted
 writers and collectors.
 
-A writer that outlives collection can recreate a retired key. When it detects
-this race, it tries to delete that key and returns `Indeterminate` regardless
-of the delete result. A reader holding an old reference can encounter a
-missing key or different bytes. `read_records` checks the manifest setsum.
+A writer that outlives collection can recreate a retired fragment. When
+it detects this race, it verifies the retention boundary and tries to
+delete that fragment. Ordinary appends return `Indeterminate` regardless
+of the delete result. Keyed appends reconcile the receipt and can return
+the original position or `IdempotencyExpired`. A reader holding an old
+reference can encounter a missing key or different bytes.
+`read_records` checks the manifest setsum.
 Callers using raw bytes or the fast decoder must verify identity themselves.
 
 ### Clean up retired fragments

@@ -67,9 +67,10 @@ uses a caller-supplied key scoped to the log prefix.
 
 1. Conditionally create a pending receipt with the payload digest, proposed
    position, fragment number, timestamp and upload ID.
-2. Check the receipt archive generation, then attempt the upload and
-   publication. If another writer took the slot, verify which upload was
-   published before moving the claim with an ETag check.
+2. Refresh the manifest to check both the receipt archive generation and
+   the proposed slot. Upload only if the slot is still at the tail.
+   If another writer took the slot, verify which upload was published
+   before moving the claim with an ETag check.
 3. Mark the receipt complete with the published position. If the writer
    stopped after publication, a retry can identify its upload and finish
    the receipt.

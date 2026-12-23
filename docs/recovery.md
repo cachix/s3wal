@@ -118,9 +118,10 @@ The [keyed writer](../src/writer/once.rs) binds a key to its payload
 digest. There are three separate decisions.
 
 1. **Authorize an upload.** Conditionally create a pending receipt or
-   reconcile the existing one. Check the archive generation after creation
-   and consult a changed archive before uploading. An archived key returns
-   its position for the same payload and conflicts for different bytes.
+   reconcile the existing one. After creation, use the same manifest read
+   to check the archive generation and the proposed slot. Consult a changed
+   archive before uploading. An archived key returns its position for the
+   same payload and conflicts for different bytes.
 2. **Identify the winner.** If the proposed slot has already been
    published, read the object and then refresh the retention boundary.
    Only a still-retained, verified fragment can supply new evidence.

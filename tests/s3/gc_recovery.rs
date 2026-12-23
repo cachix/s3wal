@@ -641,6 +641,37 @@ async fn long_lived_collector_follows_peer_appends() -> Result<(), Error> {
 }
 
 #[tokio::test]
+async fn collector_follows_peer_retention_without_an_append() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let first = seed(&storage, 8).await;
+    let second = open(&storage, "second").await;
+    let gc = GarbageCollectionOptions::default();
+    first.garbage_collect(&gc, Some(pos(3))).await?;
+    second.garbage_collect(&gc, Some(pos(5))).await?;
+    assert_eq!(replay(&storage, 5).await, [5, 6, 7, 8]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_collector_finishes_a_committed_direct_fragment_plan() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let first = seed(&storage, 2).await;
+    let second = open(&storage, "second").await;
+    let gc = GarbageCollectionOptions::default();
+    assert!(
+        first
+            .garbage_collect_phase1_compute_garbage(&gc, None)
+            .await?
+    );
+    first.garbage_collect_phase2_update_manifest(&gc).await?;
+    drop(first);
+    second.garbage_collect(&gc, None).await?;
+    assert_eq!(second.cleanup_retired_fragments().await?, 0);
+    assert_eq!(replay(&storage, 2).await, [2]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_collector_plans_from_snapshots_with_a_retention_bound() -> Result<(), Error> {
     let storage = Arc::new(crate::support::storage());
     let collector = open(&storage, "collector").await;

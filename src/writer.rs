@@ -30,6 +30,59 @@ use crate::{
 // Match the S3 client's DeleteObjects chunk size for GC, sweeps and destroy.
 pub(crate) const DELETE_BATCH_SIZE: usize = 1_000;
 
+// Only the published lower bound proves a slot can never be recovered.
+// The setsum covers records but not initial_seq_no. Cross-check it with
+// the first retained fragment, following the left edge of the tree.
+async fn first_retained_seq_no<P: FragmentPointer>(
+    publisher: &dyn ManifestPublisher<P>,
+    manifest: &Manifest,
+) -> Result<FragmentSeqNo, Error> {
+    let limit = manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
+    if limit <= FragmentSeqNo::BEGIN {
+        return Ok(FragmentSeqNo::BEGIN);
+    }
+    let offset = manifest.initial_offset.ok_or_else(|| {
+        Error::CorruptManifest("missing initial offset for retired fragments".into())
+    })?;
+    let first = match manifest.snapshots.first() {
+        Some(root) => Some(crate::gc::first_snapshot_fragment(publisher, root, &[]).await?),
+        None => manifest.fragments.first().cloned(),
+    };
+    // If GC collected everything, the bound is the next recoverable slot.
+    if first.is_some_and(|frag| frag.seq_no != limit || frag.start != offset) {
+        return Err(Error::CorruptManifest(
+            "retention boundary disagrees with first fragment".into(),
+        ));
+    }
+    Ok(limit)
+}
+
+// A delayed create can land after the collector has deleted this slot.
+// Only use a checked, persisted manifest. Cleanup must never decide the
+// caller's append outcome or remove an upload still eligible for recovery.
+async fn cleanup_retired_fragment<P: FragmentPointer>(
+    publisher: &dyn ManifestPublisher<P>,
+    manifest: &Manifest,
+    seq: FragmentSeqNo,
+) {
+    if seq < FragmentSeqNo::BEGIN || seq >= manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN)
+    {
+        return;
+    }
+    let (storage, prefix) = publisher.manifest_target();
+    let result = match first_retained_seq_no(publisher, manifest).await {
+        Ok(limit) if seq < limit => storage
+            .delete_many(&[crate::prefixed_fragment_path(prefix, seq)])
+            .await
+            .map_err(|e| Error::StorageError(Arc::new(e))),
+        Ok(_) => return,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, attempted = %seq, "could not remove retired fragment");
+    }
+}
+
 /// The epoch writer is a counting writer.  Every epoch exists.  An epoch goes
 /// unused->used->discarded.  The epoch of a writer is used to determine if and when log contention
 /// indicates that a new writer should be created.  The epoch is incremented when a new writer is
@@ -643,9 +696,7 @@ impl<
             .initial_seq_no
             .is_some_and(|first| uploaded.seq_no < first)
         {
-            if let Err(error) = writer.cleanup_retired_fragment(uploaded.seq_no).await {
-                tracing::warn!(%error, attempted = %uploaded.seq_no, "could not remove retired fragment");
-            }
+            cleanup_retired_fragment(&writer.manifest_manager, &current, uploaded.seq_no).await;
             return Err(Error::LogContentionFailure);
         }
         self.verify_published_fragment(&current, uploaded).await
@@ -1154,47 +1205,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         Ok(manifest)
     }
 
-    // Only the published lower bound proves a slot can never be recovered.
-    // The setsum covers records but not initial_seq_no. Cross-check it with
-    // the first retained fragment, following the left edge of the tree.
-    async fn first_retained_seq_no(&self) -> Result<FragmentSeqNo, Error> {
-        let manifest = self.checked_manifest().await?;
-        let limit = manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
-        if limit <= FragmentSeqNo::BEGIN {
-            return Ok(FragmentSeqNo::BEGIN);
-        }
-        let offset = manifest.initial_offset.ok_or_else(|| {
-            Error::CorruptManifest("missing initial offset for retired fragments".into())
-        })?;
-        let first = match manifest.snapshots.first() {
-            Some(root) => {
-                Some(crate::gc::first_snapshot_fragment(&self.manifest_manager, root, &[]).await?)
-            }
-            None => manifest.fragments.into_iter().next(),
-        };
-        // If GC collected everything, the bound is the next recoverable slot.
-        if first.is_some_and(|frag| frag.seq_no != limit || frag.start != offset) {
-            return Err(Error::CorruptManifest(
-                "retention boundary disagrees with first fragment".into(),
-            ));
-        }
-        Ok(limit)
-    }
-
-    async fn cleanup_retired_fragment(&self, seq: FragmentSeqNo) -> Result<(), Error> {
-        if seq >= FragmentSeqNo::BEGIN && seq < self.first_retained_seq_no().await? {
-            let path = crate::prefixed_fragment_path(self.batch_manager.prefix(), seq);
-            self.batch_manager
-                .storage()
-                .delete_many(&[path])
-                .await
-                .map_err(Arc::new)?;
-        }
-        Ok(())
-    }
-
     pub(crate) async fn cleanup_retired_fragments(&self) -> Result<usize, Error> {
-        let limit = self.first_retained_seq_no().await?;
+        let manifest = self.checked_manifest().await?;
+        let limit = first_retained_seq_no(&self.manifest_manager, &manifest).await?;
         if limit == FragmentSeqNo::BEGIN {
             return Ok(0);
         }

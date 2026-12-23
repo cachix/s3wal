@@ -261,15 +261,25 @@ impl S3LogWriter {
         Ok(())
     }
 
-    pub(super) async fn fence(&self, manager: &ManifestManager) -> Result<(), Error> {
+    // The post-create read fences archive retirement and checks whether
+    // a peer published our proposed slot. Keep the refreshed view for
+    // reconciliation even when the fragment itself has since disappeared.
+    pub(super) async fn refresh_claim(&self, manager: &mut ManifestManager) -> Result<bool, Error> {
         let view = manager.latest();
-        let generation = match self.stream_reader().refresh_manifest(&view).await? {
-            ManifestRefresh::Changed(next) => next.manifest.receipt_archive,
-            ManifestRefresh::Unchanged => view.manifest.receipt_archive,
-            ManifestRefresh::Missing => return Err(Error::UninitializedLog),
-        };
-        self.observe_generation(generation);
-        Ok(())
+        match self.stream_reader().refresh_manifest(&view).await? {
+            ManifestRefresh::Changed(next) => {
+                let advanced =
+                    next.manifest.next_write_timestamp() > view.manifest.next_write_timestamp();
+                self.observe_generation(next.manifest.receipt_archive.clone());
+                *manager = manager.fork_at(*next)?;
+                Ok(advanced)
+            }
+            ManifestRefresh::Unchanged => {
+                self.observe_generation(view.manifest.receipt_archive);
+                Ok(false)
+            }
+            ManifestRefresh::Missing => Err(Error::UninitializedLog),
+        }
     }
 
     // Once a key is in the index, any live object at its path is
