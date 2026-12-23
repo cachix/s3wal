@@ -1070,7 +1070,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
     /// Perform phase 0 of garbage collection.
     ///
-    /// Transition any existing gc/GARBAGE state back to empty without deleting queued garbage.
+    /// Reset only a plan that cannot commit and has no pending deletes.
     ///
     #[tracing::instrument(skip(self, _options))]
     pub(crate) async fn garbage_collect_phase0_reset_garbage(
@@ -1090,8 +1090,36 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 "loaded garbage without e_tag".to_string(),
             ));
         };
+        self.reset_unpublished_plan(garbage, e_tag).await
+    }
+
+    async fn reset_unpublished_plan(&self, plan: Garbage, tag: &ETag) -> Result<(), Error> {
+        // Mark before reading the registry. A publisher that already saw
+        // the unmarked plan has reserved its base manifest. A publisher
+        // that reserves later must see the marker or a different plan.
+        let (plan, marked) = crate::gc::StoredGarbage::begin_reset(
+            plan,
+            tag,
+            self.batch_manager.storage(),
+            self.batch_manager.prefix(),
+        )
+        .await?;
+        let reserved = self.cursor_store().reserved_manifest().await?;
+        let (manifest, witness) = self
+            .manifest_manager
+            .manifest_load()
+            .await?
+            .ok_or(Error::UninitializedLog)?;
+        manifest.scrub()?;
+        if reserved.as_ref() == Some(&witness) || manifest.garbage_applied(&plan)? {
+            // Publication is still possible or has already happened.
+            self.batch_manager
+                .write_garbage(&self.options.throttle_manifest, Some(&marked), &plan)
+                .await?;
+            return Err(Error::Backoff);
+        }
         self.batch_manager
-            .reset_garbage(&self.options.throttle_manifest, e_tag)
+            .reset_garbage(&self.options.throttle_manifest, &marked)
             .await
     }
 
@@ -1248,9 +1276,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                             Error::GarbageCollection("non-empty garbage without ETag".into())
                         })?;
                         tracing::info!(name: "gc_replan", "recomputing stale GC plan");
-                        self.batch_manager
-                            .reset_garbage(&self.options.throttle_manifest, &tag)
-                            .await?;
+                        self.reset_unpublished_plan(garbage, &tag).await?;
                         continue;
                     }
                 };
@@ -1283,16 +1309,25 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     }
 
     async fn pending_garbage(&self) -> Result<Option<(Garbage, ETag)>, Error> {
-        let Some((garbage, tag)) =
-            Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await?
-        else {
+        let options = &self.options.throttle_manifest;
+        let Some((stored, tag)) = Garbage::load_stored(options, &self.batch_manager).await? else {
             return Ok(None);
         };
+        let garbage = stored.plan;
         if garbage.is_empty() {
             return Ok(None);
         }
-        let tag =
+        let mut tag =
             tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
+        if stored.resetting.is_some() {
+            // Recover a cancelled reset by restoring the exact saved plan.
+            // Changing its ETag also fences the original resetter.
+            tag = self
+                .batch_manager
+                .write_garbage(options, Some(&tag), &garbage)
+                .await?
+                .ok_or_else(|| Error::CorruptGarbage("missing restored plan ETag".into()))?;
+        }
         Ok(Some((garbage, tag)))
     }
 
@@ -1444,18 +1479,19 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         Ok(())
     }
 
+    fn cursor_store(&self) -> CursorStore {
+        CursorStore::new(
+            CursorStoreOptions::default(),
+            Arc::new(self.batch_manager.storage().clone()),
+            self.batch_manager.prefix().to_owned(),
+            "garbage_collection_cutoff".to_string(),
+        )
+    }
+
     // NOTE(rescrv): Garbage collection cutoff is responsible for determining the crucial amount of
     // how much to garbage collect.  If there are no cursors, it must bail with an error.
     async fn garbage_collection_cutoff(&self) -> Result<LogPosition, Error> {
-        let storage = Arc::new(self.batch_manager.storage().clone());
-        let prefix = self.batch_manager.prefix().to_owned();
-        let cursors = CursorStore::new(
-            CursorStoreOptions::default(),
-            storage,
-            prefix,
-            "garbage_collection_cutoff".to_string(),
-        );
-        let mut collect_up_to = cursors.cutoff().await?;
+        let mut collect_up_to = self.cursor_store().cutoff().await?;
         // Also consider the intrinsic cursor stored in the manifest backend.
         if let Some(intrinsic) = self.manifest_manager.load_intrinsic_cursor().await? {
             if intrinsic <= collect_up_to.unwrap_or(intrinsic) {

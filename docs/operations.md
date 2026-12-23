@@ -593,6 +593,18 @@ its contents have changed, cleanup stops with `CorruptGarbage`. Preserve
 the plan for investigation. The collector clears the plan only if its ETag
 still matches, so delayed cleanup cannot erase a successor's plan.
 
+When replacing a stale plan, the collector marks `gc/GARBAGE` for reset
+and keeps its deletion list intact. It checks the registry reservation and
+the current manifest before clearing the plan. A publisher checks the plan
+again after reserving the range. If a reset was interrupted, the next
+collector can recover the saved list.
+
+If a stricter `keep_at_least` bound conflicts with a pending publication,
+replanning returns `Error::Backoff`. Wait for the manifest to change and
+retry. If the original collector stopped, a new append invalidates its
+reservation. Resume the original collection only if its bound is still
+acceptable. A stricter bound cannot undo a committed retirement.
+
 The manifest is trusted. Anyone who can replace both objects can also
 replace the digest. Restrict write access to the log prefix to trusted
 writers and collectors.
