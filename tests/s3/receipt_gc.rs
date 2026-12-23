@@ -30,6 +30,7 @@ enum At {
     BeforeSnapshotPut,
     BeforeManifest,
     BeforeRegistry,
+    PlanStored,
     BeforeReceiptUpdate,
     BeforeTicketHead,
     BeforeCreate,
@@ -150,6 +151,9 @@ impl ObjectStore for Gate {
             }
         }
         let result = result?;
+        if path.as_ref().ends_with("/gc/GARBAGE") {
+            self.pause(At::PlanStored).await;
+        }
         if path.as_ref().contains("/idempotency/") {
             self.pause(if create { At::Claimed } else { At::Updated })
                 .await;
@@ -755,6 +759,102 @@ async fn delayed_upload_cannot_resurrect_a_slot_retired_after_reopen() {
         Err(Error::NotFound { .. })
     ));
     assert_eq!(replay(&store, 3).await, [32]);
+}
+
+#[tokio::test]
+async fn replanning_cannot_lose_cleanup_during_manifest_publication() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeManifest,
+            writer.garbage_collect(&gc, Some(pos(6))),
+        )
+        .await;
+    let peer = open(&store, "peer").await;
+    let result = peer
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await;
+    assert!(matches!(result, Err(s3wal::Error::Backoff)), "{result:?}");
+    // The first collector commits, then crashes before any physical deletes.
+    gate.resume.notify_one();
+    drop(gate.hold(At::Published, pending).await);
+    drop(writer);
+    drop(peer);
+    let plan: s3wal::Garbage =
+        serde_json::from_slice(&store.get(&s3wal::Garbage::path(PREFIX)).await.unwrap()).unwrap();
+    assert!(!plan.snapshots_to_drop.is_empty());
+    for path in plan.prefixed_paths_to_delete(PREFIX) {
+        store.get(&path).await.unwrap();
+    }
+    let resumed = open(&store, "resumed").await;
+    resumed.garbage_collect(&gc, Some(pos(3))).await.unwrap();
+    assert_eq!(replay(&store, 6).await, [6, 7, 8]);
+    for path in plan.prefixed_paths_to_delete(PREFIX) {
+        assert!(
+            matches!(
+                store.get(&path).await,
+                Err(s3wal::StorageError::NotFound { .. })
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delayed_reservation_cannot_publish_a_replaced_plan() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    let pending = gate
+        .hold(
+            At::BeforeRegistry,
+            writer.garbage_collect(&gc, Some(pos(6))),
+        )
+        .await;
+    let peer = open(&store, "peer").await;
+    assert!(peer
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await
+        .unwrap());
+    gate.resume.notify_one();
+    assert!(matches!(
+        pending.await,
+        Err(s3wal::Error::LogContentionFailure)
+    ));
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4, 5, 6, 7, 8]);
+    peer.garbage_collect(&gc, Some(pos(3))).await.unwrap();
+    assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
+}
+
+#[tokio::test]
+async fn cancelled_plan_reset_keeps_the_deletion_list_recoverable() {
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 8).await;
+    let gc = s3wal::GarbageCollectionOptions::default();
+    assert!(writer
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
+        .await
+        .unwrap());
+    let peer = open(&store, "peer").await;
+    drop(
+        gate.hold(
+            At::PlanStored,
+            peer.garbage_collect_phase1_compute_garbage(&gc, Some(pos(3))),
+        )
+        .await,
+    );
+    drop(peer);
+    drop(writer);
+    let resumed = open(&store, "resumed").await;
+    resumed.garbage_collect(&gc, Some(pos(6))).await.unwrap();
+    assert_eq!(replay(&store, 6).await, [6, 7, 8]);
+    let retired = prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    assert!(matches!(
+        store.get(&retired).await,
+        Err(s3wal::StorageError::NotFound { .. })
+    ));
 }
 
 #[tokio::test]

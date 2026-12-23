@@ -326,6 +326,15 @@ async fn sweep_after_interrupted_gc_while_writer_appends() {
     let collector = s3wal::GarbageCollector::open(Default::default(), fragments, manifests)
         .await
         .unwrap();
+    // A manual reset must not discard the snapshot deletes still owed
+    // by this committed plan, even when a sweep can remove the fragments.
+    let path = s3wal::Garbage::path(PREFIX);
+    let before = storage.get(&path).await.unwrap();
+    assert!(matches!(
+        collector.garbage_collect_phase0_reset_garbage(&gc).await,
+        Err(Error::Backoff)
+    ));
+    assert_eq!(storage.get(&path).await.unwrap(), before);
     let appender = open(&storage, "live").await;
     let (removed, appended) = tokio::join!(
         collector.cleanup_retired_fragments(),

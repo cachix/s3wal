@@ -74,6 +74,51 @@ pub struct Garbage {
     pub first_to_keep: LogPosition,
 }
 
+// A reset keeps the complete deletion list until we can prove no
+// publisher still needs it. The unique marker prevents a delayed reset
+// from clearing a subsequent reset of the same plan on content-based ETags.
+// It is coordination metadata and is excluded from the manifest digest.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoredGarbage {
+    #[serde(flatten)]
+    pub(crate) plan: Garbage,
+    pub(crate) resetting: Option<String>,
+}
+
+impl StoredGarbage {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| Error::CorruptGarbage(format!("could not decode JSON garbage: {e:?}")))
+    }
+
+    pub(crate) async fn begin_reset(
+        plan: Garbage,
+        tag: &ETag,
+        storage: &crate::Storage,
+        prefix: &str,
+    ) -> Result<(Garbage, ETag), Error> {
+        let marked = Self {
+            plan,
+            resetting: Some(uuid::Uuid::new_v4().to_string()),
+        };
+        let bytes = serde_json::to_vec(&marked)
+            .map_err(|e| Error::CorruptGarbage(format!("could not encode reset: {e}")))?;
+        match storage
+            .put_bytes(&Garbage::path(prefix), bytes, tag.update().into())
+            .await
+        {
+            Ok(Some(tag)) => Ok((marked.plan, tag)),
+            Ok(None) => Err(Error::CorruptGarbage("missing reset ETag".into())),
+            Err(
+                StorageError::Precondition { .. }
+                | StorageError::NotFound { .. }
+                | StorageError::AlreadyExists { .. },
+            ) => Err(Error::LogContentionFailure),
+            Err(e) => Err(Arc::new(e).into()),
+        }
+    }
+}
+
 impl Garbage {
     pub fn empty() -> Self {
         Garbage {
@@ -197,14 +242,21 @@ impl Garbage {
         options: &ThrottleOptions,
         fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
     ) -> Result<Option<(Garbage, Option<ETag>)>, Error> {
+        Ok(Self::load_stored(options, fragment_publisher)
+            .await?
+            .map(|(stored, tag)| (stored.plan, tag)))
+    }
+
+    pub(crate) async fn load_stored<FP: FragmentPointer>(
+        options: &ThrottleOptions,
+        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+    ) -> Result<Option<(StoredGarbage, Option<ETag>)>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retries = 0;
         loop {
             match fragment_publisher.read_json_file(GARBAGE_PATH).await {
                 Ok((ref garbage, e_tag)) => {
-                    let garbage: Garbage = serde_json::from_slice(garbage).map_err(|e| {
-                        Error::CorruptGarbage(format!("could not decode JSON garbage: {e:?}"))
-                    })?;
+                    let garbage = StoredGarbage::decode(garbage)?;
                     return Ok(Some((garbage, e_tag)));
                 }
                 Err(err) => {
@@ -609,7 +661,9 @@ impl<
         self.log.cleanup_retired_fragments().await
     }
 
-    /// Perform phase 0 of garbage collection: reset any pending gc/GARBAGE state to empty.
+    /// Discard an unpublished plan. Returns [`Error::Backoff`] if a
+    /// collector can still publish it or cleanup has already been authorized.
+    /// Resume collection to finish a committed deletion list.
     pub async fn garbage_collect_phase0_reset_garbage(
         &self,
         options: &GarbageCollectionOptions,

@@ -295,6 +295,10 @@ impl CursorStore {
         Ok(self.read().await?.0.cutoff())
     }
 
+    pub(crate) async fn reserved_manifest(&self) -> Result<Option<ETag>, Error> {
+        Ok(self.read().await?.0.reservation.map(|r| r.manifest))
+    }
+
     pub(crate) async fn reserve(
         &self,
         manifest: &ETag,

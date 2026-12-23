@@ -518,6 +518,19 @@ impl ManifestManager {
             self.cursor_store()
                 .reserve(witness, next.oldest_timestamp())
                 .await?;
+            // A replanner marks the plan before checking our reservation.
+            // Check the plan after reserving, including on an archive rebase.
+            let bytes = self
+                .storage
+                .get(&Garbage::path(&self.prefix))
+                .await
+                .map_err(Arc::new)?;
+            let stored = crate::gc::StoredGarbage::decode(&bytes)?;
+            if stored.resetting.is_some()
+                || next.gc_plan_digest.as_deref() != Some(stored.plan.digest()?.as_str())
+            {
+                return Err(Error::LogContentionFailure);
+            }
         }
         self.install(Some(witness), next).await
     }
