@@ -361,6 +361,36 @@ async fn stale_batch_retires_only_archived_rows_on_a_shared_page() {
 }
 
 #[tokio::test]
+async fn wide_retry_rechecks_compaction_after_the_first_manifest_read() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let (gate, store) = measured(disk);
+    let writer = open(&store, "writer").await;
+    let entries: Vec<_> = (0..)
+        .map(|n| n.to_string())
+        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
+        .take(32)
+        .map(|key| (key, vec![23]))
+        .collect();
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    let stale = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::BeforeClaim, stale.append_keyed(entries))
+        .await;
+    assert_eq!(writer.compact_receipts().await.unwrap(), 32);
+    counts.claim_puts.store(0, Ordering::Relaxed);
+    counts.claim_gets.store(0, Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), positions);
+    // The paused create loses. One read, one claim and one retirement
+    // suffice even though compaction raced the pre-claim lookup.
+    assert_eq!(counts.claim_gets.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.claim_puts.load(Ordering::Relaxed), 3);
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+    assert_eq!(replay(&store, 1).await, [23; 32]);
+}
+
+#[tokio::test]
 async fn compaction_refills_reads_while_a_receipt_is_slow() {
     let (gate, store) = network();
     let writer = open(&store, "compact").await;

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{hash, hot, Member, Publication, Receipt, Row, Turn};
 
-use crate::{Error, LogPosition, ManifestManager, Profile, S3LogWriter};
+use crate::{Error, LogPosition, ManifestManager, ManifestManagerFactory, Profile, S3LogWriter};
 
 // Bound concurrent requests regardless of the number of records.
 const RECEIPT_CONCURRENCY: usize = 16;
@@ -46,6 +46,22 @@ struct Claim {
     key: Candidate,
     receipt: Row,
     tag: Arc<hot::Page>,
+}
+
+// Touch each immutable page at most once per pass. Restore input order
+// before assigning slots to the keys still missing from the archive.
+async fn resolve_archived(
+    writer: &S3LogWriter,
+    keys: &mut Vec<Candidate>,
+    positions: &mut [Option<LogPosition>],
+) -> Result<(), Error> {
+    keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
+    for key in keys.iter() {
+        positions[key.input] = writer.archived(&key.key_hash, &key.payload).await?;
+    }
+    keys.retain(|key| positions[key.input].is_none());
+    keys.sort_unstable_by_key(|key| key.input);
+    Ok(())
 }
 
 fn groups(keys: &[Candidate]) -> Vec<Vec<usize>> {
@@ -266,16 +282,9 @@ impl S3LogWriter {
             });
         }
         let mut positions = vec![None; entries.len()];
-        let checked = self.receipt_index().await?;
+        let mut checked = self.receipt_index().await?;
         if checked.is_some() {
-            // Touch each immutable page at most once per batch. Restore
-            // input order before assigning any new positions.
-            keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
-            for key in &keys {
-                positions[key.input] = self.archived(&key.key_hash, &key.payload).await?;
-            }
-            keys.retain(|key| positions[key.input].is_none());
-            keys.sort_unstable_by_key(|key| key.input);
+            resolve_archived(self, &mut keys, &mut positions).await?;
         }
         let (recent, mut candidates): (Vec<_>, Vec<_>) = {
             let mut hints = self.hints();
@@ -298,7 +307,7 @@ impl S3LogWriter {
         // parallel with the tail GET and the final admission check.
         let prepared = if candidates.len() <= RECEIPT_CONCURRENCY {
             turn.join_with(self, 0, || async {
-                tokio::try_join!(self.claim_manager(), completed(self, &candidates))
+                tokio::try_join!(factory.open_publisher(), completed(self, &candidates))
             })
             .await
         } else {
@@ -306,7 +315,7 @@ impl S3LogWriter {
             None
         };
         let started = std::time::Instant::now();
-        let mut manager = if let Some(read) = prepared {
+        let (mut manager, fresh) = if let Some(read) = prepared {
             let (manager, completed) = read?;
             for (key, at) in candidates.iter().zip(completed) {
                 positions[key.input] = at;
@@ -315,14 +324,28 @@ impl S3LogWriter {
             if candidates.is_empty() {
                 return Ok(positions.into_iter().collect());
             }
-            manager
+            (manager, true)
         } else {
             self.admit_claim().await;
-            self.claim_manager().await?
+            // A wide retry can otherwise rewrite every page just to remove
+            // the same rows again. Keep the cached tail for small batches.
+            if candidates.len() > RECEIPT_CONCURRENCY {
+                (factory.open_publisher().await?, true)
+            } else {
+                self.claim_manager().await?
+            }
         };
+        let manifest = manager.latest().manifest;
+        if fresh && manifest.receipt_archive != checked {
+            checked = manifest.receipt_archive.clone();
+            self.observe_generation(checked.clone());
+            resolve_archived(self, &mut candidates, &mut positions).await?;
+            if candidates.is_empty() {
+                return Ok(positions.into_iter().collect());
+            }
+        }
         let mut stale = false;
-        let mut group =
-            Receipt::pending(String::new(), &manager.latest().manifest, candidates.len())?;
+        let mut group = Receipt::pending(String::new(), &manifest, candidates.len())?;
         let mut claims = Vec::with_capacity(candidates.len());
         let proposed: Vec<_> = candidates
             .iter()
@@ -472,7 +495,7 @@ impl S3LogWriter {
     ) -> Result<Option<(ManifestManager, Receipt)>, Error> {
         let latest = match conflict {
             Some(view) => view,
-            None => self.claim_manager().await?.latest(),
+            None => self.new_manifest_publisher.open_publisher().await?.latest(),
         };
         if group.position < latest.manifest.oldest_timestamp()
             || group.position >= latest.manifest.next_write_timestamp()
@@ -496,7 +519,10 @@ impl S3LogWriter {
         drop(slot);
         // Verify the immutable winner before joining the queue. Peers
         // can read it concurrently without holding up later publishers.
-        let current = match turn.join_with(self, 1, || self.claim_manager()).await {
+        let current = match turn
+            .join_with(self, 1, || self.new_manifest_publisher.open_publisher())
+            .await
+        {
             Some(read) => read?.latest(),
             None => current,
         };

@@ -20,8 +20,54 @@ async fn fresh_batch_manifest_requests() {
         let gets = counts.manifest_gets.load(Relaxed);
         eprintln!("fresh keys={width} manifest_gets={gets} us={elapsed}");
         assert_eq!(positions.len(), width);
-        assert_eq!(gets, 1);
+        assert_eq!(gets, if width > 16 { 2 } else { 1 });
     }
+}
+
+#[tokio::test]
+async fn multi_writer_uses_its_tail_read_before_claiming_archived_keys() {
+    let (disk, counts) = metered(support::store());
+    let client = |name| s3wal::open_with_profile(disk.clone(), "retry", name, Profile::MultiWriter);
+    let solo = client("solo").await.unwrap();
+    let batch = client("batch").await.unwrap();
+    let conflict = client("conflict").await.unwrap();
+    let writer = client("writer").await.unwrap();
+    let entries = vec![("a", vec![1]), ("b", vec![2])];
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    assert_eq!(writer.compact_receipts().await.unwrap(), 2);
+    counts.claim_puts.store(0, Relaxed);
+    counts.manifest_gets.store(0, Relaxed);
+    assert_eq!(solo.append_once("a", vec![1]).await.unwrap(), positions[0]);
+    assert_eq!(batch.append_keyed(entries).await.unwrap(), positions);
+    assert!(matches!(
+        conflict.append_once("a", vec![9]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(counts.manifest_gets.load(Relaxed), 3);
+    assert_eq!(counts.claim_puts.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn wide_batch_filters_archived_keys_before_assigning_new_positions() {
+    let (disk, counts) = metered(support::store());
+    let writer = s3wal::open(disk.clone(), "mixed").await.unwrap();
+    let stale = s3wal::open(disk.clone(), "mixed").await.unwrap();
+    let mut entries: Vec<_> = (0..17).map(|i| (i.to_string(), vec![i])).collect();
+    let mut positions = writer.append_keyed(entries.clone()).await.unwrap();
+    assert_eq!(writer.compact_receipts().await.unwrap(), 17);
+    entries.insert(1, ("x".into(), vec![51]));
+    entries.insert(4, ("y".into(), vec![52]));
+    entries.push(entries[0].clone());
+    positions.insert(1, LogPosition::from_offset(18));
+    positions.insert(4, LogPosition::from_offset(19));
+    positions.push(positions[0]);
+    counts.fragment_gets.store(0, Relaxed);
+    assert_eq!(stale.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(counts.fragment_gets.load(Relaxed), 0);
+    assert_eq!(
+        crate::receipts::live_receipts(&Storage::new(disk), "mixed").await,
+        2
+    );
 }
 
 #[tokio::test]
@@ -61,8 +107,8 @@ async fn archived_batch_retry_cost_scales_with_claim_pages() {
             let manifest_gets = counts.manifest_gets.load(Relaxed);
             eprintln!("retry client={name} pages={pages} puts={puts} gets={gets} bytes={bytes} us={elapsed} manifest_gets={manifest_gets}");
             assert_eq!(result, positions);
-            let budget = if name == "stale" { pages } else { 0 };
-            assert!(gets <= budget && puts <= 3 * budget);
+            assert_eq!((gets, puts, bytes), (0, 0, 0));
+            assert_eq!(manifest_gets, usize::from(name == "stale"));
             assert_eq!(crate::receipts::live_receipts(&store, "retry").await, 0);
         }
     }

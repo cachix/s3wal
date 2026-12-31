@@ -238,7 +238,7 @@ impl S3LogWriter {
         let key_hash = hash(key.as_bytes());
 
         let payload = payload_hash(&records)?;
-        let checked = self.receipt_index().await?;
+        let mut checked = self.receipt_index().await?;
         if let Some(position) = self.archived(&key_hash, &payload).await? {
             return Ok(position);
         }
@@ -253,14 +253,45 @@ impl S3LogWriter {
         let mut moves = 0;
         let mut missing = Error::InvalidReceipt;
         if !read_first {
-            match self
-                .try_claim(&key_hash, &payload, records.len(), turn)
-                .await
-            {
+            let read = || async {
+                self.admit_claim().await;
+                self.claim_manager().await
+            };
+            let manager = match turn.join_with(self, 0, read).await {
+                Some(prepared) => prepared,
+                None => read().await,
+            };
+            let pending = match manager {
+                Ok((manager, fresh)) => {
+                    let manifest = manager.latest().manifest;
+                    if fresh && manifest.receipt_archive != checked {
+                        checked = manifest.receipt_archive.clone();
+                        self.observe_generation(checked.clone());
+                        if let Some(at) = self.archived(&key_hash, &payload).await? {
+                            return Ok(at);
+                        }
+                    }
+                    Receipt::pending(payload.clone(), &manifest, records.len())
+                        .map(|r| (manager, r))
+                }
+                Err(err) => Err(err),
+            };
+            match pending {
                 // A completed key remains readable even at the end of the log.
                 Err(Error::LogFull) => missing = Error::LogFull,
                 result => {
-                    let (mut manager, receipt, page) = result?;
+                    let (mut manager, receipt) = result?;
+                    let page = self
+                        .keyed()
+                        .hot
+                        .claim(
+                            storage,
+                            &factory.prefix,
+                            &[(&key_hash, &Row::Pending(receipt.clone()))],
+                        )
+                        .await?
+                        .pop()
+                        .ok_or(Error::InvalidReceipt)?;
                     if matches!(&page.body.rows[&key_hash],Row::Pending(row) if row == &receipt) {
                         self.refresh_claim(&mut manager).await?;
                         claim = Some((manager, receipt, page));
@@ -441,7 +472,8 @@ impl S3LogWriter {
         }
     }
 
-    async fn claim_manager(&self) -> Result<ManifestManager, Error> {
+    // Only a fresh tail can advance the archive before claiming keys.
+    async fn claim_manager(&self) -> Result<(ManifestManager, bool), Error> {
         let factory = &self.new_manifest_publisher;
         let writer = self.inner.lock().unwrap().writer.clone();
         // Independent producers routinely advance one another's tails.
@@ -451,40 +483,9 @@ impl S3LogWriter {
             .filter(|_| self.options.profile != crate::Profile::MultiWriter)
             .and_then(|writer| writer.manifest_manager.fork_for_append());
         match cached {
-            Some(manager) => Ok(manager),
-            None => factory.open_publisher().await,
+            Some(manager) => Ok((manager, false)),
+            None => Ok((factory.open_publisher().await?, true)),
         }
-    }
-
-    async fn try_claim(
-        &self,
-        key: &str,
-        payload: &str,
-        count: usize,
-        turn: &mut Turn,
-    ) -> Result<(ManifestManager, Receipt, Arc<hot::Page>), Error> {
-        let factory = &self.new_manifest_publisher;
-        let read = || async {
-            self.admit_claim().await;
-            self.claim_manager().await
-        };
-        let manager = match turn.join_with(self, 0, read).await {
-            Some(prepared) => prepared?,
-            None => read().await?,
-        };
-        let receipt = Receipt::pending(payload.to_owned(), &manager.latest().manifest, count)?;
-        let tag = self
-            .keyed()
-            .hot
-            .claim(
-                &factory.storage,
-                &factory.prefix,
-                &[(key, &Row::Pending(receipt.clone()))],
-            )
-            .await?
-            .pop()
-            .unwrap();
-        Ok((manager, receipt, tag))
     }
 
     fn remember_key(&self, hash: String) {
