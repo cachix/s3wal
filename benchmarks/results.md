@@ -5,6 +5,74 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Shared receipt pages
+
+A 2,048-key append followed by one compaction took **264 HTTP requests**
+with shared pages, down from **6,157** with individual objects (95.7%
+fewer). For a single 16-key batch the saving was one request. The
+[raw counts, bytes and timings](receipt-pages.csv) compare the previous
+unreleased v3 layout with v4. The older keyed benchmarks starting at
+[writer handoff](#writer-handoff) predate shared pages.
+
+| Batches × keys | Append PUTs v3 / v4 | Compaction requests v3 / v4 | Total requests v3 / v4 | Bytes before compaction v3 / v4 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 16 | 34 / 26 | 22 / 29 | 57 / 56 | 3,725 / 2,963 |
+| 32 × 16 | 1,088 / 972 | 518 / 133 | 1,638 / 1,137 | 120,055 / 86,228 |
+| 1 × 512 | 1,026 / 130 | 518 / 133 | 1,545 / 264 | 119,690 / 86,228 |
+| 1 × 2,048 | 4,098 / 130 | 2,058 / 133 | 6,157 / 264 | 480,107 / 340,717 |
+
+Both writers issued one additional manifest GET per batch. With v4
+the two larger batches each touched 64 claim pages. The writer claimed
+and completed each page once. The fragment and manifest each took
+one more PUT. The compactor read those 64 pages and replaced them
+after publication. It issued no deletes on these fresh logs.
+
+The page writes have a cost. With 16 keys the compactor made seven
+more requests. Empty pages persist and later scans read them. At
+2,048 keys v4 retained 66 objects totaling 154,352 bytes after
+compaction. The two immutable archive objects used 152,432 bytes in
+both layouts. The remaining 1,920 bytes were 64 empty pages. Larger
+bursts can create permanent overflow pages. Concurrent writers can
+also conflict on a shared page even when their keys differ.
+
+The [workload](README.md#shared-receipt-pages) ran once per layout on
+disk-backed loopback RustFS 1.0.6 in an unoptimized build. One producer
+waited for each acknowledgement. The batches, payloads and schedule
+were synthetic, with no added network delay. Opening, listing the
+footprint and verifying retries were outside the request counts.
+Two earlier attempts to delete individual objects exceeded the default
+30-second timeout. Both measured runs used 120 seconds per request.
+Host load varied substantially between runs. The elapsed times in the
+CSV are observations from this machine and cannot establish a latency
+improvement.
+
+### Compaction after two large bursts
+
+The [end-to-end test](README.md#end-to-end-receipt-compaction) first
+appended and compacted two groups of 8,192 keys, then added 2,048 new
+keys. Each trial restored this state to a fresh prefix and measured only
+the final compaction. The two large groups forced some primary pages
+to seal. Each sealed page continues routing new keys to its children.
+
+| Children per sealed page | GET | LIST | Bulk delete | PUT | Total requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16, prototype | 781 | 1 | 1 | 651 | 1,434 |
+| 4, current | 256 | 1 | 1 | 205 | 463 |
+
+Using two digest bits per level kept the new keys on fewer pages and
+cut compaction requests by **67.7%**. The tradeoff is that sustained
+growth can take more levels to reach a key. The 463 requests still
+exceed the 133 for first-time compaction of 2,048 keys on a fresh log.
+Here the compactor also reads the existing archive and deletes its
+superseded root.
+
+All [three trials per layout](receipt-overflow.csv) returned identical
+request counts within each layout. The runs used unoptimized builds,
+disk-backed loopback RustFS 1.0.6 and zero simulated delay. The prototype
+ran first. Concurrent host activity varied, so use the counts for the
+comparison. Each trial checked all 2,048 new positions and retried keys
+after reopening.
+
 ## Writer handoff
 
 The tags `bench/writer-before-handoff` and `bench/writer-handoff` preserve
@@ -222,12 +290,13 @@ done
 bash benchmarks/rustfs.sh --idempotency
 ```
 
-**Current request budget.** Online compaction adds a conditional
-manifest GET after each successful group of new claims. With a warm
-latency writer and no conflicts or archive misses, a fresh key now takes
-five requests. A batch of 16 fresh independent keys takes 35. A warm
-retry of a recent individual receipt still takes one GET. The historical
-comparisons below predate that generation check.
+With a warm latency writer, an up-to-date cache and no contention, a
+fresh key takes five requests. Fresh independent keys sharing one
+fragment take two PUTs per page plus three requests for the fragment
+and manifest. The [shared page test](#shared-receipt-pages) measured
+27 requests for 16 keys covering 12 pages. A warm retry of a recent
+key before compaction takes one GET. The historical comparisons below
+predate the archive generation check and shared pages.
 
 In the earlier optimization, a writer went from six requests to four.
 It skips the initial receipt and manifest reads. All four conditional
@@ -261,10 +330,10 @@ See [retry semantics](../docs/operations.md#retry-a-write-safely).
 
 ### Batching keyed writes
 
-In this earlier test with 16 fresh 1 KiB records, 16 sequential `append_once` calls took 64
-requests. A shared key brings that down to **4**. Keeping independent
-keys takes **34** on the uncontended path. Both batch methods normally
-write one fragment. Independent keys still need two receipt PUTs each.
+This earlier test used 16 fresh 1 KiB records and one receipt object per
+key. Sequential `append_once` calls took 64 requests. A shared key took
+**4** and independent keys took **34** on the uncontended path. Both
+batch methods normally wrote one fragment.
 
 | Method | Records/call | p50 ms/call | p95 ms/call | Records/s | HTTP/call | HTTP/record |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1561,6 +1630,38 @@ oversized fragments and copies spanning multiple pages.
 
 ## Incremental receipt archive
 
+**Format note.** The receipt measurements below predate the v3
+manifest. Historical comparisons include JSON, mixed directories and
+text routing links. The [current benchmark](README.md#cold-receipt-lookups)
+uses packed pages and binary links for every layout. For the
+[17-receipt fixture](../tests/fixtures/README.md#frozen-receipt-archives),
+the directory shrank from 234 to 115 bytes. The 1,262-byte page stayed
+unchanged. This is a size comparison only.
+
+### Packed directories at scale
+
+The [ordered insertion benchmark](README.md#incremental-receipt-archive)
+reached ten million keys with four objects on a lookup path, down from
+five. A single insertion into the first full leaf replaced four objects
+and wrote five. Both builds kept peak process RSS under 17 MiB.
+
+| Keys | Layout | Depth | Cumulative elapsed s | Peak RSS KiB | 1,000 absent lookups ms | 100 historical lookups ms | Objects replaced / written |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | Previous | 3 | 0.73 | 14,016 | 6.7 | 14.2 | 3 / 4 |
+| 100,000 | Current | 3 | 0.41 | 14,396 | 5.4 | 11.7 | 3 / 4 |
+| 1,000,000 | Previous | 4 | 5.33 | 16,448 | 13.0 | 77.2 | 4 / 5 |
+| 1,000,000 | Current | 3 | 3.98 | 14,752 | 12.5 | 59.2 | 3 / 4 |
+| 10,000,000 | Previous | 5 | 41.85 | 16,192 | 50.2 | 75.3 | 5 / 6 |
+| 10,000,000 | Current | 4 | 47.55 | 15,944 | 64.2 | 57.6 | 4 / 5 |
+
+Each release build ran once on tmpfs with shared host load. The runs
+partly overlapped. Absent lookups took longer at ten million keys even
+with a shallower tree. These probes reuse one cache across keys and
+include no network latency. See [cold receipt lookups](#cold-receipt-lookups)
+for a fresh cache per key.
+
+### Earlier JSON tree
+
 For a single insertion at ten million keys, the merge replaced five
 objects and wrote six, including a split leaf. Peak process memory
 stayed under 21 MiB. The benchmark checks each sampled position and
@@ -1572,21 +1673,945 @@ verifies the number of obsolete nodes equals the tree depth.
 | 1,000,000 | 4 | 20.35 | 20,480 | 237 | 2,256 | 4 / 5 |
 | 10,000,000 | 5 | 219.36 | 21,168 | 1,254 | 3,039 | 5 / 6 |
 
-One [debug build run](README.md#incremental-receipt-archive) used a
-local filesystem and ordered synthetic digests in chunks of up to
+One [debug build run](README.md#incremental-receipt-archive) with JSON
+pages used a local filesystem and ordered synthetic digests in chunks of up to
 8,192. Elapsed time includes checks at earlier sizes. Absent probes
 start with an empty writer cache. Historical probes then sample evenly
-spaced keys using the same cache. The insertion falls in the first
-full leaf. Randomly distributed groups may touch many more pages.
+spaced keys using the same cache. The insertion targets the first
+full leaf directly to isolate the underlying tree. Normal compaction
+can now [buffer distributed updates](#distributed-receipt-updates).
 RSS is the Linux process high-water mark. This isolates archive work
 and excludes network latency, persisted individual receipts, manifest
 publication and retirement. Use the RustFS test for those costs.
 
+## Cold receipt lookups
+
+### XOR filters for full run pages
+
+With seven full runs over a million-key base, smaller filters cut the
+root from **83,296 to 76,142 bytes** (8.6%). All 14 pages could use
+XOR filters. Their filter bytes fell from 78,848 to 71,694. A page
+that cannot build a complete XOR filter keeps its Bloom filter.
+
+The [lookup benchmark](README.md#cold-receipt-lookups) also checked
+100,000 absent keys against the same seven runs. Of 699,911 probes
+within page bounds, Bloom filters admitted 3,614 (0.516%) and XOR
+filters admitted 2,681 (0.383%). That is 25.8% fewer false positives
+for the runs. This larger sample tested filters without fetching pages.
+
+| Key | Bloom GETs | XOR GETs | Bloom KiB | XOR KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Absent | 2.039 | 2.031 | 149.03 | 139.76 |
+| Historical | 3.039 | 3.027 | 440.08 | 429.67 |
+| Recent | 2.020 | 2.000 | 379.07 | 366.38 |
+
+The table gives mean GETs and response body sizes for 256 cold
+lookups per case. The [raw observations](receipt-filters.csv) compare
+`bloom` and `buffered` with identical base directories. Cold misses
+transferred 6.2% fewer bytes. Their p95 rose from 34.46 to 35.78 ms.
+The shared host was busy and latency varied. Across all nine layouts
+the 6,400 immediate retries used zero GETs. HTTP GET counts matched
+logical reads and a second run in memory. The release build used the
+allocation counter and loopback RustFS 1.0.6 on tmpfs with 5 ms
+injected per request.
+
+### Binary routing links
+
+Storing each upper bound and child digest as 64 raw bytes cut the
+million-key root from **4,840 to 2,054 bytes**. With seven runs of
+8,192 new keys, the root shrank from 85,784 to 83,298 bytes (2.9%).
+The Bloom filters in that experiment alone took 78,848 bytes.
+
+| Runs | Key | Mean GETs | Hex links KiB | Binary links KiB | Hex links p95 ms | Binary links p95 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Absent | 2.000 | 61.00 | 58.28 | 33.71 | 34.20 |
+| 0 | Historical | 3.000 | 352.05 | 349.33 | 50.40 | 47.42 |
+| 7 | Absent | 2.039 | 151.46 | 149.03 | 36.94 | 37.00 |
+| 7 | Historical | 3.039 | 442.51 | 440.08 | 49.82 | 45.33 |
+| 7 | Recent | 2.020 | 381.50 | 379.07 | 33.25 | 32.23 |
+
+The [lookup benchmark](README.md#cold-receipt-lookups) compared roots
+with identical descendants. The zero-run control used JSON routing
+links. The seven-run control used hex strings inside MessagePack.
+Each pair read the same number of objects. The table shows mean
+response body sizes per lookup. A smaller root saved 1.6% of bytes
+on seven-run misses, with little change in the observed p95.
+
+The [raw results](receipt-routes.csv) cover 256 keys per case across
+eight layouts. All 5,632 immediate retries used zero GETs. Logical
+and HTTP counts matched, as did a separate in-memory run. This release
+build included the allocation counter and ran against loopback RustFS
+1.0.6 on tmpfs with 5 ms injected per lookup request. The host was
+busy, so treat the timings as observations from one run.
+
+### Smaller directories above the leaves
+
+On a million-key base with seven runs of 8,192 new keys, a cold miss
+read **15.5% fewer bytes**. Historical hits read 5.9% fewer bytes.
+Recent hits went straight from the root to a run page and paid for a
+larger root, reading 0.6% more. GET counts matched in all three cases.
+
+| Key | Packed layout | Mean GETs | Mean KiB read | p50 ms | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Absent | Previous | 2.039 | 179.3 | 14.39 | 19.46 |
+| Absent | Current | 2.039 | 151.5 | 14.20 | 20.64 |
+| Historical | Previous | 3.039 | 470.4 | 23.93 | 41.31 |
+| Historical | Current | 3.039 | 442.5 | 23.47 | 36.86 |
+| Recent | Previous | 2.020 | 379.4 | 15.71 | 25.14 |
+| Recent | Current | 2.020 | 381.5 | 15.89 | 25.30 |
+
+The previous layout (`uniform`) grouped 16 leaf filters per directory.
+The current layout (`buffered`) groups eight below the root. The root
+grew from 83,626 to 85,783 bytes to route to 31 directories instead of
+16. The smaller directory read saved about 30 KiB before accounting
+for the larger root. Wider routing directories also kept the direct
+update control at one level above the leaf directories after splits.
+
+The [release benchmark](README.md#cold-receipt-lookups) rotated six
+layouts on loopback RustFS 1.0.6 on tmpfs with 5 ms added per lookup
+request. Each case used 256 synthetic keys with a known root digest
+and empty caches. The test excluded writer opening, live receipts,
+manifest refresh and publication. All 4,352 immediate retries in the
+[raw results](receipt-fanout.csv) used zero GETs. Logical, HTTP and
+independent in-memory GET counts matched across all 34 rows.
+The p95 for misses rose by 1.18 ms in this run. Host load
+varied, so these timings do not establish a latency improvement.
+See the [cost of maintaining the smaller directories](#distributed-receipt-updates).
+
+### Packing JSON pages and filters
+
+Packing the filters and receipt pages reduced the seven-run root from
+101,932 to 83,627 bytes (18.0%). For the same 1,057,344 keys, cold
+lookups read **25.7% fewer bytes on misses, 44.7% fewer on historical
+hits and 48.0% fewer on recent hits**. GET counts changed little.
+
+| Key | Seven-run archive | Mean GETs | Mean KiB read | p50 ms | p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Absent | JSON | 2.059 | 241.3 | 29.61 | 75.62 |
+| Absent | Mixed | 2.043 | 201.0 | 27.54 | 56.22 |
+| Absent | Compact | 2.039 | 179.3 | 27.23 | 57.82 |
+| Historical | JSON | 3.051 | 850.0 | 82.90 | 147.01 |
+| Historical | Mixed | 3.039 | 812.1 | 76.67 | 151.27 |
+| Historical | Compact | 3.039 | 470.4 | 47.29 | 88.52 |
+| Recent | JSON | 2.016 | 729.3 | 52.63 | 95.80 |
+| Recent | Mixed | 2.020 | 379.4 | 28.17 | 53.42 |
+| Recent | Compact | 2.020 | 379.4 | 26.56 | 49.45 |
+
+The mixed archive retained the original million-key JSON tree and
+added seven compact runs of 8,192 keys. Recent hits saw the full byte
+savings immediately. Historical hits still fetched JSON leaves and
+saved only 4.5% until those pages were rewritten.
+
+The [raw results](receipt-packed.csv) include two controls. The original
+compact tree (`seed`) read 88.7 KiB per miss. Adding all 57,344 keys
+directly to that tree (`direct`) split leaves and added a level.
+A historical hit then averaged 203.5 KiB over 4 GETs. Buffering those
+keys in runs (`buffered`) saved about one GET per historical hit at
+the cost of reading 266.9 KiB more.
+
+The [optimized benchmark](README.md#cold-receipt-lookups) rotated layout
+order across 256 keys per case. Each cold lookup started with empty
+writer caches and a known root digest. All 3,584 immediate retries
+used the cache without a GET. HTTP and logical GET counts matched.
+The test reused connections to loopback RustFS 1.0.6 on tmpfs with
+5 ms added per lookup request. It excluded log opening, manifest
+refresh, live receipts and publication. Host contention was high,
+so use the request and byte counts for comparisons across runs.
+
+### Earlier JSON comparison
+
+Seven runs reduced GETs for recent receipts from 4.00 to 2.02 per
+lookup. Every cold case transferred more bytes with runs. Historical
+hits read 850 KiB on average and had a higher p95. All 2,048 immediate
+repeats used the writer cache without another GET.
+
+| Key | Index | Mean GETs | Mean KiB read | p50 ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Absent | Original tree | 2.004 | 110.4 | 22.66 | 31.45 | 40.40 |
+| Absent | Direct update | 3.000 | 59.8 | 33.00 | 45.22 | 52.05 |
+| Absent | Seven runs | 2.059 | 241.3 | 24.78 | 55.58 | 82.41 |
+| Historical | Original tree | 3.000 | 721.5 | 60.01 | 91.69 | 115.10 |
+| Historical | Direct update | 4.000 | 384.4 | 56.43 | 82.06 | 109.62 |
+| Historical | Seven runs | 3.051 | 850.0 | 62.87 | 100.25 | 136.63 |
+| Recent | Direct update | 4.000 | 384.3 | 51.42 | 80.24 | 126.31 |
+| Recent | Seven runs | 2.016 | 729.3 | 43.54 | 79.69 | 139.16 |
+
+The [benchmark](README.md#cold-receipt-lookups) started with a million
+keys. A direct update added 57,344 keys in one pass. Splits made the
+tree one level deeper and its leaves smaller. The other index added
+the same keys in seven groups of 8,192 while retaining the original
+leaves. Compare those two layouts for the same key set.
+
+The original tree isolates the extra work of probing runs. Inline run
+filters and links grew its root from 2,553 to 101,935 bytes. Across
+256 absent keys the filters admitted 14 additional page GETs. Across
+256 historical hits they admitted 13. The larger root is read once per
+cold writer, so reusing a handle matters for short bursts of retries.
+
+The [raw results](receipt-lookups.csv) cover 256 keys per row with
+rotating lookup order. Every hit returned its expected position and
+every absent key missed. All 16 cold and warm GET totals matched an
+independent in-memory run. The optimized build used loopback RustFS 1.0.6
+on tmpfs with 5 ms injected per request. The test reused the HTTP pool
+and started each cold lookup with the root digest and empty caches.
+It excludes open, manifest refresh, live receipts and publication.
+Host contention makes the latency figures specific to this run.
+
+## End-to-end receipt compaction
+
+Median time to compact 2,048 completed receipts fell from **10.07 s to
+3.91 s** (61.2%). Throughput at the median rose from **203 to 523
+receipts/s**. Every trial issued 2,055 GETs, three LISTs, four delete
+requests and three other HTTP requests.
+
+| Phase | Previous median s | New median s |
+| --- | ---: | ---: |
+| List and load | 3.860 | 1.329 |
+| Publish | 0.164 | 0.117 |
+| Retire | 6.221 | 2.778 |
+| Whole call | 10.073 | 3.913 |
+
+The previous compactor waited for all 16 GETs in each batch and sent
+at most 1,000 keys to the store for deletion at a time. The new one
+refills a window of 32 GETs as reads finish. After publication it
+submits the whole group to the store, allowing the S3 client to
+overlap bulk requests. Retirement was still the largest phase by
+median time. Each median is independent, so the phase medians need
+not add to the whole-call median.
+
+The [end-to-end benchmark](README.md#end-to-end-receipt-compaction)
+restored a log with 16,384 archived keys and 2,048 new receipts per
+trial. Each compaction listed and loaded the individual receipts,
+published the archive and retired the old root and individual objects.
+After timing, it checked every new position, reopened the log, retried
+new and old keys and verified a payload conflict.
+
+The [raw results](receipt-end-to-end.csv) cover two runs of three
+trials per version, reversing the run order the second time. Release
+builds with the allocation counter used loopback RustFS 1.0.6 on tmpfs
+with 5 ms of simulated round-trip delay per request. The shared host
+was busy. Whole calls took 7.88 to 10.93 s before and 2.12 to 6.42 s
+after. The comparison covers one compactor and no concurrent writers.
+The speedup depends on the store's bulk delete implementation and
+how much request concurrency it can sustain.
+
+### CPU cost of duplicate checks
+
+The [in-memory profile](README.md#compaction-cpu-and-allocations)
+isolates the merge on a million-key base. When one key passes a
+page filter, the compactor now tests the other keys in the range
+against that filter before searching the page. It also validates and
+decodes lowercase hex digests in one pass. Both versions use the same
+filters and archive format.
+
+| Workload | Previous CPU ms | New CPU ms | Reduction | GETs in both |
+| --- | ---: | ---: | ---: | ---: |
+| Eight groups of 1,024, fresh cache | 126.36 | 74.67 | 40.9% | 283 |
+| Eight groups of 1,024, shared cache | 95.19 | 48.55 | 49.0% | 66 |
+| Eight groups of 8,192 and seven idle steps | 1,549.66 | 923.02 | 40.4% | 529 |
+
+The [trial totals](receipt-decode-profile.csv) cover two runs of
+three trials per version, reversing the run order the second time.
+The table gives median thread CPU times on the same logical CPU.
+Allocation counts and requested bytes changed by less than 0.01%.
+These timings exclude listing, loading and deleting individual
+receipts and publishing the manifest. A separate [cold lookup
+run](README.md#cold-receipt-lookups) in memory matched all 50
+previous GET counts across the nine layouts and verified every
+lookup result.
+
+## Appends during receipt compaction
+
+With the earlier one-object-per-key layout, the best balance here was
+**16 reads**. Compared with 32, pooled append p95 fell **20.7%**
+and p99 fell **41.7%**, while compaction retired **6.8% fewer keys/s**.
+Eight reads had the lowest pooled p99 during compaction at a cost of
+37.8% fewer keys/s. The [current concurrency limit](../docs/operations.md#compact-completed-receipts)
+applies to both reads and retirement updates on shared pages.
+
+| Concurrent receipt GETs | Appends | p50 ms | p95 ms | p99 ms | Max ms | Appends/s | Receipts/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| No compaction | 1,024 | 21.7 | 52.9 | 72.5 | 100.5 | 36.1 | n/a |
+| 8 | 1,209 | 42.5 | 87.2 | 181.3 | 1,075.5 | 19.9 | 280 |
+| 16 | 841 | 36.4 | 89.9 | 266.0 | 1,662.1 | 19.3 | 419 |
+| 32 | 683 | 41.0 | 113.4 | 455.9 | 1,417.7 | 16.9 | 450 |
+
+The [benchmark](README.md#appends-during-receipt-compaction) used
+one sequential producer of 1 KiB records on the same `Latency` writer
+as the compactor. Each trial started with 16,384 archived keys and
+2,048 completed receipts. Two runs of four rounds each rotated all
+four settings. Release builds with the allocation counter used loopback
+RustFS 1.0.6 on tmpfs with 5 ms of added round-trip delay per request.
+All 32 trials verified the new records after reopening and checked
+receipt counts and retries.
+
+The table uses runs 1 and 2 of the [trial data](receipt-foreground.csv),
+which includes each trial's sorted append times in microseconds.
+Run 3 was a separate check during the [stall investigation](#manifest-retries-and-bulk-deletion).
+Percentiles use pooled samples, so longer
+compactions can contribute more appends. Rates use total counts over
+total time for each operation. The last append counts even when it
+finishes after the compactor returns.
+
+The shared host's load varied. With 16 reads, p95 was lower than with
+32 in six of eight rounds and p99 was lower in five. Across the two
+runs, pooled p99 at 16 reads was 281 and 132 ms, compared with 409
+and 1,061 ms at 32. Every active setting had at least one append over
+a second. In all six trials with such a stall, the last acknowledgement
+arrived at least 862 ms after compaction returned
+(`elapsed_us - compact_us`). These timers cannot distinguish time
+spent on manifest retries from delays at the store or on the host.
+
+## Manifest retries and bulk deletion
+
+**All 42 appends over 250 ms began during a DeleteObjects request.**
+Across 7,447 appends in 48 traced trials, each of those 42 had a single
+successful fragment PUT and a single successful manifest PUT. At least
+98% of each slow append elapsed inside those two HTTP calls. These
+traces establish overlap, but cannot distinguish server processing
+from network or host scheduling delays.
+
+The first two runs of the [stall profile](README.md#manifest-retries-and-bulk-deletion)
+recorded 4,440 appends across 32 trials at 16 receipt reads, including
+23 appends over 250 ms. In each trial the writer retried one rejected
+manifest PUT. Those 32 appends
+took at most 227 ms, including the original fragment upload. Median
+time from the writer's HTTP 412 response to a successful manifest
+PUT was 32.5 ms. The compactor saw 50 rejections, with a median of
+38.1 ms spent retrying per trial.
+
+The worst append in these runs took **1,114 ms** in a trial that held
+deletes until the writer had resolved its conflict. The fragment PUT
+took 740 ms and the manifest PUT took 372 ms. Both succeeded on the
+first attempt. The append overlapped deletion for 192 ms and finished
+912 ms after compaction returned.
+
+| Delete schedule | Appends | p99 ms | Max ms | Over 250 ms | Over 500 ms | Receipts/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Normal | 864 | 248.3 | 930.4 | 8 | 1 | 405 |
+| After two more appends | 880 | 210.5 | 1,114.3 | 7 | 3 | 380 |
+| Serial | 1,332 | 88.7 | 627.4 | 3 | 3 | 321 |
+| Serial after two more appends | 1,364 | 108.5 | 667.7 | 5 | 1 | 297 |
+
+Across both start times, serializing deletes reduced throughput from
+392 to 309 receipts/s. It also kept the producer running longer,
+adding more samples to the pooled percentiles. Both concurrency
+settings had four appends over 500 ms across 16 compactions each.
+The [next comparison](#receipt-delete-batch-sizes) kept the default
+overlap and tested smaller delete batches.
+
+The table uses runs 1 and 2 of the [stall profile](receipt-stalls.csv)
+on fresh loopback RustFS 1.0.6 buckets on tmpfs. Each run rotated the
+four schedules across four rounds. The release build used the allocation counter,
+one sequential producer of 1 KiB records, 2,048 completed receipts
+over 16,384 archived keys and 5 ms of simulated HTTP round-trip delay.
+The host was shared and its load varied. Of 2,646 appends that started
+during bulk deletion, p99 was 209 ms. The 1,623 that started during
+listing and loading had a p99 of 109 ms. The other 171 started during
+publication or gaps between requests. All trials verified replay and
+receipt retries after reopening.
+
+### Follow-up under higher host load
+
+Run 3 of the [read limit benchmark](receipt-foreground.csv) recorded
+a 6.66 s append with eight reads. That benchmark has no per-request
+trace, so the cause of this particular stall is unknown. The host
+was busy and other builds were running during the measurement.
+
+Run 3 of the [stall profile](receipt-stalls.csv) repeated the 16 traced
+trials at 16 reads. The shared host's one-minute load average ranged
+from 65 to 75 on 16 logical CPUs when sampled every 20 seconds.
+The host load was uncontrolled, so these results are separate from
+the schedule comparison above.
+
+Of 3,007 appends, 19 took over 250 ms and 11 exceeded one second.
+The longest took **2.50 s**, with 2.10 s in the fragment PUT and
+400 ms in the manifest PUT. The longest append with a manifest
+conflict took 153 ms. Even with both experimental controls, an
+append took 2.10 s while one bulk request was active.
+
+## Receipt delete batch sizes
+
+This experiment used individual objects. Shared pages have no per-key delete batch setting.
+
+**256 keys per request with two batches in flight** gave the best
+balance of append latency, compaction rate and request count on this
+host. Compared with the unmodified client, append p99 fell **44%**
+and compaction throughput rose **12%**. The cost was five extra
+DeleteObjects requests per 2,048 receipts. None of the 929 appends
+exceeded 250 ms. Capping concurrency at two with the original
+1,000-key batches still left four appends over 250 ms.
+
+| Keys/request | Peak in flight | Deletes/trial | Appends | p95 ms | p99 ms | Max ms | Over 250 ms | Receipts/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 (client) | 3 | 4 | 892 | 85.0 | 171.0 | 781.6 | 5 | 355 |
+| 1,000 | 2 | 4 | 875 | 82.5 | 139.2 | 642.5 | 4 | 400 |
+| 512 | 2 | 5 | 937 | 82.6 | 112.7 | 1,233.4 | 2 | 337 |
+| 512 | 4 | 5 | 680 | 91.7 | 260.9 | 616.5 | 8 | 432 |
+| 256 | 2 | 9 | 929 | 75.1 | 95.4 | 181.4 | 0 | 396 |
+| 256 | 4 | 9 | 740 | 92.7 | 135.5 | 1,162.6 | 2 | 382 |
+| 128 | 2 | 17 | 969 | 70.1 | 87.6 | 172.6 | 0 | 365 |
+| 128 | 4 | 17 | 749 | 84.8 | 112.4 | 202.7 | 0 | 416 |
+
+With two batches in flight, 128 keys gave the lowest p99. Compared
+with 256 keys it saved another 8 ms at the cost of eight more
+requests and 31 fewer receipts/s. Four concurrent 512-key batches
+retired the most receipts per second but had the highest append p99.
+Of 21 appends over 250 ms across all settings, 20 began during bulk
+deletion. The remaining append retried a rejected manifest PUT and
+took 346 ms.
+
+The [batch comparison](README.md#receipt-delete-batch-sizes) ran on
+two fresh loopback RustFS 1.0.6 buckets on tmpfs, with four rounds per
+bucket. Each trial compacted 2,048 receipts over 16,384 archived keys
+at 16 concurrent receipt reads. One sequential producer appended
+1 KiB records. Each HTTP attempt had 5 ms of **simulated** round-trip
+delay. All 64 trials verified the archive, replay and receipt retries.
+
+The table pools all 6,771 appends from the [trial data](receipt-delete-batches.csv),
+including the last acknowledgement in each trial. Rates divide total
+receipts by total compaction time. Request counts include one obsolete
+root. The unmodified client sent three concurrent batches of 1,000,
+1,000 and 48 keys. Every bounded case reached its configured limit.
+
+The shared 16-CPU host's sampled one-minute load average ranged from
+76 to 105 in the first run and 64 to 74 in the second. With 256 keys
+and two batches in flight, append p99 fell from 171 to 101 ms in the
+first run and from 137 to 92 ms in the second. Compaction throughput
+rose from 341 to 374 and from 370 to 422 receipts/s, respectively.
+These initial measurements used a test wrapper around a single
+storage stream. The public [compaction options](../docs/operations.md#compact-completed-receipts)
+give each batch its own storage permit and leave client batching as the default.
+
+### Using the public compaction options
+
+The [RustFS run](receipt-delete-rustfs.csv) repeated the 32 trials
+on a fresh tmpfs bucket using `log.compact_receipts_with_options`.
+It kept the same 2,048 receipts, 16 reads and simulated 5 ms delay.
+The host was less busy, with a sampled one-minute load average of
+39 to 54. Each row pools four trials. Compare settings within this
+run because the change in load also affected the unmodified client.
+
+| Keys/request | Peak in flight | Appends | p99 ms | Max ms | Over 250 ms | Receipts/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 (client) | 3 | 412 | 79.6 | 410.2 | 2 | 498 |
+| 1,000 | 2 | 417 | 256.0 | 632.3 | 5 | 416 |
+| 512 | 2 | 432 | 73.4 | 105.3 | 0 | 499 |
+| 512 | 4 | 323 | 189.5 | 327.1 | 2 | 547 |
+| 256 | 2 | 451 | 74.9 | 93.4 | 0 | 451 |
+| 256 | 4 | 343 | 71.5 | 458.2 | 1 | 533 |
+| 128 | 2 | 440 | 72.3 | 100.6 | 0 | 479 |
+| 128 | 4 | 337 | 85.2 | 89.3 | 0 | 584 |
+
+With 256 keys and two batches in flight, append p99 fell 6% and the
+longest append took 93 ms. Compaction throughput fell 9%. For a
+smaller increase in request volume, 512 keys at the same concurrency
+kept throughput near the default and used five requests per group.
+That setting had a 1.23 s append in the earlier trials. Check rare
+stalls as well as p99 when choosing limits.
+
+The [MinIO run](receipt-delete-minio.csv) used release
+`2025-10-15T17-29-55Z` on a fresh loopback tmpfs bucket with the same
+workload, four rounds and 5 ms of simulated delay. The sampled one-minute
+load average ranged from 29 to 39. The host load and storage server both
+changed, so the two tables cannot isolate server performance.
+
+| Keys/request | Peak in flight | Appends | p99 ms | Max ms | Over 250 ms | Receipts/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 (client) | 3 | 417 | 55.2 | 66.3 | 0 | 793 |
+| 1,000 | 2 | 381 | 63.0 | 78.8 | 0 | 988 |
+| 512 | 2 | 421 | 62.5 | 131.1 | 0 | 836 |
+| 512 | 4 | 326 | 34.0 | 148.8 | 0 | 1,265 |
+| 256 | 2 | 360 | 36.6 | 40.7 | 0 | 1,243 |
+| 256 | 4 | 374 | 56.4 | 72.5 | 0 | 945 |
+| 128 | 2 | 391 | 41.6 | 72.1 | 0 | 996 |
+| 128 | 4 | 328 | 33.8 | 82.1 | 0 | 1,375 |
+
+On MinIO, 256 keys with two batches in flight reduced pooled append
+p99 by 34% and increased throughput by 57%. Individual trials ranged
+from 587 to 1,297 receipts/s for the default and 1,112 to 1,328 for
+the bounded call. Four 128-key batches gave the highest throughput
+on both stores at the cost of 17 requests per group. The
+[disk-backed comparison](#disk-backed-rustfs-without-simulated-delay)
+below shows why it is worth testing on the intended filesystem.
+
+Both disk-backed [request count checks](../docs/testing.md#exercise-online-compaction)
+passed with 513 receipts per call and no simulated delay. Under higher
+host load, a default delete during the 2,048-key disk benchmark and a
+bounded delete during the first 513-key check both exceeded the client's
+30 s timeout on RustFS. The smaller check passed on retry with the same
+timeout. MinIO reset a connection in an earlier tmpfs trial. The tables
+include only complete runs. These are local results with no production
+traffic or remote S3 measurement.
+
+### Disk-backed RustFS without simulated delay
+
+**Keep client batching as the default.** With a **120 s request
+timeout** in the benchmark, two 256-key batches in flight shortened
+the longest individual delete but increased append p99 and reduced
+compaction throughput in all four rounds. Across the
+[eight completed trials](receipt-delete-pair.csv), append p99
+rose **55%** and throughput fell **28%**. The longest delete still
+exceeded 30 seconds in two of four bounded trials and in all four
+control trials.
+
+| Keys/request | Peak in flight | Deletes/trial | Longest delete (s) | Appends | p95 (s) | p99 (s) | Max (s) | Receipts/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 (client) | 3 | 4 | 80.73 | 570 | 0.82 | 4.37 | 7.59 | 37.65 |
+| 256 | 2 | 9 | 35.45 | 585 | 1.59 | 6.78 | 9.12 | 27.23 |
+
+Both settings deleted one obsolete root. The client sent three
+concurrent requests for the 2,048 receipts. The median time from
+the first delete to the last response headers was 44.7 seconds
+with client batching and 76.3 seconds with eight requests sent
+two at a time. Of 510 appends over 250 ms, 504 began while a
+delete was active.
+
+The [paired benchmark](README.md#receipt-delete-batch-sizes)
+ran against RustFS 1.0.6 on loopback with a fresh bucket on Btrfs.
+One producer appended 1 KiB records sequentially while the compactor
+retired receipts over a base of 16,384 archived keys. Both settings
+used 16 concurrent receipt reads. Only the delete settings changed
+within a run. The client chose its own batches in the control,
+which ran first in rounds one and four.
+
+**Three runs stopped at the client's 30 s request timeout.** At 2,048
+receipts, a DeleteObjects request timed out in trial four of the first
+run and trial one of the second. At 512 receipts, a delete timed out
+in trial four. All three failures occurred with client batching.
+The test stops on the first failure, so the two settings had unequal
+exposure. These runs are excluded from the latency and throughput
+comparison.
+
+The shared host had 16 logical CPUs. Its one-minute load average ranged
+from 30 to 78 when sampled every ten seconds. The control rose from
+22 to 61 receipts/s across the four rounds as load fell. These
+measurements describe one busy local server.
+
+The table pools all 1,155 append durations, including the last
+acknowledgement in each trial. Rates divide total receipts by total
+compaction time. Seed uploads, replay, receipt retries and cleanup
+ran outside the timer. Every completed trial verified archived
+positions and reopened the log to check replay and retries.
+
+### Isolated receipt deletes
+
+**A single RustFS DeleteObjects request exceeded 30 seconds with no
+active writer or compactor.** All four requests for 1,000 existing
+receipts on Btrfs took 39.83 to 60.72 seconds. After verifying an
+empty listing, repeating each request took 1.84 to 5.30 seconds.
+The same benchmark on tmpfs finished every request in under 3.30
+seconds. WAL concurrency and HTTP retries were unnecessary to
+reproduce the slow requests on this host.
+
+| Storage | Keys/request | Existing median (s) | Existing range (s) | Absent median (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Btrfs | 256 | 11.82 | 8.95 to 15.35 | 0.72 |
+| Btrfs | 1,000 | 41.14 | 39.83 to 60.72 | 3.27 |
+| tmpfs | 256 | 0.56 | 0.52 to 0.88 | 0.67 |
+| tmpfs | 1,000 | 1.96 | 1.88 to 2.22 | 2.63 |
+
+The [isolated benchmark](README.md#isolated-receipt-deletes) ran on
+loopback RustFS 1.0.6 with a fresh bucket for each run. Runs 1 to 4
+of the [measurements](receipt-delete-isolated.csv) used Btrfs,
+tmpfs, tmpfs and Btrfs in that order. Each row above covers four
+requests for existing receipts and four repeats for absent receipts.
+The test timed one request at a time with a 120 s timeout, no added
+delay and exactly one HTTP attempt per call.
+
+**The host was busy throughout.** Outside work used an estimated
+95% to 97% of the 16 logical CPUs across the four runs. The sampled
+one-minute load average ranged from 38 to 63.
+
+#### Follow-up under lower load
+
+Later untraced runs on the same Btrfs volume finished all
+1,000-key requests below the usual 30 s deadline. These runs
+are separate from the comparison with tmpfs.
+
+| Run | Outside CPU | NVMe busy before / after | 1,000 existing keys (s) | 256 existing keys (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 7 | 19.2% | 88% / 89% | 13.98, 15.21 | 5.55, 4.40 |
+| 8 | 13.0% | 31% / 26% | 2.67, 2.68 | 2.29, 0.79 |
+| 9 | 11.8% | 1% / 12% | 2.49, 3.05 | 0.92, 0.76 |
+| 10 | 15.6% | 2% / 13% | 2.59, 2.79 | 0.67, 0.78 |
+| 11 | 15.5% | 5% / 3% | 2.64, 2.74 | 1.08, 1.17 |
+| 12 | 24.7% | 7% / 5% | 3.58, 2.81 | 1.35, 0.98 |
+
+Device activity comes from the NVMe busy counter over five to ten
+seconds immediately before and ten seconds after each run. Those
+samples exclude the test itself. CPU and disk activity both changed,
+so the results cannot separate their effects. Runs 9 and 10 began
+after a sample below 10% CPU and device activity. Outside CPU use
+exceeded 10% over every full run. Idle latency remains unmeasured.
+
+#### Filesystem syncs during deletion
+
+Runs 5 and 6 traced `fsync` and `fdatasync` on the RustFS process.
+When 1,000 receipts existed, both filesystems saw about seven sync
+calls per key. On Btrfs, at least one sync was active for **74%**
+of request time, compared with **3%** on tmpfs. With the keys already
+absent, the same requests overlapped only 23 to 39 calls in total
+per request.
+
+| Storage | Existing keys | Sync calls per request | Time with a sync active |
+| --- | ---: | ---: | ---: |
+| Btrfs | 256 | 1,810 to 1,828 | 65.3% |
+| Btrfs | 1,000 | 7,033 to 7,053 | 73.9% |
+| tmpfs | 256 | 1,795 to 1,813 | 3.8% |
+| tmpfs | 1,000 | 7,003 to 7,024 | 2.8% |
+
+Each row divides the total time covered by sync calls by the
+duration of two requests. Concurrent syncs count once. These calls
+include background activity. The overlap points to sync latency as
+a contributor but cannot quantify how much delay it caused. Tracing
+added overhead and outside CPU use differed between the Btrfs and
+tmpfs runs (97% and 67%). The latency table above excludes both
+traced runs.
+
+Check sync latency and other disk traffic on the RustFS host before
+changing WAL concurrency. Smaller requests can help keep individual
+calls under a deadline. They can also extend the full delete phase,
+as in the [concurrent append comparison](#disk-backed-rustfs-without-simulated-delay).
+
+#### What RustFS syncs for each receipt
+
+**Every existing receipt required seven syncs in the traced bulk
+deletes.** Changing the request size from 1,000 to 256 keys left
+that count unchanged. Two additional [pathname traces](README.md#trace-deletion-by-pathname)
+matched 35,168 calls to 5,024 receipts across Btrfs and tmpfs.
+Repeating the eight requests after the keys were gone produced
+zero matching calls.
+
+| RustFS 1.0.6 recovery step | Files and directories synced | Calls per key |
+| --- | --- | ---: |
+| [Prepare](https://github.com/rustfs/rustfs/blob/de9009d882644effc2628e777650025c3d8e7c65/crates/ecstore/src/disk/local/delete_recovery.rs#L1564-L1641) | Sync the metadata backup (`xl.meta.bkp`), the journal (`delete-prepared`) and their staging directory. Rename that directory into place and sync the object's directory. | 4 |
+| [Commit](https://github.com/rustfs/rustfs/blob/de9009d882644effc2628e777650025c3d8e7c65/crates/ecstore/src/disk/local/delete_recovery.rs#L2928-L2943) | Sync a temporary marker, rename it to `delete-quorum-committed` and sync the transaction directory. | 2 |
+| [Clean up](https://github.com/rustfs/rustfs/blob/de9009d882644effc2628e777650025c3d8e7c65/crates/ecstore/src/disk/local/delete_recovery.rs#L3137-L3168) | Remove the prepared journal and sync the transaction directory again before removing the commit marker. | 1 |
+
+The file calls used `fdatasync` and the directory calls used `fsync`.
+Several keys shared a transaction ID. The analyzer followed the renames
+for each key and used journal removal to distinguish the two syncs on
+the same directory. The [per-request results](receipt-delete-syncs.csv)
+list 6 to 25 additional syncs per existing-key request separately.
+
+Across the four requests for existing keys on each filesystem, a
+receipt sync was active for **76.0%** of elapsed time on Btrfs and
+**4.0%** on tmpfs. Those shares divide total `receipt_active_us`
+by total `elapsed_us` and count concurrent calls once.
+
+| Storage | Keys/request | Prepare active | Commit active | Cleanup active | Any receipt sync active |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Btrfs | 256 | 23.5% | 55.3% | 7.8% | 80.9% |
+| Btrfs | 1,000 | 36.9% | 32.2% | 21.1% | 73.8% |
+| tmpfs | 256 | 1.3% | 1.3% | 0.4% | 3.1% |
+| tmpfs | 1,000 | 2.4% | 1.3% | 0.4% | 4.2% |
+
+Each row covers two requests. Different keys can be in different
+phases at the same time, so the three phase shares overlap. The
+server was busy and pathname tracing added overhead. Overlap alone
+cannot predict the speedup from removing a call.
+
+These observations apply to small inline receipts on this local
+RustFS build. We checked whether the [single-key hard link](https://github.com/rustfs/rustfs/blob/de9009d882644effc2628e777650025c3d8e7c65/crates/ecstore/src/disk/local/delete_recovery.rs#L2617-L2644)
+could replace the synced backup. In a separate two-key trace we
+wrote one inline object under relaxed durability, switched the
+bucket to strict and wrote the other. The first PUT issued no file
+sync for its metadata. The second did. Bulk deletion synced both
+backups. [RustFS can change durability per write](https://github.com/rustfs/rustfs/blob/de9009d882644effc2628e777650025c3d8e7c65/docs/operations/durability-modes.md#L50-L81).
+A hard link alone cannot establish that the original bytes were
+synced before a strict delete.
+
+In a local process-crash check, we stopped RustFS during a 12-key
+bulk delete after one key had published its prepared journal. All
+12 objects reopened with their exact bytes. We repeated recovery
+on a copy of the stopped server's data after replacing that key's
+backup with a hard link to its still-live metadata. Recovery also
+succeeded. This exercises the recovery reader on an offline fixture.
+It does not test a modified writer or loss of the machine's page cache.
+
+## Concurrent receipt compaction
+
+Reading up to four siblings at once reduced median publication time by
+**37% for one compactor** and **21% for two**. With the new read width,
+one compactor published more unique keys per second than two competing
+on the same prefix. Schedule one job per prefix when possible.
+
+| Compactors | Sibling reads at once | Unique keys | Median ms | Unique keys/s | HTTP GETs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 8,192 | 767.1 | 10,680 | 48 |
+| 1 | 4 | 8,192 | 481.9 | 16,999 | 48 |
+| 2 | 1 | 12,288 | 1,066.8 | 11,518 | 101 to 103 |
+| 2 | 4 | 12,288 | 842.1 | 14,592 | 103 |
+
+The [publication benchmark](README.md#concurrent-receipt-compaction)
+started each trial with empty caches and a fresh root over the same
+million-key base. Both widths used the new run filters. Two workers
+each submitted 8,192 keys, including 4,096 in common. Each raced to
+update the same manifest. All 20 trials preserved the exact union of
+keys, payloads and positions and a sampled historical position.
+Times include publication retries and deletion of obsolete archive
+objects. Listing, fetching and retiring individual receipts are excluded.
+
+The [raw results](receipt-compaction.csv) cover five trials per case,
+alternating read widths. Each pair favored four reads. The release
+build used the allocation counter, loopback RustFS 1.0.6 on tmpfs
+and 5 ms of simulated round-trip delay per HTTP request. The shared
+host was busy. Use the results to compare the two widths on this
+workload. Production throughput will depend on contention and latency.
+
+### Compaction CPU and allocations
+
+The [in-memory profile](README.md#compaction-cpu-and-allocations) compared
+the previous serial checks and Bloom filters with both changes together.
+The [per-trial totals](receipt-compaction-profile.csv) cover two runs of
+three trials for each version, reversing the run order the second time.
+Both release executables ran on the same logical CPU. Each row below
+uses the median of six trials per version.
+
+| Workload | Previous CPU ms | New CPU ms | Change in bytes allocated | GETs in both |
+| --- | ---: | ---: | ---: | ---: |
+| Eight groups of 1,024, shared cache | 102.1 | 98.2 | +1.2% | 66 |
+| Eight groups of 1,024, fresh cache | 130.5 | 136.3 | +0.4% | 283 |
+| Eight groups of 8,192 and seven idle steps | 1,679.6 | 1,605.3 | +0.4% | 529 |
+
+The full staged merge used 4.4% less thread CPU. Small groups with
+fresh caches used 4.5% more. CPU measurements for the small groups
+overlapped across trials. Allocation totals include temporary filter
+construction and batched reads. They exclude input generation.
+
+## Distributed receipt updates
+
+### Packed row merges and directory reuse
+
+On a million-key base, compaction used **69.2% less thread CPU time**
+over a complete staged merge. Allocation requests fell 87.7% and total
+bytes requested fell 53.9%. Updating a packed base page now copies
+sorted runs of verified rows directly. Previously the compactor rebuilt
+an ordered map of hex keys and payloads and encoded it again on output.
+
+| Workload | Version | CPU ms | Allocations | Requested bytes | GETs | Bytes read |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Staged merge | Previous | 5,593.12 | 2,621,428 | 890,948,721 | 715 | 139,780,624 |
+| Staged merge | Current | 1,724.77 | 322,001 | 410,633,575 | 529 | 128,997,503 |
+| Eight small groups | Previous | 131.88 | 42,060 | 62,330,231 | 283 | 20,955,263 |
+| Eight small groups | Current, cache disabled | 134.79 | 40,933 | 62,534,999 | 283 | 20,935,151 |
+| Eight small groups | Current, cache shared | 103.77 | 24,189 | 21,181,143 | 66 | 8,410,305 |
+
+The staged workload added eight groups of 8,192 new keys and finished
+with seven idle steps. Those last seven steps read the same 279 objects
+in both versions. Their median CPU time dropped from 4,029 to 643 ms.
+This isolates the cost of rewriting pages from the reduction in GETs
+during earlier duplicate checks.
+
+The small groups each added 1,024 keys. The first cold group still
+needed 35 GETs. All 31 base directories fit in the writer's 32 slots
+and stayed unchanged, saving 31 GETs in each of the next seven groups.
+Without that reuse, CPU time and requested bytes rose slightly. Larger
+trees can evict directories between groups. The free compaction function
+also starts each call with an empty cache.
+
+The [Linux profile](README.md#compaction-cpu-and-allocations) ran the
+previous release build followed by the revised one on logical CPU 3
+on a busy host. Each metric is the median of three trial totals from
+the [per-step measurements](receipt-profile.csv). The in-memory test
+measured only the archive merge, including storage operations and the
+counting allocator. It excluded input generation, receipt retirement,
+manifest updates and verification probes. Requested bytes include the
+new size of reallocations and measure cumulative allocation volume.
+CPU time excludes scheduling delays. These results do not predict
+end-to-end S3 latency.
+
+### Maintaining smaller leaf directories
+
+The [eight-link layout](#smaller-directories-above-the-leaves) read
+**29.8% fewer bytes** over eight groups of 8,192 new keys. It saved
+83 GETs and added 26 PUTs. Total bytes written grew by less than 0.5%.
+Keeping 14 bits per key in the new leaf directories reduced false
+positives during duplicate checks. Run filters stayed at 11 bits per
+key to limit the cost of reading the root.
+
+| Groups | Packed layout | Peak bytes read | Total bytes read | GETs | Total bytes written | PUTs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | Previous | 24,754,932 | 199,026,341 | 798 | 89,977,904 | 592 |
+| 8 | Current | 19,769,495 | 139,780,824 | 715 | 90,378,406 | 618 |
+| 16 | Previous | 24,754,939 | 379,056,073 | 1,914 | 184,708,466 | 1,175 |
+| 16 | Current | 19,769,493 | 282,293,729 | 1,850 | 185,417,913 | 1,233 |
+
+Small batches can require more GETs. On the initial million-key tree,
+1,024 new keys touched all 31 leaf directories, up from 16. Total
+GETs rose from 22 to 35 even as read volume fell from 2,905,915 to
+2,688,065 bytes. A full group of 8,192 keys saved enough page reads
+to offset the extra directories, going from 51 to 47 GETs and from
+11,547,461 to 6,263,711 bytes.
+
+The [paired benchmarks](README.md#distributed-receipt-updates) used
+the same release build, synthetic keys and local filesystem on tmpfs.
+Both included seven idle steps after the last group to finish merging.
+The [per-step results](receipt-fanout-cycle.csv) count archive object
+I/O, excluding verification probes after each step, individual receipts,
+manifest updates and deletion. The reuse counters refer to the current
+layout. The file also includes the direct and single-merge controls.
+
+### Reusing pages during a staged merge
+
+Reusing pages and directories fetched during duplicate checks cut peak
+read volume **17.5%** on a million-key tree. An eight-group cycle saved
+19 GETs and 2.6% of total bytes read. With 16 consecutive groups, later
+duplicate checks overlapped pending ranges. That run saved 106 GETs and
+5.7% of total bytes read. The number of PUTs stayed the same in every
+step.
+
+| Groups | Reuse | Peak bytes read | Total bytes read | GETs | Peak bytes written | Total bytes written | PUTs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | Off | 30,019,976 | 204,291,408 | 817 | 14,308,642 | 89,977,929 | 592 |
+| 8 | On | 24,754,938 | 199,026,396 | 798 | 14,308,645 | 89,977,948 | 592 |
+| 16 | Off | 30,019,972 | 401,789,380 | 2,020 | 15,081,713 | 184,708,456 | 1,175 |
+| 16 | On | 24,754,939 | 379,056,050 | 1,914 | 15,081,709 | 184,708,425 | 1,175 |
+
+The [before and after runs](receipt-reuse.csv) used optimized builds
+on tmpfs with the same synthetic keys. Each group added 8,192 keys.
+Both workloads included seven idle steps to finish the last merge.
+The benchmark counts archive object I/O, excluding manifest updates,
+individual receipts, deletion and position checks. Fresh object nonces
+account for small differences in sizes. The direct and single-merge
+controls showed no change in GET counts.
+
+The compactor retained at most 8,358,855 bytes (7.97 MiB) of verified
+buffers in any step. Across all 54 steps the recorded reuse counts
+matched the difference in GETs between builds. Linux peak process RSS
+was 274,860 KiB before and 274,932 KiB after. Both measurements include
+building the million-key tree, so they cannot isolate the memory cost
+of an individual merge.
+
+Compared with merging all runs in one step, that eight-group
+cycle read 68.5% fewer bytes at peak and 9.4% more bytes in total.
+Peak writes fell 82.0% and total writes rose 7.3%.
+
+### Staging the merge before page reuse
+
+Staging the merge across eight sorted key ranges **cut peak bytes
+written per step by 82.0% and peak bytes read by 61.8%** compared
+with merging all runs at once. The completed cycle wrote 7.3% more
+bytes and read 12.3% more. Peak PUTs fell from 525 to 83 and peak
+GETs from 276 to 114.
+
+| Policy | Steps | Peak bytes written | Peak bytes read | Total bytes written | Total bytes read | PUTs | GETs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Update the tree every group | 8 | 79,341,718 | 78,732,459 | 617,674,006 | 612,753,315 | 4,200 | 3,937 |
+| Merge all runs at once | 8 | 79,341,719 | 78,688,510 | 83,869,773 | 181,856,592 | 546 | 707 |
+| Merge one range per step | 15 | 14,308,634 | 30,019,969 | 89,977,955 | 204,291,400 | 592 | 817 |
+
+Each policy started with the same compact million-key tree and ingested
+eight groups of 8,192 new keys. Both buffering policies kept the first
+seven groups in runs. On the eighth, the staged policy updated the
+lowest key range in the tree and wrote the other seven as searchable
+runs. The totals include
+all seven subsequent steps with no new keys. Each wrote 9.9 to 10.3 MB.
+All three policies ended with 1,065,536 keys and no remaining runs.
+
+The [per-step results](receipt-ranges.csv) include a sustained trial
+with 16 successive groups. It finished the first merge during group
+15 and started the next during group 16. Seven more steps emptied
+the queue. Peak writes reached 15,081,713 bytes. A step covers one
+group or one idle advance. A single `compact_receipts` call can
+process multiple groups, and uneven key distributions can change
+the number of leaves a step touches.
+
+The [optimized benchmark](README.md#distributed-receipt-updates) used
+a local filesystem on tmpfs. It counted archive object I/O during the
+merge, excluding verification, individual receipts, manifest publication
+and deletion. It sampled positions after each step. The extra steps
+also require additional manifest updates in a live log.
+
+The initial tree held 74,421,027 bytes in 262 objects, 52.2% smaller
+than the earlier JSON tree. In the [earlier single merge](receipt-cycle.csv),
+the compact archive read 63.4% fewer bytes and wrote 52.1% fewer than
+the same policy on JSON. Random nonces cause small differences in size.
+
+### Single updates to a compact tree
+
+Each isolated trial started at the same million-key root. All four
+updates replaced only the root. The 8,192-key trial wrote two leaves
+and a root, and read 11.5 MB to check for existing receipts.
+
+| New keys | GETs | Bytes read | PUTs | Bytes written |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 89,088 | 2 | 3,006 |
+| 16 | 9 | 712,097 | 2 | 5,360 |
+| 1,024 | 22 | 2,905,917 | 2 | 78,756 |
+| 8,192 | 51 | 11,547,463 | 3 | 612,050 |
+
+### Earlier JSON results
+
+Over a full cycle, sorted runs **reduced bytes written by 86.4% and
+bytes read by 61.3%**. Each policy started at the same million-key
+archive and ingested the same eight disjoint groups of 8,192 new keys.
+The benchmark sampled old and new positions after each group and
+verified that the final generation had no remaining runs.
+
+| Merge policy | GETs | Bytes read | PUTs | Bytes written |
+| --- | ---: | ---: | ---: | ---: |
+| Update the tree every group | 3,937 | 1,281,478,176 | 4,200 | 1,291,807,899 |
+| Buffer runs, merge at 65,536 keys | 903 | 496,449,971 | 546 | 175,273,343 |
+
+The first seven groups together wrote 9,304,845 bytes with runs. The
+eighth group merged them into the tree and wrote 165,968,498 bytes.
+Budget for that peak when scheduling compaction. These totals cover
+archive objects on a local filesystem. They exclude verification,
+individual receipt I/O, manifest publication and deletion. They also
+exclude the cost of checking run filters on the append path.
+
+#### Single updates
+
+The [local filesystem benchmark](README.md#distributed-receipt-updates)
+hashes sequential operation IDs with SHA-256 to distribute updates across
+a million-key tree. Each isolated trial starts at the same bulk-loaded
+root, with 262 objects totaling 155,639,081 bytes. A new run replaces
+only that root. A group of 8,192 keys writes two leaves and the new
+root. Checking for previously archived receipts still reads 50.1 MB.
+
+| New keys | GETs | Bytes read | PUTs | Bytes written |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 108,398 | 2 | 3,001 |
+| 16 | 10 | 1,498,636 | 2 | 5,356 |
+| 1,024 | 28 | 8,641,394 | 2 | 163,299 |
+| 8,192 | 94 | 50,102,027 | 3 | 1,286,663 |
+
+These trials checked every new key and 100 historical positions. Random
+object nonces can change JSON sizes slightly.
+
+#### Immediate tree updates
+
+In the earlier baseline, merging 1,024 new keys rewrote 258 of 262
+objects. The full group replaced every object. The initial leaves are
+nearly full, so many split in the last trial. Incrementally built trees
+can have different occupancy and depth.
+
+| New keys | Objects replaced | Objects written | Bytes replaced | Bytes written |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 3 | 736,614 | 736,767 |
+| 16 | 24 | 24 | 10,293,765 | 10,296,257 |
+| 1,024 | 258 | 258 | 153,126,234 | 153,286,222 |
+| 8,192 | 262 | 525 | 155,639,067 | 156,983,449 |
+
 ## Receipt storage and recovery
 
-These earlier figures describe a prototype flat index. The current
-archive uses a tree and leaf filters. See the [online merge
-protocol](../docs/operations.md#compact-completed-receipts).
+Before shared pages, the [RustFS benchmark](README.md#replay-and-receipt-costs) wrote 256
+fragments with 16 independently keyed records each. [Online compaction](../docs/operations.md#compact-completed-receipts)
+replaced 4,096 receipt objects totaling 967,823 bytes with a 299,029-byte
+page and a 5,847-byte root. That reduced receipt storage by **68.5%**
+to 304,876 bytes. Reopening cost two GETs. Retrying the first record
+returned position 1 with two more GETs. Repeating the retry on the same
+writer made no requests.
+
+The merge used 4,097 GETs, five LISTs, three PUTs and five bulk deletes.
+It took 48.3 seconds in a debug build on a busy host with loopback
+RustFS 1.0.6 on tmpfs. The 5 ms injected delay applied only during replay.
+The [million-key measurements](#distributed-receipt-updates) isolate
+archive updates from the cost of loading and retiring individual receipts.
+
+### Earlier flat index prototype
 
 On RustFS 1.0.6 a merge of 4,096 completed keys reduced receipt storage
 from 968,011 bytes in 4,096 objects to 621,621 bytes in two objects.
