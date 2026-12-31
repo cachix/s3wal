@@ -107,7 +107,7 @@ impl Turn {
             return None;
         }
         {
-            let mut state = log.inner.lock().unwrap();
+            let mut state = log.hints();
             if losses >= 1 {
                 state.admission.busy = 8;
             }
@@ -156,7 +156,7 @@ impl Turn {
             };
             tickets.retain(|p| p.strip_prefix(&root).is_some_and(valid_ticket));
             if tickets.len() > 1 {
-                log.inner.lock().unwrap().admission.busy = 8;
+                log.hints().admission.busy = 8;
             }
             tickets.retain(|p| p < &path);
             crate::metrics::queue("admission", tickets.len());

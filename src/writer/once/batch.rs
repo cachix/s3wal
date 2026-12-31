@@ -67,6 +67,7 @@ async fn completed(
         let loaded = try_join_all(chunk.iter().map(|indices| async {
             let hashes: Vec<_> = indices.iter().map(|&i| keys[i].key_hash.as_str()).collect();
             writer
+                .keyed()
                 .hot
                 .read(&factory.storage, &factory.prefix, &hashes)
                 .await
@@ -111,6 +112,7 @@ async fn update_claims(writer: &S3LogWriter, claims: &mut [Claim]) -> Result<boo
                 })
                 .collect();
             let tags = writer
+                .keyed()
                 .hot
                 .update(&writer.new_manifest_publisher.storage, &group[0].tag, &rows)
                 .await?;
@@ -145,7 +147,7 @@ impl S3LogWriter {
     ) -> Result<Vec<LogPosition>, Error> {
         let _timer = crate::metrics::timer("append_keyed");
         let _permit = self.admit().await?;
-        let _guard = self.keyed.gate.lock().await;
+        let _guard = self.keyed().gate.lock().await;
         self.append_keyed_inner(entries).await
     }
 
@@ -237,9 +239,9 @@ impl S3LogWriter {
             keys.sort_unstable_by_key(|key| key.input);
         }
         let (recent, mut candidates): (Vec<_>, Vec<_>) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut hints = self.hints();
             keys.into_iter()
-                .partition(|key| inner.touch_recent(&key.key_hash))
+                .partition(|key| hints.touch_recent(&key.key_hash))
         };
         // The local history is a hint. Verify every payload against storage
         // before removing a recent key from the proposed fragment.
@@ -296,7 +298,8 @@ impl S3LogWriter {
                     .iter()
                     .map(|&i| (candidates[i].key_hash.as_str(), &proposed[i]))
                     .collect();
-                self.hot
+                self.keyed()
+                    .hot
                     .claim(&factory.storage, &factory.prefix, &rows)
                     .await
             }))

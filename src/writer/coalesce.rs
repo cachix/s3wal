@@ -16,17 +16,15 @@ struct Waiting {
     reply: oneshot::Sender<LogPosition>,
 }
 
-pub(super) struct Keyed {
+pub(super) struct Queue {
     slots: Semaphore,
-    pub(super) gate: tokio::sync::Mutex<()>,
     queue: Mutex<VecDeque<Waiting>>,
 }
 
-impl Default for Keyed {
+impl Default for Queue {
     fn default() -> Self {
         Self {
             slots: Semaphore::new(MEMBERS * 2),
-            gate: Default::default(),
             queue: Default::default(),
         }
     }
@@ -40,14 +38,16 @@ impl S3LogWriter {
         {
             return self.append_serialized(key, vec![data]).await;
         }
-        if self.keyed.slots.available_permits() == 0 {
+        let keyed = self.keyed();
+        let pending = &keyed.pending;
+        if pending.slots.available_permits() == 0 {
             crate::metrics::event("keyed_backpressure");
         }
-        let _slot = self.keyed.slots.acquire().await.unwrap();
+        let _slot = pending.slots.acquire().await.unwrap();
         let input = Arc::new((key.to_owned(), data));
         let (reply, mut result) = oneshot::channel();
         {
-            let mut queue = self.keyed.queue.lock().unwrap();
+            let mut queue = pending.queue.lock().unwrap();
             queue.retain(|item| !item.reply.is_closed());
             queue.push_back(Waiting {
                 input: Arc::downgrade(&input),
@@ -64,14 +64,14 @@ impl S3LogWriter {
                     // caller's conflicting key). Resolve just this key.
                     Err(_) => break,
                 },
-                guard = self.keyed.gate.lock() => guard,
+                guard = keyed.gate.lock() => guard,
             };
             tokio::task::yield_now().await;
             let mut entries = Vec::new();
             let mut replies = Vec::new();
             let mut bytes = 0;
             {
-                let mut queue = self.keyed.queue.lock().unwrap();
+                let mut queue = pending.queue.lock().unwrap();
                 while entries.len() < MEMBERS {
                     let Some(item) = queue.pop_front() else { break };
                     let Some(entry) = item.input.upgrade() else {

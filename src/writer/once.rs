@@ -24,8 +24,25 @@ use crate::{
     LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
 
-#[derive(Clone, Default)]
-pub(super) struct Admission {
+// Shared by keyed writers and receipt maintenance on this handle. Ordinary
+// appends never initialize the queue, caches or admission history.
+#[derive(Default)]
+pub(super) struct Keyed {
+    pub(super) gate: tokio::sync::Mutex<()>,
+    pub(super) pending: super::coalesce::Queue,
+    pub(super) archive: archive::Archive,
+    hot: hot::Hot,
+    hints: std::sync::Mutex<Hints>,
+}
+
+#[derive(Default)]
+struct Hints {
+    recent_keys: std::collections::VecDeque<String>,
+    admission: Admission,
+}
+
+#[derive(Default)]
+struct Admission {
     busy: u8,
     after: Option<Instant>,
     delay: Duration,
@@ -142,7 +159,7 @@ impl Receipt {
     }
 }
 
-impl super::EpochWriter {
+impl Hints {
     // Refresh hits so a frequently retried key stays in the bounded history
     // even when each batch adds new keys. Receipts remain authoritative.
     fn touch_recent(&mut self, hash: &str) -> bool {
@@ -156,6 +173,14 @@ impl super::EpochWriter {
 }
 
 impl S3LogWriter {
+    pub(super) fn keyed(&self) -> &Keyed {
+        self.keyed.get_or_init(Box::default)
+    }
+
+    fn hints(&self) -> std::sync::MutexGuard<'_, Hints> {
+        self.keyed().hints.lock().unwrap()
+    }
+
     /// Append once per nonempty key within this log prefix. Repeating the key
     /// and bytes returns the original position, even across writers and restarts.
     /// Different bytes return [Error::IdempotencyConflict].
@@ -192,7 +217,7 @@ impl S3LogWriter {
         key: &str,
         records: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
-        let _guard = self.keyed.gate.lock().await;
+        let _guard = self.keyed().gate.lock().await;
         let mut turn = Turn::standalone();
         let result = self.append_many_once_inner(key, records, &mut turn).await;
         turn.release(self).await;
@@ -220,7 +245,7 @@ impl S3LogWriter {
 
         // A recent retry can go straight to GET. The hint never authorizes
         // a write or a successful result, even if the receipt is damaged.
-        let read_first = self.inner.lock().unwrap().touch_recent(&key_hash);
+        let read_first = self.hints().touch_recent(&key_hash);
 
         let mut claim = None;
         let mut observed = None;
@@ -264,7 +289,12 @@ impl S3LogWriter {
             } else {
                 let loaded = match observed.take() {
                     Some(row) => Some(row),
-                    None => self.hot.find(storage, &factory.prefix, &key_hash).await?,
+                    None => {
+                        self.keyed()
+                            .hot
+                            .find(storage, &factory.prefix, &key_hash)
+                            .await?
+                    }
                 };
                 let Some((receipt, tag)) = loaded else {
                     self.refresh_generation().await?;
@@ -338,6 +368,7 @@ impl S3LogWriter {
                     let moved =
                         Receipt::pending(payload.clone(), &current.manifest, records.len())?;
                     if let Some(tag) = self
+                        .keyed()
                         .hot
                         .update(
                             storage,
@@ -388,7 +419,7 @@ impl S3LogWriter {
             self.finish_claim(started, moves);
             let done = Row::Committed(receipt.payload, receipt.position);
             let update = [(key_hash.as_str(), &tag.body.rows[&key_hash], &done)];
-            let commit = self.hot.update(storage, &tag, &update);
+            let commit = self.keyed().hot.update(storage, &tag, &update);
             if turn.finish_single(self, commit).await?[0].is_some() {
                 self.remember_key(key_hash);
                 return Ok(receipt.position);
@@ -399,16 +430,12 @@ impl S3LogWriter {
 
     fn finish_claim(&self, started: Instant, moves: usize) {
         if self.options.profile == crate::Profile::MultiWriter {
-            self.inner
-                .lock()
-                .unwrap()
-                .admission
-                .finish(started.elapsed(), moves > 0);
+            self.hints().admission.finish(started.elapsed(), moves > 0);
         }
     }
 
     async fn admit_claim(&self) {
-        let after = self.inner.lock().unwrap().admission.after;
+        let after = self.hints().admission.after;
         if let Some(after) = after.filter(|t| *t > Instant::now()) {
             tokio::time::sleep_until(after.into()).await;
         }
@@ -447,6 +474,7 @@ impl S3LogWriter {
         };
         let receipt = Receipt::pending(payload.to_owned(), &manager.latest().manifest, count)?;
         let tag = self
+            .keyed()
             .hot
             .claim(
                 &factory.storage,
@@ -461,14 +489,14 @@ impl S3LogWriter {
 
     fn remember_key(&self, hash: String) {
         const RECENT_KEYS: usize = 256;
-        let mut inner = self.inner.lock().unwrap();
-        if inner.touch_recent(&hash) {
+        let mut hints = self.hints();
+        if hints.touch_recent(&hash) {
             return;
         }
-        if inner.recent_keys.len() == RECENT_KEYS {
-            inner.recent_keys.pop_front();
+        if hints.recent_keys.len() == RECENT_KEYS {
+            hints.recent_keys.pop_front();
         }
-        inner.recent_keys.push_back(hash);
+        hints.recent_keys.push_back(hash);
     }
 
     fn observe_keyed_publication(&self, view: ManifestAndWitness) {

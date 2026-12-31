@@ -337,7 +337,7 @@ impl Archive {
 impl S3LogWriter {
     // All keyed operations on this handle hold the keyed gate.
     pub(super) async fn receipt_index(&self) -> Result<Option<String>, Error> {
-        if let Some(generation) = self.archive.generation.lock().unwrap().clone() {
+        if let Some(generation) = self.keyed().archive.generation.lock().unwrap().clone() {
             return Ok(generation);
         }
         let (writer, _) = self.ensure_open().await?;
@@ -347,12 +347,13 @@ impl S3LogWriter {
     }
 
     pub(super) fn observe_generation(&self, generation: Option<String>) {
-        *self.archive.generation.lock().unwrap() = Some(generation);
+        *self.keyed().archive.generation.lock().unwrap() = Some(generation);
     }
 
     pub(super) async fn refresh_generation(&self) -> Result<(), Error> {
         let factory = &self.new_manifest_publisher;
-        self.archive
+        self.keyed()
+            .archive
             .refresh(&factory.storage, &factory.prefix)
             .await?;
         Ok(())
@@ -402,7 +403,8 @@ impl S3LogWriter {
         payload: &str,
     ) -> Result<Option<LogPosition>, Error> {
         let factory = &self.new_manifest_publisher;
-        self.archive
+        self.keyed()
+            .archive
             .lookup(&factory.storage, &factory.prefix, key, payload)
             .await
     }

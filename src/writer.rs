@@ -8,7 +8,7 @@ pub(crate) use once::{archive::valid_hash, hash, hot::valid_page, turn::valid_ti
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt, TryStreamExt};
@@ -99,10 +99,7 @@ pub struct EpochWriter<
 > {
     epoch: u64,
     closed: bool,
-    // These hashes only decide whether to try GET or conditional PUT first.
-    recent_keys: std::collections::VecDeque<String>,
     writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
-    admission: once::Admission,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
@@ -114,9 +111,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         Self {
             epoch: 0,
             closed: false,
-            recent_keys: Default::default(),
             writer: None,
-            admission: Default::default(),
             pending: None,
         }
     }
@@ -175,10 +170,8 @@ pub struct LogWriter<
     new_manifest_publisher: MP,
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
-    archive: once::archive::Archive,
-    hot: once::hot::Hot,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
-    keyed: coalesce::Keyed,
+    keyed: OnceLock<Box<once::Keyed>>,
     lifecycle: Arc<tokio::sync::RwLock<()>>,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
@@ -208,7 +201,7 @@ impl crate::S3LogWriter {
     ) -> Result<usize, Error> {
         let _permit = self.admit().await?;
         let (store, prefix) = self.new_manifest_publisher.manifest_target();
-        once::archive::compact_with_cache(store, prefix, Some(&self.archive), options).await
+        once::archive::compact_with_cache(store, prefix, Some(&self.keyed().archive), options).await
     }
 
     /// Reclaim abandoned receipt pages for this log. See [crate::cleanup_receipt_archive].
@@ -261,8 +254,6 @@ impl<
             new_manifest_publisher,
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
-            archive: Default::default(),
-            hot: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
             lifecycle: Default::default(),
@@ -1559,6 +1550,19 @@ mod tests {
     use super::*;
     use crate::{Setsum, Snapshot, SnapshotPointer};
     use std::collections::VecDeque;
+
+    #[tokio::test]
+    async fn ordinary_appends_do_not_create_keyed_state() {
+        let store = Arc::new(crate::object_store::memory::InMemory::new());
+        let writer = crate::open(store, "lazy").await.unwrap();
+        writer.append(vec![0]).await.unwrap();
+        writer.flush().await.unwrap();
+        assert!(writer.keyed.get().is_none());
+        let at = writer.append_once("key", vec![1]).await.unwrap();
+        assert!(writer.keyed.get().is_some());
+        assert_eq!(writer.append_once("key", vec![1]).await.unwrap(), at);
+        writer.close().await.unwrap();
+    }
 
     struct TestManifestFactory {
         storage: Arc<crate::Storage>,
