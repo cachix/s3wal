@@ -1,8 +1,8 @@
 use s3wal::{Limits, S3LogWriter, Storage};
 
 use s3wal::{
-    FragmentIdentifier, FragmentPointer, FragmentPublisher, FragmentSeqNo, Garbage, LogPosition,
-    ManifestReader, Snapshot, SnapshotPointer, ThrottleOptions,
+    FragmentIdentifier, FragmentPublisher, FragmentSeqNo, Garbage, LogPosition, ManifestReader,
+    Snapshot, SnapshotPointer, ThrottleOptions,
 };
 
 ///////////////////////////////////////////// Condition ////////////////////////////////////////////
@@ -156,10 +156,7 @@ pub struct GarbageCondition {
 
 impl GarbageCondition {
     #[allow(dead_code)]
-    pub async fn assert<FP: FragmentPointer>(
-        &self,
-        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
-    ) {
+    pub async fn assert(&self, fragment_publisher: &dyn FragmentPublisher) {
         println!("asserting garbage condition {self:#?}");
         let garbage = Garbage::load(&ThrottleOptions::default(), fragment_publisher)
             .await
@@ -221,8 +218,8 @@ impl GarbageCondition {
 ///////////////////////////////////////// assert_conditions ////////////////////////////////////////
 
 #[allow(dead_code)]
-pub async fn assert_conditions<FP: FragmentPointer>(
-    fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+pub async fn assert_conditions(
+    fragment_publisher: &dyn FragmentPublisher,
     postconditions: &[Condition],
 ) {
     let storage = fragment_publisher.storage();

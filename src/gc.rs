@@ -6,8 +6,7 @@ use setsum::Setsum;
 use crate::storage::{ETag, StorageError};
 
 use crate::interfaces::{
-    FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,
-    ManifestPublisher,
+    FragmentManagerFactory, FragmentPublisher, ManifestManagerFactory, ManifestPublisher,
 };
 use crate::manifest::unprefixed_snapshot_path;
 use crate::writer::OnceLogWriter;
@@ -22,8 +21,8 @@ pub(crate) const GARBAGE_PATH: &str = "gc/GARBAGE";
 // A snapshot pointer records offsets but not fragment sequence numbers.
 // Follow its left edge to the actual retained fragment. Only reuse objects
 // that this GC pass has already checked against storage or installed.
-pub(crate) async fn first_snapshot_fragment<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+pub(crate) async fn first_snapshot_fragment(
+    publisher: &dyn ManifestPublisher,
     root: &SnapshotPointer,
     verified: &[Snapshot],
 ) -> Result<Fragment, Error> {
@@ -215,10 +214,10 @@ impl Garbage {
     }
 
     #[allow(clippy::result_large_err)]
-    pub async fn new<P: FragmentPointer>(
+    pub async fn new(
         manifest: &Manifest,
         snapshots: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first_to_keep: LogPosition,
     ) -> Result<Option<Self>, Error> {
         let dropped_snapshots = manifest
@@ -297,18 +296,18 @@ impl Garbage {
     }
 
     #[tracing::instrument(skip(fragment_publisher))]
-    pub async fn load<FP: FragmentPointer>(
+    pub async fn load(
         options: &ThrottleOptions,
-        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+        fragment_publisher: &dyn FragmentPublisher,
     ) -> Result<Option<(Garbage, Option<ETag>)>, Error> {
         Ok(Self::load_stored(options, fragment_publisher)
             .await?
             .map(|(stored, tag)| (stored.plan, tag)))
     }
 
-    pub(crate) async fn load_stored<FP: FragmentPointer>(
+    pub(crate) async fn load_stored(
         options: &ThrottleOptions,
-        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+        fragment_publisher: &dyn FragmentPublisher,
     ) -> Result<Option<(StoredGarbage, Option<ETag>)>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retries = 0;
@@ -333,10 +332,10 @@ impl Garbage {
     }
 
     #[tracing::instrument(skip(self, manifest_publisher, fragment_publisher))]
-    pub async fn install<FP: FragmentPointer>(
+    pub async fn install(
         &self,
-        manifest_publisher: &dyn ManifestPublisher<FP>,
-        fragment_publisher: &(dyn FragmentPublisher<FragmentPointer = FP> + Sync),
+        manifest_publisher: &dyn ManifestPublisher,
+        fragment_publisher: &(dyn FragmentPublisher + Sync),
         options: &ThrottleOptions,
         existing: Option<&ETag>,
     ) -> Result<Option<ETag>, Error> {
@@ -361,9 +360,9 @@ impl Garbage {
         )
     }
 
-    pub async fn install_new_snapshots<P: FragmentPointer>(
+    pub async fn install_new_snapshots(
         &self,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
     ) -> Result<(), Error> {
         for snap in self.snapshots_to_make.iter() {
             manifest_publisher.snapshot_install(snap).await?;
@@ -373,9 +372,9 @@ impl Garbage {
 
     // Phase 1 saved the split path from leaf to root. Recreate missing
     // objects in that order, but never overwrite an incompatible object.
-    pub(crate) async fn ensure_replacements<P: FragmentPointer>(
+    pub(crate) async fn ensure_replacements(
         &self,
-        publisher: &dyn ManifestPublisher<P>,
+        publisher: &dyn ManifestPublisher,
         oldest: LogPosition,
     ) -> Result<(), Error> {
         // A later collection has already retired this split path.
@@ -434,11 +433,11 @@ impl Garbage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn drop_snapshot<P: FragmentPointer>(
+    pub async fn drop_snapshot(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first: &mut bool,
         first_to_keep: &mut LogPosition,
     ) -> Result<Setsum, Error> {
@@ -482,11 +481,11 @@ impl Garbage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn replace_snapshot<P: FragmentPointer>(
+    pub async fn replace_snapshot(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first_to_keep: &mut LogPosition,
         first: &mut bool,
     ) -> Result<(Setsum, Option<SnapshotPointer>), Error> {
@@ -501,11 +500,11 @@ impl Garbage {
         .await
     }
 
-    async fn replace_snapshot_until<P: FragmentPointer>(
+    async fn replace_snapshot_until(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         cutoff: LogPosition,
         dropped_through: &mut LogPosition,
         first: &mut bool,
@@ -678,20 +677,11 @@ impl Garbage {
 
 ///////////////////////////////////////// GarbageCollector /////////////////////////////////////////
 
-pub struct GarbageCollector<
-    P: FragmentPointer,
-    FP: FragmentManagerFactory<FragmentPointer = P>,
-    MP: ManifestManagerFactory<FragmentPointer = P>,
-> {
-    log: Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>,
+pub struct GarbageCollector<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
+    log: Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>,
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > GarbageCollector<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> GarbageCollector<FP, MP> {
     /// Open the log into a state where it can be garbage collected.
     pub async fn open(
         options: LogWriterOptions,

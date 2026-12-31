@@ -37,8 +37,8 @@ pub(crate) const DELETE_BATCH_SIZE: usize = 1_000;
 // Only the published lower bound proves a slot can never be recovered.
 // The setsum covers records but not initial_seq_no. Cross-check it with
 // the first retained fragment, following the left edge of the tree.
-async fn first_retained_seq_no<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+async fn first_retained_seq_no(
+    publisher: &dyn ManifestPublisher,
     manifest: &Manifest,
 ) -> Result<FragmentSeqNo, Error> {
     let limit = manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
@@ -64,8 +64,8 @@ async fn first_retained_seq_no<P: FragmentPointer>(
 // A delayed create can land after the collector has deleted this slot.
 // Only use a checked, persisted manifest. Cleanup must never decide the
 // caller's append outcome or remove an upload still eligible for recovery.
-async fn cleanup_retired_fragment<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+async fn cleanup_retired_fragment(
+    publisher: &dyn ManifestPublisher,
     manifest: &Manifest,
     seq: FragmentSeqNo,
 ) {
@@ -93,20 +93,17 @@ async fn cleanup_retired_fragment<P: FragmentPointer>(
 /// created and checked before creating a new writer.
 #[derive(Clone)]
 pub struct EpochWriter<
-    P: FragmentPointer = (FragmentSeqNo, LogPosition),
-    FP: FragmentPublisher<FragmentPointer = P> = BatchManager<P, S3FragmentUploader>,
-    MP: ManifestPublisher<P> = ManifestManager,
+    FP: FragmentPublisher = BatchManager<S3FragmentUploader>,
+    MP: ManifestPublisher = ManifestManager,
 > {
     epoch: u64,
     closed: bool,
-    writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
+    writer: Option<Arc<OnceLogWriter<FP, MP>>>,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
-    Default for EpochWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> Default for EpochWriter<FP, MP> {
     fn default() -> Self {
         Self {
             epoch: 0,
@@ -159,17 +156,12 @@ enum ContentionPolicy {
     Pinned(u64),
 }
 
-pub struct LogWriter<
-    P: FragmentPointer,
-    FP: FragmentManagerFactory<FragmentPointer = P>,
-    MP: ManifestManagerFactory<FragmentPointer = P>,
-> {
+pub struct LogWriter<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
     options: LogWriterOptions,
     writer: String,
     new_fragment_publisher: FP,
     new_manifest_publisher: MP,
-    _phantom_p: std::marker::PhantomData<P>,
-    inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
+    inner: Mutex<EpochWriter<FP::Publisher, MP::Publisher>>,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
     keyed: OnceLock<Box<once::Keyed>>,
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -225,12 +217,7 @@ impl crate::S3LogWriter {
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
     pub async fn initialize(new_manifest_publisher: &MP, writer: &str) -> Result<(), Error> {
         new_manifest_publisher
             .init_manifest(&Manifest::new_empty(writer))
@@ -252,7 +239,6 @@ impl<
             writer,
             new_fragment_publisher,
             new_manifest_publisher,
-            _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
             snapshots: Default::default(),
             keyed: Default::default(),
@@ -350,7 +336,7 @@ impl<
                 &fragment_publisher,
             )
             .await?;
-            let pointer = P::bootstrap(first_record_offset);
+            let pointer = (FragmentSeqNo::BEGIN, first_record_offset);
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
                 .upload_fragment(&pointer, messages, fragment_attributes, epoch_micros)
@@ -359,7 +345,7 @@ impl<
             let num_bytes = upload_result.num_bytes as u64;
             let frag = Fragment {
                 path: upload_result.path,
-                seq_no: pointer.identifier(),
+                seq_no: pointer.0,
                 start,
                 limit,
                 num_bytes,
@@ -503,14 +489,13 @@ impl<
             (self.admit().await?, policy)
         };
         let mut pin = pin;
-        let once_log_append_many =
-            move |log: Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let messages = messages.clone();
-                let options = options.clone();
-                let pin = pin.take();
-                let permit = permit.clone();
-                async move { log.append(messages, options, pin, permit).await }
-            };
+        let once_log_append_many = move |log: Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>| {
+            let messages = messages.clone();
+            let options = options.clone();
+            let pin = pin.take();
+            let permit = permit.clone();
+            async move { log.append(messages, options, pin, permit).await }
+        };
         self.handle_errors_and_contention(once_log_append_many, policy)
             .await
     }
@@ -542,7 +527,7 @@ impl<
     pub async fn reader(
         &self,
         options: LogReaderOptions,
-    ) -> Result<LogReader<P, FP::Consumer, MP::Consumer>, Error> {
+    ) -> Result<LogReader<FP::Consumer, MP::Consumer>, Error> {
         let fragment_consumer = self.new_fragment_publisher.make_consumer().await?;
         // A custom factory could redirect both consumers to the same wrong log.
         crate::interfaces::validate_target_pair(
@@ -648,7 +633,7 @@ impl<
 
     async fn handle_errors_and_contention<O, F: Future<Output = Result<O, Error>>>(
         &self,
-        mut f: impl FnMut(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
+        mut f: impl FnMut(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>) -> F,
         policy: ContentionPolicy,
     ) -> Result<O, Error> {
         for _ in 0..3 {
@@ -761,7 +746,7 @@ impl<
 
     async fn ensure_open(
         &self,
-    ) -> Result<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64), Error> {
+    ) -> Result<(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>, u64), Error> {
         self.open_unless_published(None)
             .await?
             .ok_or_else(|| Error::internal(file!(), line!()))
@@ -774,7 +759,7 @@ impl<
     async fn open_unless_published(
         &self,
         uploaded: Option<&Fragment>,
-    ) -> Result<Option<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64)>, Error> {
+    ) -> Result<Option<(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>, u64)>, Error> {
         let _guard = self.reopen_protection.lock().await;
         if self.inner.lock().unwrap().closed {
             return Err(Error::LogClosed);
@@ -851,12 +836,7 @@ impl<
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > std::fmt::Debug for LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> std::fmt::Debug for LogWriter<FP, MP> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogWriter")
             .field("writer", &self.writer)
@@ -864,12 +844,7 @@ impl<
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > Drop for LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> Drop for LogWriter<FP, MP> {
     fn drop(&mut self) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(writer) = inner.writer.as_mut() {
@@ -886,9 +861,8 @@ impl<
 /// both.  That code path can then be well-tested because any contention state gets exercised from
 /// the perspective of initialization.
 pub(crate) struct OnceLogWriter<
-    P: FragmentPointer = (FragmentSeqNo, LogPosition),
-    FP: FragmentPublisher<FragmentPointer = P> = BatchManager<P, S3FragmentUploader>,
-    MP: ManifestPublisher<P> = ManifestManager,
+    FP: FragmentPublisher = BatchManager<S3FragmentUploader>,
+    MP: ManifestPublisher = ManifestManager,
 > {
     /// LogWriterOptions are fixed at log creation time.
     /// LogWriter is intentionally cheap to construct and destroy.
@@ -906,9 +880,7 @@ pub(crate) struct OnceLogWriter<
     fragment_attributes: Option<Attributes>,
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
-    OnceLogWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
     async fn open(
         options: LogWriterOptions,
         batch_manager: FP,
@@ -1044,7 +1016,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
     async fn append_batch(
         self: Arc<Self>,
-        pointer: P,
+        pointer: FragmentPointer,
         required_fragment_start: Option<LogPosition>,
         work: Vec<AppendWork>,
     ) {
@@ -1100,7 +1072,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     #[tracing::instrument(skip(self, pointer, messages))]
     async fn append_batch_internal(
         &self,
-        pointer: P,
+        pointer: FragmentPointer,
         required_fragment_start: Option<LogPosition>,
         messages: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
@@ -1528,9 +1500,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     }
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>> Drop
-    for OnceLogWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> Drop for OnceLogWriter<FP, MP> {
     fn drop(&mut self) {
         self.shutdown();
         self.closed.notify_one();
@@ -1587,7 +1557,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::ManifestManagerFactory for TestManifestFactory {
-        type FragmentPointer = (FragmentSeqNo, LogPosition);
         type Publisher = TestManifestPublisher;
         type Consumer = crate::ManifestReader;
 
@@ -1618,7 +1587,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::ManifestPublisher<(FragmentSeqNo, LogPosition)> for TestManifestPublisher {
+    impl crate::ManifestPublisher for TestManifestPublisher {
         async fn recover(&mut self) -> Result<(), Error> {
             self.recover_results
                 .lock()

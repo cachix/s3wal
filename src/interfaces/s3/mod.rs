@@ -6,9 +6,9 @@ use tracing::Level;
 
 use crate::interfaces::{FragmentManagerFactory, FragmentPublisher, ManifestManagerFactory};
 use crate::{
-    fragment_path, parse_fragment_path, Error, Fragment, FragmentSeqNo, LogPosition,
-    LogReaderOptions, LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh, MarkDirty,
-    Snapshot, SnapshotCache, SnapshotPointer, ThrottleOptions,
+    fragment_path, parse_fragment_path, Error, Fragment, LogPosition, LogReaderOptions,
+    LogWriterOptions, Manifest, ManifestAndWitness, ManifestRefresh, MarkDirty, Snapshot,
+    SnapshotCache, SnapshotPointer, ThrottleOptions,
 };
 
 pub mod fragment_puller;
@@ -37,7 +37,6 @@ pub fn create_s3_factories(
 ) -> (S3FragmentManagerFactory, S3ManifestManagerFactory) {
     let fragment_manager_factory = S3FragmentManagerFactory {
         write: write.clone(),
-        read: read.clone(),
         storage: Storage::clone(&*storage),
         prefix: prefix.clone(),
         mark_dirty: Arc::clone(&mark_dirty),
@@ -56,7 +55,6 @@ pub fn create_s3_factories(
 
 pub struct S3FragmentManagerFactory {
     pub write: LogWriterOptions,
-    pub read: LogReaderOptions,
     pub storage: Storage,
     pub prefix: String,
     pub mark_dirty: Arc<dyn MarkDirty>,
@@ -72,18 +70,13 @@ impl S3FragmentManagerFactory {
     }
 
     pub(crate) fn build_fragment_puller(&self) -> S3FragmentPuller {
-        S3FragmentPuller::new(
-            self.read.clone(),
-            Arc::new(self.storage.clone()),
-            self.prefix.clone(),
-        )
+        S3FragmentPuller::new(Arc::new(self.storage.clone()), self.prefix.clone())
     }
 }
 
 #[async_trait::async_trait]
 impl FragmentManagerFactory for S3FragmentManagerFactory {
-    type FragmentPointer = (FragmentSeqNo, LogPosition);
-    type Publisher = BatchManager<Self::FragmentPointer, S3FragmentUploader>;
+    type Publisher = BatchManager<S3FragmentUploader>;
     type Consumer = S3FragmentPuller;
     type Uploader = S3FragmentUploader;
 
@@ -133,7 +126,6 @@ impl S3ManifestManagerFactory {
 
 #[async_trait::async_trait]
 impl ManifestManagerFactory for S3ManifestManagerFactory {
-    type FragmentPointer = (FragmentSeqNo, LogPosition);
     type Publisher = ManifestManager;
     type Consumer = ManifestReader;
 

@@ -25,7 +25,7 @@ impl S3FragmentUploader {
 }
 
 #[async_trait::async_trait]
-impl FragmentUploader<(FragmentSeqNo, LogPosition)> for S3FragmentUploader {
+impl FragmentUploader for S3FragmentUploader {
     /// upload a fragment
     async fn upload_fragment(
         &self,

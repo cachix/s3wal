@@ -5,7 +5,7 @@ use setsum::Setsum;
 use crate::storage::{Storage, StorageError};
 
 use crate::interfaces::FragmentConsumer;
-use crate::{Error, Fragment, LogPosition, LogReaderOptions};
+use crate::{Error, Fragment, LogPosition};
 
 #[derive(Clone)]
 pub struct S3FragmentPuller {
@@ -14,7 +14,7 @@ pub struct S3FragmentPuller {
 }
 
 impl S3FragmentPuller {
-    pub fn new(_: LogReaderOptions, storage: Arc<Storage>, prefix: String) -> Self {
+    pub fn new(storage: Arc<Storage>, prefix: String) -> Self {
         Self { storage, prefix }
     }
 }

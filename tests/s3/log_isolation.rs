@@ -214,11 +214,7 @@ async fn reject_mixed_readers_before_they_can_advance_another_logs_cursor() {
         let fragments = factories(&store, "live").0.make_consumer().await.unwrap();
         let manifests = factories(&other, prefix).1.make_consumer().await.unwrap();
         assert!(matches!(
-            LogReader::new(Default::default(), fragments.clone(), manifests.clone()),
-            Err(Error::MismatchedLogTarget)
-        ));
-        assert!(matches!(
-            LogReader::open(Default::default(), fragments, manifests).await,
+            LogReader::new(Default::default(), fragments, manifests),
             Err(Error::MismatchedLogTarget)
         ));
 

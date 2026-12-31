@@ -11,11 +11,7 @@ use s3wal::{
     S3ManifestManagerFactory,
 };
 
-type DefaultLogWriter = LogWriter<
-    (s3wal::FragmentSeqNo, s3wal::LogPosition),
-    s3wal::S3FragmentManagerFactory,
-    s3wal::S3ManifestManagerFactory,
->;
+type DefaultLogWriter = s3wal::S3LogWriter;
 
 async fn writer_thread(
     writer: Arc<DefaultLogWriter>,

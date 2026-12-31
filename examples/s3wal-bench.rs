@@ -32,11 +32,7 @@ impl Default for Options {
     }
 }
 
-type DefaultLogWriter = LogWriter<
-    (s3wal::FragmentSeqNo, s3wal::LogPosition),
-    s3wal::S3FragmentManagerFactory,
-    s3wal::S3ManifestManagerFactory,
->;
+type DefaultLogWriter = s3wal::S3LogWriter;
 
 async fn append_once(mut guac: Guacamole, log: Arc<DefaultLogWriter>) {
     let mut record = vec![0; 1 << 13];

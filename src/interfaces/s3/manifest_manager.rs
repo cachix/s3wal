@@ -736,7 +736,7 @@ impl ManifestManager {
 }
 
 #[async_trait::async_trait]
-impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
+impl ManifestPublisher for ManifestManager {
     /// Signal log contention to anyone writing on the manifest.
     fn shutdown(&self) {
         let (fragments, garbage) = {

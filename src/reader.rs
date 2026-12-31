@@ -5,10 +5,7 @@ use setsum::Setsum;
 use crate::storage::Storage;
 
 use crate::interfaces::s3;
-use crate::interfaces::{
-    FragmentConsumer, FragmentManagerFactory, FragmentPointer, ManifestConsumer,
-    ManifestManagerFactory,
-};
+use crate::interfaces::{FragmentConsumer, ManifestConsumer};
 use crate::{
     CursorWitness, Error, Fragment, FragmentSeqNo, LogPosition, LogReaderOptions, Manifest,
     ManifestAndWitness, ManifestBoundsAndWitness, ScrubError, ScrubSuccess, Snapshot,
@@ -190,21 +187,17 @@ impl Scan {
 /// LogReader is a reader for the log.
 #[derive(Clone)]
 pub struct LogReader<
-    P: FragmentPointer = (FragmentSeqNo, LogPosition),
     FC: FragmentConsumer = s3::S3FragmentPuller,
-    MC: ManifestConsumer<P> = s3::ManifestReader,
+    MC: ManifestConsumer = s3::ManifestReader,
 > {
     _options: LogReaderOptions,
     fragment_consumer: FC,
     manifest_consumer: MC,
     cache: Option<Arc<dyn SnapshotCache>>,
     pub(crate) replay_cache: Arc<crate::snapshot_cache::RecentSnapshots>,
-    _phantom_p: std::marker::PhantomData<P>,
 }
 
-impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> std::fmt::Debug
-    for LogReader<P, FC, MC>
-{
+impl<FC: FragmentConsumer, MC: ManifestConsumer> std::fmt::Debug for LogReader<FC, MC> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogReader")
             .field("_options", &self._options)
@@ -212,7 +205,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> std::fmt
     }
 }
 
-impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReader<P, FC, MC> {
+impl<FC: FragmentConsumer, MC: ManifestConsumer> LogReader<FC, MC> {
     /// Pair consumers for one log. Returns [Error::MismatchedLogTarget]
     /// if they use different object store clients or prefixes.
     pub fn new(
@@ -231,16 +224,7 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
             manifest_consumer,
             cache: None,
             replay_cache: Default::default(),
-            _phantom_p: std::marker::PhantomData,
         })
-    }
-
-    pub async fn open(
-        options: LogReaderOptions,
-        fragment_consumer: FC,
-        manifest_consumer: MC,
-    ) -> Result<Self, Error> {
-        Self::new(options, fragment_consumer, manifest_consumer)
     }
 
     // Only the stream clone opts in. Scrub and receipt reconciliation
@@ -641,29 +625,16 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
     }
 }
 
-impl LogReader<(FragmentSeqNo, LogPosition), s3::S3FragmentPuller, s3::ManifestReader> {
-    /// Open a LogReader with the classic S3-backed BatchManager and ManifestManager bindings.
-    ///
-    /// This is a convenience method that creates placeholder publishers since the LogReader
-    /// primarily uses storage directly for reading operations.
+impl LogReader<s3::S3FragmentPuller, s3::ManifestReader> {
+    /// Open the S3 readers for one target without constructing a writer.
     pub async fn open_classic(
         options: LogReaderOptions,
         storage: Arc<Storage>,
         prefix: String,
     ) -> Result<Self, Error> {
-        let write = crate::LogWriterOptions::default();
-        let (fragment_factory, manifest_factory) = s3::create_s3_factories(
-            write,
-            options.clone(),
-            Arc::clone(&storage),
-            prefix.clone(),
-            "classic-reader".to_string(),
-            Arc::new(()),
-            Arc::new(()),
-        );
-        let fragment_consumer = fragment_factory.make_consumer().await?;
-        let manifest_consumer = manifest_factory.make_consumer().await?;
-        Self::open(options, fragment_consumer, manifest_consumer).await
+        let fragments = s3::S3FragmentPuller::new(storage.clone(), prefix.clone());
+        let manifests = s3::ManifestReader::new(options.clone(), storage, prefix, Arc::new(()));
+        Self::new(options, fragments, manifests)
     }
 }
 
@@ -697,12 +668,11 @@ mod tests {
             standard.manifest_consumer.throttle(),
             crate::ThrottleOptions::default()
         );
-        let opened = LogReader::open(
+        let opened = LogReader::new(
             options.clone(),
             standard.fragment_consumer,
             standard.manifest_consumer,
         )
-        .await
         .unwrap();
         assert_eq!(opened.manifest_consumer.throttle(), options.throttle);
     }
@@ -717,7 +687,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for TrackingManifestConsumer {
+    impl ManifestConsumer for TrackingManifestConsumer {
         fn manifest_target(&self) -> (&Storage, &str) {
             (&self.storage, "test")
         }
@@ -986,7 +956,7 @@ mod tests {
         let storage = Arc::new(Storage::in_memory());
         let reader = LogReader::new(
             LogReaderOptions::default(),
-            crate::S3FragmentPuller::new(Default::default(), storage.clone(), "test".into()),
+            crate::S3FragmentPuller::new(storage.clone(), "test".into()),
             TrackingManifestConsumer {
                 storage,
                 bounds: Some(expected.clone()),
@@ -1025,7 +995,7 @@ mod tests {
         let storage = Arc::new(Storage::in_memory());
         let reader = LogReader::new(
             LogReaderOptions::default(),
-            crate::S3FragmentPuller::new(Default::default(), storage.clone(), "test".into()),
+            crate::S3FragmentPuller::new(storage.clone(), "test".into()),
             TrackingManifestConsumer {
                 storage,
                 bounds: None,
@@ -4212,7 +4182,6 @@ mod tests {
         // Create factories pointing to a prefix with no manifest.
         let fragment_factory = crate::S3FragmentManagerFactory {
             write: writer_options.clone(),
-            read: LogReaderOptions::default(),
             storage: storage.clone(),
             prefix: prefix.clone(),
             mark_dirty: Arc::new(()),

@@ -1,8 +1,8 @@
 use object_store::Attributes;
 
 use crate::interfaces::s3::{manifest_manager::install_snapshot, ManifestReservation};
-use crate::interfaces::{FragmentPointer, FragmentPublisher, ManifestManagerFactory};
-use crate::{Error, Fragment, Limits, LogPosition, LogReaderTrait, Manifest};
+use crate::interfaces::{FragmentPublisher, ManifestManagerFactory};
+use crate::{Error, Fragment, Limits, LogPosition, LogReader, Manifest};
 
 const PAGE_FILES: u64 = 256;
 const IN_FLIGHT_FILES: usize = 8;
@@ -21,12 +21,8 @@ const IN_FLIGHT_BYTES: u64 = 4 * 1024 * 1024;
 /// call to [`crate::create_s3_factories`]. A nonempty copy reserves the
 /// destination before uploading. If interrupted, check for a completed
 /// manifest before retrying with a fresh prefix.
-pub async fn copy<
-    P: FragmentPointer,
-    FP: FragmentPublisher<FragmentPointer = P>,
-    MF: ManifestManagerFactory<FragmentPointer = P>,
->(
-    reader: &dyn LogReaderTrait,
+pub async fn copy<FP: FragmentPublisher, MF: ManifestManagerFactory>(
+    reader: &LogReader,
     offset: LogPosition,
     fragment_publisher: &FP,
     manifest_factory: MF,
@@ -110,7 +106,7 @@ pub async fn copy<
 // Keep the read and its matching upload in the same future. A stalled
 // destination therefore applies backpressure to the next source read.
 async fn transfer_page<FP: FragmentPublisher>(
-    reader: &dyn LogReaderTrait,
+    reader: &LogReader,
     fragment_publisher: &FP,
     fragment_attributes: &Option<Attributes>,
     mut remaining: &[Fragment],
@@ -134,8 +130,7 @@ async fn transfer_page<FP: FragmentPublisher>(
         futures::future::try_join_all(batch.iter().map(|fragment| {
             let attributes = fragment_attributes.clone();
             async move {
-                let pointer = FP::FragmentPointer::try_create(fragment.seq_no, fragment.start)
-                    .ok_or_else(|| Error::internal(file!(), line!()))?;
+                let pointer = (fragment.seq_no, fragment.start);
                 let (_, messages, _, ts) = reader.read_records(fragment).await?;
                 let messages = messages.into_iter().map(|(_, data)| data).collect();
                 fragment_publisher
