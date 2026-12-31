@@ -1,10 +1,11 @@
 # Frozen s3wal objects
 
-The `v3/` fixture contains a complete log with its prefix stripped.
-It uses the fragment, snapshot and receipt bytes captured from
-[`a7834e9`](https://github.com/cachix/s3wal/commit/a7834e9f4408e825f292dec085023697dfa99e06),
-a v3 manifest and the equivalent compaction checkpoint in
-`cursor/REGISTRY`. The test restores the objects unchanged into an
+The `v4/` fixture contains a complete log with its prefix stripped.
+It uses fragment and snapshot bytes from
+[`a7834e9`](https://github.com/cachix/s3wal/commit/a7834e9f4408e825f292dec085023697dfa99e06).
+The captured receipt fields were independently encoded as checksummed
+claim pages. The fixture has a v4 manifest and the equivalent compaction
+checkpoint in `cursor/REGISTRY`. The test restores the objects unchanged into an
 empty store. Keep the bytes fixed so changing both the reader and
 the writer cannot hide a format change.
 

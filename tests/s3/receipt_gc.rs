@@ -120,7 +120,7 @@ impl ObjectStore for Gate {
             self.pause(At::BeforeCreate).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
-        if create && path.as_ref().contains("/idempotency/v1/") {
+        if create && path.as_ref().contains("/idempotency/claims/") {
             self.pause(At::BeforeClaim).await;
         }
         if !create && path.as_ref().contains("/idempotency/") {
@@ -146,7 +146,7 @@ impl ObjectStore for Gate {
         ) {
             if path.as_ref().ends_with("/MANIFEST") {
                 self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
-            } else if !create && path.as_ref().contains("/idempotency/v1/") {
+            } else if !create && path.as_ref().contains("/idempotency/claims/") {
                 self.pause(At::ReceiptConflict).await;
             }
         }
@@ -260,8 +260,8 @@ async fn limited_compaction_leaves_the_writer_available() {
     let records = vec![("a", vec![1]), ("b", vec![2]), ("c", vec![3])];
     let positions = writer.append_keyed(records.clone()).await.unwrap();
     let reads = gate.reads.load(Ordering::Relaxed);
-    let options =
-        s3wal::ReceiptCompactionOptions::default().with_read_limit(std::num::NonZeroUsize::MIN);
+    let options = s3wal::ReceiptCompactionOptions::default()
+        .with_page_concurrency(std::num::NonZeroUsize::MIN);
     let compact = gate
         .hold(
             At::ReceiptRead,
@@ -278,59 +278,53 @@ async fn limited_compaction_leaves_the_writer_available() {
 }
 
 #[tokio::test]
-async fn receipt_delete_batches_are_per_call_and_include_the_last_partial_batch() {
-    use std::num::NonZeroUsize;
+async fn shared_receipt_pages_bound_claims_and_retire_by_conditional_put() {
     let requests = crate::requests::Requests::default();
     let disk = crate::support::store_with_connector(requests.clone());
     let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
-    let batch = NonZeroUsize::new(256).unwrap();
-    let options = s3wal::ReceiptCompactionOptions::default()
-        .with_read_limit(NonZeroUsize::new(16).unwrap())
-        .with_delete_batches(batch, NonZeroUsize::new(2).unwrap());
-    // Maintenance jobs must still be usable from multithreaded executors.
-    fn assert_send(_: impl Send) {}
-    assert_send(writer.compact_receipts_with_options(options));
-    assert_send(writer.cleanup_receipt_archive());
-    assert_send(s3wal::compact_receipts_with_options(
-        &Storage::new(disk.clone()),
-        PREFIX,
-        options,
-    ));
+    let store = Storage::new(disk);
     for round in 0..2 {
-        let records: Vec<_> = (0..2 * batch.get() + 1)
+        let records: Vec<_> = (0..513usize)
             .map(|i| (format!("group-{round}-{i}"), i.to_be_bytes().to_vec()))
             .collect();
-        let positions = writer.append_keyed(records.clone()).await.unwrap();
         requests.take();
-        let count = if round == 0 {
-            writer.compact_receipts_with_options(options).await.unwrap()
-        } else {
-            writer.compact_receipts().await.unwrap()
-        };
-        assert_eq!(count, records.len());
+        let positions = writer.append_keyed(records.clone()).await.unwrap();
+        let [_, _, _, writes] = requests.take();
+        let pages = store
+            .list_prefix(&format!("{PREFIX}/idempotency/claims"))
+            .await
+            .unwrap()
+            .len();
+        assert!(pages <= 64 && writes <= 3 * 64 + 2);
+        assert_eq!(
+            crate::receipts::live_receipts(&store, PREFIX).await,
+            records.len()
+        );
+        requests.take();
+        assert_eq!(writer.compact_receipts().await.unwrap(), records.len());
         let [_, _, deletes, _] = requests.take();
         if std::env::var_os("S3WAL_TEST_ENDPOINT").is_some() {
-            // The first group takes 256 + 256 + 1 keys. The default call
-            // replaces a small tree, then retires all 513 keys at once.
-            assert_eq!(deletes, if round == 0 { 3 } else { 2 });
+            // Only the second compaction has obsolete archive objects.
+            assert_eq!(deletes, round);
         }
+        assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
         assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
     }
     writer.close().await.unwrap();
-    let storage = Storage::new(disk);
-    assert!(storage
-        .list_prefix(&format!("{PREFIX}/idempotency/v1"))
-        .await
-        .unwrap()
-        .is_empty());
 }
 
 #[tokio::test]
 async fn compaction_refills_reads_while_a_receipt_is_slow() {
     let (gate, store) = network();
     let writer = open(&store, "compact").await;
-    let records: Vec<_> = (0..64).map(|i| (format!("order-{i}"), vec![i])).collect();
+    let records: Vec<_> = (0..128).map(|i| (format!("order-{i}"), vec![i])).collect();
     let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let pages = store
+        .list_prefix(&format!("{PREFIX}/idempotency/claims"))
+        .await
+        .unwrap()
+        .len();
+    assert!(pages > 32);
     let reads = gate.reads.load(Ordering::Relaxed);
     let puts = gate.manifest_puts.load(Ordering::Relaxed);
     let mut compact = gate.hold(At::ReceiptRead, writer.compact_receipts()).await;
@@ -339,7 +333,7 @@ async fn compaction_refills_reads_while_a_receipt_is_slow() {
     tokio::select! {
         result = &mut compact => panic!("published before the last read: {result:?}"),
         result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while gate.reads.load(Ordering::Relaxed) < reads + records.len() {
+            while gate.reads.load(Ordering::Relaxed) < reads + pages {
                 tokio::task::yield_now().await;
             }
         }) => result.expect("a slow GET blocked the rest of the group"),
@@ -654,7 +648,7 @@ async fn check_pending_fragment(
 ) {
     let mut pending = Vec::new();
     for path in store
-        .list_prefix(&format!("{PREFIX}/idempotency/v1"))
+        .list_prefix(&format!("{PREFIX}/idempotency/claims"))
         .await
         .unwrap()
     {
@@ -664,7 +658,7 @@ async fn check_pending_fragment(
     let root = format!("{PREFIX}/manifest/MANIFEST");
     let saved = store.get(&root).await.unwrap();
     let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    let entry = &mut json["s3wal-v3"]["fragments"][0];
+    let entry = &mut json["s3wal-v4"]["fragments"][0];
     // Both changes leave the object, CRC and logical record checksum intact.
     if wrong_size {
         entry["num_bytes"] = (entry["num_bytes"].as_u64().unwrap() - 1).into();
@@ -1443,18 +1437,23 @@ async fn partial_move_with_a_free_slot_requires_individual_recovery() {
 async fn stale_member_index_cannot_complete_an_identical_neighbor() {
     let (gate, store) = network();
     let seed = open(&store, "seed").await;
-    assert_eq!(seed.append_once("old", vec![7]).await.unwrap(), pos(1));
+    assert_eq!(seed.append_once("earlier", vec![7]).await.unwrap(), pos(1));
     let writer = open(&store, "batch").await;
     let peer = open(&store, "retry").await;
 
-    // Removing "old" shifts "a" from index 1 to 0 and "b" from 2 to 1.
+    // Both new keys share a page. Removing "earlier" shifts their
+    // indices together, from 1 and 2 to 0 and 1.
     // Hold a retry with the provisional receipt.
-    let entries = vec![("old", vec![7]), ("a", vec![7]), ("b", vec![7])];
+    let entries = vec![
+        ("earlier", vec![7]),
+        ("order-10", vec![7]),
+        ("order-19", vec![7]),
+    ];
     let batch = gate
         .hold(At::BeforeReceiptUpdate, writer.append_keyed(entries))
         .await;
     let retry = gate
-        .hold(At::ReceiptRead, peer.append_once("a", vec![7]))
+        .hold(At::ReceiptRead, peer.append_once("order-10", vec![7]))
         .await;
     gate.resume.notify_one();
     // Crash the batch writer after publication. Both records have the
@@ -1465,8 +1464,14 @@ async fn stale_member_index_cannot_complete_an_identical_neighbor() {
     gate.resume.notify_one();
     assert_eq!(retry.await.unwrap(), pos(2));
     let audit = open(&store, "audit").await;
-    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(3));
-    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(
+        audit.append_once("order-19", vec![7]).await.unwrap(),
+        pos(3)
+    );
+    assert_eq!(
+        audit.append_once("order-10", vec![7]).await.unwrap(),
+        pos(2)
+    );
     assert_eq!(audit.append(vec![4]).await.unwrap(), pos(4));
     assert_eq!(replay(&store, 1).await, [7, 7, 7, 4]);
 }

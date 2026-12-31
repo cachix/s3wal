@@ -1,6 +1,7 @@
 //! Advisory queue for hot prefixes. Tickets never authorize a write.
 //! The fragment create, receipt checks and manifest CAS still fence it.
-use super::{now_micros, Duration, Instant, PutMode, S3LogWriter, StorageError, Uuid};
+use super::{now_micros, Duration, Instant, S3LogWriter, Uuid};
+use crate::storage::{PutMode, StorageError};
 use futures::{StreamExt, TryStreamExt};
 
 const STALE_HEAD: Duration = Duration::from_secs(2);

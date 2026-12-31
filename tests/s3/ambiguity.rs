@@ -28,7 +28,8 @@ enum Fault {
     DeleteUnavailable,
     SecondDeleteUnavailable,
     BlockSecondBatch,
-    BlockAllDeletes,
+    BlockRetirement,
+    SecondRetirementUnavailable,
     FlatListingOnly,
 }
 
@@ -37,6 +38,7 @@ struct FaultStore {
     inner: Arc<InMemory>,
     triggered: AtomicBool,
     delete_calls: AtomicUsize,
+    page_writes: AtomicUsize,
     attempts: std::sync::Mutex<Vec<(Path, PutPayload)>>,
     fault: Fault,
     fail_readback: AtomicBool,
@@ -53,12 +55,26 @@ impl std::fmt::Display for FaultStore {
 #[async_trait::async_trait]
 impl ObjectStore for FaultStore {
     async fn put_opts(&self, k: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+        if k.as_ref().contains("/idempotency/claims/") {
+            let call = self.page_writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fault == Fault::BlockRetirement {
+                self.stored.notify_one();
+                return std::future::pending().await;
+            }
+            if self.fault == Fault::SecondRetirementUnavailable && call == 2 {
+                return Err(Error::Generic {
+                    store: "receipt retirement offline",
+                    source: std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                });
+            }
+        }
         if matches!(
             self.fault,
             Fault::DeleteUnavailable
                 | Fault::SecondDeleteUnavailable
                 | Fault::BlockSecondBatch
-                | Fault::BlockAllDeletes
+                | Fault::BlockRetirement
+                | Fault::SecondRetirementUnavailable
                 | Fault::FlatListingOnly
         ) {
             return self.inner.put_opts(k, p, o).await;
@@ -177,9 +193,7 @@ impl ObjectStore for FaultStore {
         x: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let call = self.delete_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fault == Fault::BlockAllDeletes
-            || (self.fault == Fault::BlockSecondBatch && call == 2)
-        {
+        if self.fault == Fault::BlockSecondBatch && call == 2 {
             self.stored.notify_one();
             return Box::pin(futures::stream::pending());
         }
@@ -843,10 +857,10 @@ async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
 }
 
 #[tokio::test]
-async fn receipt_delete_batches_bound_active_streams_and_leave_the_writer_available() {
+async fn receipt_retirement_bounds_active_updates_and_leaves_the_writer_available() {
     use std::num::NonZeroUsize;
     let store = Arc::new(FaultStore {
-        fault: Fault::BlockAllDeletes,
+        fault: Fault::BlockRetirement,
         ..Default::default()
     });
     let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
@@ -855,16 +869,16 @@ async fn receipt_delete_batches_bound_active_streams_and_leave_the_writer_availa
     seed.close().await.unwrap();
     let writer = s3wal::open(store.clone(), "test").await.unwrap();
     let two = NonZeroUsize::new(2).unwrap();
-    let options = s3wal::ReceiptCompactionOptions::default().with_delete_batches(two, two);
+    let options = s3wal::ReceiptCompactionOptions::default().with_page_concurrency(two);
     {
-        // All three batches are ready. Neither active stream can finish.
+        // All five pages are ready. Neither active update can finish.
         let job = tokio::task::unconstrained(writer.compact_receipts_with_options(options));
         tokio::pin!(job);
         tokio::select! {
             done = &mut job => panic!("unexpected completion: {done:?}"),
             _ = store.stored.notified() => {}
         }
-        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
         let reader = s3wal::open_reader(store.inner.clone(), "test")
             .await
             .unwrap();
@@ -892,10 +906,10 @@ async fn receipt_delete_batches_bound_active_streams_and_leave_the_writer_availa
 }
 
 #[tokio::test]
-async fn receipt_delete_batches_resume_after_partial_failure() {
+async fn receipt_retirement_resumes_after_partial_failure() {
     use std::num::NonZeroUsize;
     let store = Arc::new(FaultStore {
-        fault: Fault::SecondDeleteUnavailable,
+        fault: Fault::SecondRetirementUnavailable,
         ..Default::default()
     });
     let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
@@ -903,21 +917,14 @@ async fn receipt_delete_batches_resume_after_partial_failure() {
     let positions = seed.append_keyed(records.clone()).await.unwrap();
     seed.close().await.unwrap();
     let storage = s3wal::Storage::new(store.clone());
-    let options = s3wal::ReceiptCompactionOptions::default()
-        .with_delete_batches(NonZeroUsize::new(3).unwrap(), NonZeroUsize::new(2).unwrap());
+    let options =
+        s3wal::ReceiptCompactionOptions::default().with_page_concurrency(NonZeroUsize::MIN);
     assert!(matches!(
         s3wal::compact_receipts_with_options(&storage, "test", options).await,
         Err(s3wal::Error::StorageError(_))
     ));
-    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        storage
-            .list_prefix("test/idempotency/v1")
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(crate::receipts::live_receipts(&storage, "test").await, 4);
     let writer = s3wal::open(store.clone(), "test").await.unwrap();
     assert_eq!(
         writer.append_keyed(records.clone()).await.unwrap(),
@@ -925,7 +932,7 @@ async fn receipt_delete_batches_resume_after_partial_failure() {
     );
     assert_eq!(
         writer.compact_receipts_with_options(options).await.unwrap(),
-        2
+        4
     );
     assert_eq!(writer.compact_receipts().await.unwrap(), 0);
     assert_eq!(writer.append_keyed(records).await.unwrap(), positions);

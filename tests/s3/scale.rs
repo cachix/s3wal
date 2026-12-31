@@ -35,7 +35,7 @@ async fn compacted_keys_survive_collection_and_mixed_retries() {
     assert_eq!(compact_receipts(&store, PREFIX).await.unwrap(), 4);
     assert_eq!(
         store
-            .list_prefix(&format!("{PREFIX}/idempotency"))
+            .list_prefix(&format!("{PREFIX}/idempotency/archive"))
             .await
             .unwrap()
             .len(),
@@ -176,7 +176,8 @@ async fn scale_costs() {
     let elapsed = start.elapsed();
     let io = requests.take();
     let after = footprint(client.as_ref()).await;
-    assert!(after.0 < before.0 && after.1 < before.1);
+    assert!(after.1 < before.1);
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
     eprintln!(
         "merge before={before:?} after={after:?} elapsed_ms={} requests={io:?}",
         elapsed.as_millis()

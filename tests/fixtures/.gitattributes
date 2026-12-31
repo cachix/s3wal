@@ -1,5 +1,5 @@
-v3/** -text
-v3/log/** binary
-v3/idempotency/** binary
+v4/** -text
+v4/log/** binary
+v4/idempotency/** binary
 archive/** -text
 archive/idempotency/** binary

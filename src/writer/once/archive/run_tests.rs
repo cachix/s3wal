@@ -16,7 +16,7 @@ fn records(start: usize, n: usize) -> Entries {
 }
 
 // Three separate pages exercise a base large enough to buffer runs without
-// populating thousands of individual receipt objects.
+// populating thousands of receipt rows.
 async fn three_pages(store: &Storage) -> String {
     let mut merge = Merge::new(store, "log");
     let mut children = Children::new();
@@ -429,7 +429,6 @@ async fn idle_compactors_resume_ranges_after_cleanup() {
         &store,
         "log",
         Change::Compact(&records(FOLD_AT - GROUP, GROUP), &Archive::default()),
-        DeleteBatches::ARCHIVE,
     )
     .await
     .unwrap();
@@ -595,7 +594,6 @@ async fn sweep_rotates_a_layered_root_without_losing_shared_pages() {
         &store,
         "log",
         Change::Compact(&records(0, 32), &Archive::default()),
-        DeleteBatches::ARCHIVE,
     )
     .await
     .unwrap();
@@ -603,7 +601,6 @@ async fn sweep_rotates_a_layered_root_without_losing_shared_pages() {
         &store,
         "log",
         Change::Compact(&records(32, 2), &Archive::default()),
-        DeleteBatches::ARCHIVE,
     )
     .await
     .unwrap();
@@ -696,7 +693,7 @@ async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
     keys.sort_by_key(|key| hash(key.as_bytes()));
 
     // Create an archive over real positions, leaving the hot copies
-    // to model an interruption between publication and receipt deletion.
+    // to model an interruption between publication and receipt retirement.
     let mut merge = Merge::new(&store, "log");
     let mut children = Children::new();
     for key in &keys[1..] {
@@ -980,52 +977,82 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
         )
         .await
         .unwrap();
-    let hot = "log/idempotency/v1/";
-    let path = |i| format!("{hot}{}", key(i));
-    // Key 0 is an obsolete claim for an already archived key. Key 1
-    // disappeared after listing. Key 2 is still a live pending claim.
-    let mut receipt = Receipt::pending(hash(b"other"), &manifest, 1).unwrap();
-    for i in 0..GROUP + 3 {
-        if i == 1 {
-            continue;
+    let hot = "log/idempotency/claims/";
+    let cache = hot::Hot::default();
+    let mut ids = Vec::new();
+    let mut keys = Vec::new();
+    // Exactly 64 full primary pages. The first page also spills one
+    // extra key to its child. A missing page comes first in the scan.
+    for shard in 0..64 {
+        let start = keys.len();
+        let size = hot::CAPACITY + usize::from(shard == 0);
+        let mut rows = Vec::new();
+        for n in 0..size {
+            let hash_key = if shard == 0 && n == 0 {
+                key(0)
+            } else {
+                format!("{:02x}{:062x}", shard * 4, n + 1)
+            };
+            let mut receipt = Receipt::pending(hash(b"other"), &manifest, 1).unwrap();
+            receipt.position = LogPosition::from_offset(keys.len() as u64 + 1);
+            keys.push(hash_key);
+            rows.push(if shard == 0 && n < 2 {
+                hot::Row::Pending(receipt)
+            } else {
+                hot::Row::Committed(receipt.payload, receipt.position)
+            });
         }
-        receipt.committed = i >= 3;
-        receipt.position = LogPosition::from_offset(i as u64 + 1);
-        receipt
-            .save(&store, &path(i), PutMode::Create)
-            .await
-            .unwrap()
-            .unwrap();
+        let proposed: Vec<_> = keys[start..]
+            .iter()
+            .map(String::as_str)
+            .zip(&rows)
+            .collect();
+        let pages = cache.claim(&store, "log", &proposed).await.unwrap();
+        ids.push(pages[0].path.clone());
     }
-    let cache = Archive::default();
-    let mut paths = futures::stream::iter((0..GROUP + 3).map(|i| Ok(path(i)))).boxed();
-    let first = load_group(&store, "log", hot, &cache, RECEIPT_READS, &mut paths)
+    let child = format!("{hot}000");
+    let archive = Archive::default();
+    let mut paths = futures::stream::iter(
+        std::iter::once(format!("{hot}003"))
+            .chain(ids)
+            .chain([child.clone()])
+            .map(Ok),
+    )
+    .boxed();
+    let first = load_group(&store, "log", hot, &archive, PAGE_CONCURRENCY, &mut paths)
         .await
         .unwrap();
     assert!(first.more);
-    assert_eq!(first.retire.len(), GROUP);
-    assert_eq!(first.entries.len(), GROUP - 1);
-    assert!(first.retire.contains(&path(0)));
-    assert!(!first.retire.contains(&path(1)));
-    assert!(!first.retire.contains(&path(2)));
-    assert_eq!(first.entries.last_key_value().unwrap().0, &key(GROUP + 1));
-    let last = load_group(&store, "log", hot, &cache, RECEIPT_READS, &mut paths)
+    assert_eq!(
+        first
+            .retire
+            .iter()
+            .map(|(_, keys)| keys.len())
+            .sum::<usize>(),
+        GROUP - 1
+    );
+    assert_eq!(first.entries.len(), GROUP - 2);
+    assert!(!first.entries.contains_key(&keys[0]));
+    assert!(!first.entries.contains_key(&keys[1]));
+    let last = load_group(&store, "log", hot, &archive, PAGE_CONCURRENCY, &mut paths)
         .await
         .unwrap();
     assert!(!last.more);
-    assert_eq!(last.retire, [path(GROUP + 2)]);
+    assert_eq!(last.retire.len(), 1);
+    assert_eq!(last.retire[0].0.path, child);
     assert_eq!(last.entries.len(), 1);
-    // Exercise the same path through real listing, publication and deletion.
-    assert_eq!(compact_receipts(&store, "log").await.unwrap(), GROUP + 1);
-    assert_eq!(
-        store.list_prefix("log/idempotency/v1").await.unwrap(),
-        [path(2)]
-    );
+    assert_eq!(compact_receipts(&store, "log").await.unwrap(), GROUP);
+    let primary = hot::Page::load(&store, &format!("{hot}00"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(primary.body.rows.len(), 1);
+    assert!(primary.body.rows.contains_key(&keys[1]));
     assert_eq!(compact_receipts(&store, "log").await.unwrap(), 0);
-    for i in [3, GROUP + 1, GROUP + 2] {
+    for i in [3, hot::CAPACITY, GROUP] {
         assert_eq!(
             Archive::default()
-                .lookup(&store, "log", &key(i), &hash(b"other"))
+                .lookup(&store, "log", &keys[i], &hash(b"other"))
                 .await
                 .unwrap(),
             Some(LogPosition::from_offset(i as u64 + 1))
@@ -1046,18 +1073,18 @@ async fn invalid_receipt_after_the_read_window_aborts_the_whole_group() {
         )
         .await
         .unwrap();
-    let mut receipt = Receipt::pending(hash(b"payload"), &manifest, 1).unwrap();
-    receipt.committed = true;
-    let hot = "log/idempotency/v1";
-    let valid = RECEIPT_READS.get() + 2;
+    let receipt = hot::Row::Committed(hash(b"payload"), LogPosition::MIN);
+    let hot = "log/idempotency/claims";
+    let valid = PAGE_CONCURRENCY.get() + 2;
+    let cache = hot::Hot::default();
     for i in 0..valid {
-        receipt
-            .save(&store, &format!("{hot}/{}", key(i)), PutMode::Create)
+        let key = format!("{:02x}{:062x}", i * 4, i);
+        cache
+            .claim(&store, "log", &[(&key, &receipt)])
             .await
-            .unwrap()
             .unwrap();
     }
-    let last = format!("{hot}/{}", key(valid));
+    let last = format!("{hot}/{valid:02x}");
     store
         .put_bytes(&last, vec![1], PutMode::Create.into())
         .await

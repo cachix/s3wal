@@ -137,7 +137,7 @@ impl State {
                 emit(next);
             }
         }
-        // Publishing the archive precedes deleting the individual receipt.
+        // Publishing the archive precedes retiring the receipt row.
         if let Some(Done(slot)) = self.receipt {
             if self.archived.is_none() {
                 emit(Self {

@@ -106,7 +106,11 @@ async fn start_readers(
 }
 
 async fn soak(writers: usize, duration: Duration) {
-    let requests = Requests::default();
+    let counts = Arc::new(crate::requests::WriterRequests::default());
+    let requests = Requests {
+        writers: Some(counts.clone()),
+        ..Default::default()
+    };
     let (rtt, disk) = clients(requests.clone());
     let client = || Arc::new(Storage::new(disk()));
     let storage = client();
@@ -146,6 +150,18 @@ async fn soak(writers: usize, duration: Duration) {
         });
     }
     requests.take();
+    let take_writer_counts = || {
+        [
+            &counts.page_gets,
+            &counts.page_unchanged,
+            &counts.page_bytes,
+            &counts.page_puts,
+            &counts.page_conflicts,
+            &counts.ticket_heads,
+        ]
+        .map(|n| n.swap(0, Ordering::Relaxed))
+    };
+    take_writer_counts();
     requests.rtt_ms.store(rtt.into(), Ordering::Relaxed);
     barrier.wait().await;
     let results = producers.join_all().await;
@@ -154,6 +170,11 @@ async fn soak(writers: usize, duration: Duration) {
     let calls = requests.take();
     let http = calls.iter().sum::<u64>();
     let [gets, lists, deletes, other] = calls;
+    let [page_gets, unchanged, bytes, page_puts, page_conflicts, ticket_heads] =
+        take_writer_counts();
+    assert!(unchanged <= page_gets && page_gets <= gets);
+    assert!(page_puts + ticket_heads <= other && page_conflicts <= page_puts);
+    eprintln!("soak_pages gets={page_gets} unchanged={unchanged} bytes={bytes} puts={page_puts} conflicts={page_conflicts} ticket_heads={ticket_heads}");
     eprintln!("soak_requests gets={gets} lists={lists} deletes={deletes} other={other}");
     if let Some(readers) = readers {
         stop.send(true).unwrap();

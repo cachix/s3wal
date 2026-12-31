@@ -367,7 +367,7 @@ async fn sweep_rejects_a_boundary_inside_a_live_snapshot() {
     let path = format!("{PREFIX}/manifest/MANIFEST");
     let bytes = storage.get(&path).await.unwrap();
     let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let root = &mut json["s3wal-v3"];
+    let root = &mut json["s3wal-v4"];
     assert_eq!(root["initial_seq_no"], 3);
     assert!(!root["snapshots"].as_array().unwrap().is_empty());
     root["initial_seq_no"] = 4.into();

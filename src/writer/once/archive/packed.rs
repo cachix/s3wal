@@ -1,4 +1,5 @@
 //! Verify each immutable object's digest before decoding its packed contents.
+use super::super::BATCH;
 use super::{
     block_size, runs::Run, Children, Directory, Entries, Error, Filter, Index, Link, LogPosition,
     Merge, PageKind, Tree, Uuid, DEPTH, PAGE,
@@ -8,8 +9,7 @@ use std::sync::Arc;
 const DIRECTORY: &[u8] = b"S3WD\x03";
 const PAGE_V1: &[u8] = b"S3WP\x01";
 const HEADER: usize = PAGE_V1.len() + 16; // Fresh nonce on each proposal.
-const BATCH: &str = "batch-v1:";
-// Key digest, payload digest, single/batch flag, big-endian log offset.
+                                          // Key digest, payload digest, single/batch flag, big-endian log offset.
 const WIDTH: usize = 32 + 32 + 1 + 8;
 pub(super) type Row = [u8; WIDTH];
 

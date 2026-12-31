@@ -13,6 +13,8 @@ mod mocks;
 mod pins;
 mod randomized;
 mod receipt_gc;
+#[path = "../common/receipts.rs"]
+mod receipts;
 mod requests;
 mod rustfs_restart;
 mod s3_00_empty_and_initialize;

@@ -94,9 +94,10 @@ impl HttpService for Client {
             )
             .unwrap();
         }
-        let receipt = path.contains("/idempotency/v1/");
+        let receipt = path.contains("/idempotency/claims/");
         let matches = match self.hook.cut {
-            Some(Cut::Claim) => receipt && !update,
+            // A fresh claim can share a page created by another writer.
+            Some(Cut::Claim) => receipt,
             Some(Cut::Fragment) => fragment,
             Some(Cut::Publication) => path.ends_with("/manifest/MANIFEST"),
             Some(Cut::Update) => receipt && update,

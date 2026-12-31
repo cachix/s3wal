@@ -1,4 +1,4 @@
-//! Read frozen v3 objects without rewriting them.
+//! Read frozen v4 objects without rewriting them.
 //! See fixtures/README.md for the source revision and expected contents.
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use s3wal::{
 };
 use serde_json::{json, Value};
 
-const ROOT: &[u8] = include_bytes!("fixtures/v3/manifest/MANIFEST");
+const ROOT: &[u8] = include_bytes!("fixtures/v4/manifest/MANIFEST");
 const MANIFEST: &str = "log/manifest/MANIFEST";
 
 fn pos(n: u64) -> LogPosition {
@@ -18,7 +18,7 @@ fn pos(n: u64) -> LogPosition {
 }
 
 async fn restore() -> (Arc<InMemory>, Storage) {
-    restore_fixture("v3").await
+    restore_fixture("v4").await
 }
 
 async fn restore_fixture(fixture: &str) -> (Arc<InMemory>, Storage) {
@@ -103,7 +103,7 @@ async fn overwrite(storage: &Storage, key: &str, body: &impl serde::Serialize) {
 }
 
 #[tokio::test]
-async fn v3_replay_reconcile_append_collect_and_reopen() {
+async fn v4_replay_reconcile_append_collect_and_reopen() {
     let (store, storage) = restore().await;
     let reader = reader(&storage).await;
     let manifest = decode_manifest(ROOT).unwrap();
@@ -190,7 +190,7 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
     let reader = reader(&storage).await;
     let before = reader.manifest_and_witness().await.unwrap().unwrap();
     let mut json: Value = serde_json::from_slice(ROOT).unwrap();
-    json["s3wal-v3"]["fragments"][0]["seq_no"] = json!(10);
+    json["s3wal-v4"]["fragments"][0]["seq_no"] = json!(10);
     overwrite(&storage, MANIFEST, &json).await;
     let (_, tag) = storage.get_with_e_tag(MANIFEST).await.unwrap();
     assert!(matches!(
@@ -205,7 +205,7 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
 }
 
 #[test]
-fn rejects_bad_v3_roots_and_unsupported_versions() {
+fn rejects_bad_v4_roots_and_unsupported_versions() {
     let original: Value = serde_json::from_slice(ROOT).unwrap();
     for (pointer, value) in [
         ("/initial_seq_no", json!(0)),
@@ -224,7 +224,7 @@ fn rejects_bad_v3_roots_and_unsupported_versions() {
         ("/fragments", json!([])),
     ] {
         let mut bad = original.clone();
-        *bad["s3wal-v3"].pointer_mut(pointer).unwrap() = value;
+        *bad["s3wal-v4"].pointer_mut(pointer).unwrap() = value;
         assert!(
             matches!(
                 decode_manifest(&serde_json::to_vec(&bad).unwrap()),
@@ -234,10 +234,11 @@ fn rejects_bad_v3_roots_and_unsupported_versions() {
         );
     }
     for bad in [
-        original["s3wal-v3"].clone(),
-        json!({"s3wal-v1":original["s3wal-v3"]}),
-        json!({"s3wal-v2":original["s3wal-v3"]}),
-        json!({"s3wal-v4":original["s3wal-v3"]}),
+        original["s3wal-v4"].clone(),
+        json!({"s3wal-v1":original["s3wal-v4"]}),
+        json!({"s3wal-v2":original["s3wal-v4"]}),
+        json!({"s3wal-v3":original["s3wal-v4"]}),
+        json!({"s3wal-v5":original["s3wal-v4"]}),
     ] {
         assert!(matches!(
             decode_manifest(&serde_json::to_vec(&bad).unwrap()),
@@ -250,7 +251,7 @@ fn rejects_bad_v3_roots_and_unsupported_versions() {
 async fn unsupported_manifest_stops_writes_and_receipt_retirement() {
     let (store, storage) = restore().await;
     let root: Value = serde_json::from_slice(ROOT).unwrap();
-    let previous = json!({"s3wal-v2":root["s3wal-v3"]});
+    let previous = json!({"s3wal-v3":root["s3wal-v4"]});
     overwrite(&storage, MANIFEST, &previous).await;
     let keys = storage.list_prefix("log/idempotency").await.unwrap();
     assert!(!keys.is_empty());
@@ -279,7 +280,7 @@ async fn full_scrub_checks_the_sequence_between_leaves_and_the_tail() {
     tail.seq_no = FragmentSeqNo::from_u64(10);
     tail.path = unprefixed_fragment_path(tail.seq_no);
     manifest.scrub().unwrap();
-    overwrite(&storage, MANIFEST, &json!({"s3wal-v3":manifest})).await;
+    overwrite(&storage, MANIFEST, &json!({"s3wal-v4":manifest})).await;
     let reader = reader(&storage).await;
     let errors = reader.scrub(Limits::UNLIMITED).await.unwrap_err();
     assert!(
@@ -336,7 +337,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
     let mut root = decode_manifest(ROOT).unwrap();
     let pointer = &root.snapshots[1];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v3")
+        .join("tests/fixtures/v4")
         .join(&pointer.path_to_snapshot);
     let leaf: Snapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     root.initial_offset = Some(pointer.start);
@@ -363,7 +364,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
             ScrubError::NonContiguousFragments { .. }
         ));
         assert!(matches!(
-            decode_manifest(&serde_json::to_vec(&json!({"s3wal-v3":bad})).unwrap()),
+            decode_manifest(&serde_json::to_vec(&json!({"s3wal-v4":bad})).unwrap()),
             Err(Error::CorruptManifest(_))
         ));
     }

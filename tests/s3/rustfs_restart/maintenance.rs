@@ -39,7 +39,7 @@ enum Compaction {
     Pages,
     Publish,
     DeleteOldPages,
-    DeleteReceipts,
+    RetireRow,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -54,7 +54,6 @@ impl HttpConnector for Job {
             http: ReqwestConnector::default().connect(options)?,
             job: *self,
             pages: AtomicUsize::new(0),
-            deletes: AtomicUsize::new(0),
         }))
     }
 }
@@ -64,7 +63,6 @@ struct Client {
     http: HttpClient,
     job: Job,
     pages: AtomicUsize,
-    deletes: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -75,6 +73,7 @@ impl HttpService for Client {
         let plan = put && path.ends_with("/gc/GARBAGE");
         let manifest = put && path.ends_with("/manifest/MANIFEST");
         let page = put && path.contains("/idempotency/archive/");
+        let retire = put && path.contains("/idempotency/claims/");
         let delete = request.method() == "POST" && request.uri().query() == Some("delete");
         let response = self.http.execute(request).await?;
         if !response.status().is_success() {
@@ -94,9 +93,7 @@ impl HttpService for Client {
             Job::Collect(Collection::DeleteFragments) => delete,
             Job::Compact(Compaction::Pages) => false,
             Job::Compact(Compaction::DeleteOldPages) => delete,
-            Job::Compact(Compaction::DeleteReceipts) => {
-                delete && self.deletes.fetch_add(1, Ordering::Relaxed) == 1
-            }
+            Job::Compact(Compaction::RetireRow) => retire,
         };
         if stop {
             pause("accepted", "");
@@ -119,9 +116,14 @@ async fn worker(address: SocketAddr, prefix: String, job: Job) {
             .await
             .unwrap(),
         Job::Compact(_) => {
-            compact_receipts(&Storage::new(store), &prefix)
-                .await
-                .unwrap();
+            s3wal::compact_receipts_with_options(
+                &Storage::new(store),
+                &prefix,
+                s3wal::ReceiptCompactionOptions::default()
+                    .with_page_concurrency(std::num::NonZeroUsize::MIN),
+            )
+            .await
+            .unwrap();
         }
     }
     panic!("missed {job:?}");
@@ -167,13 +169,12 @@ async fn check_objects(storage: &Storage, prefix: &str, first: u64, pages: usize
         .map(|n| prefixed_fragment_path(prefix, FragmentSeqNo::from_u64(n)))
         .collect();
     assert_eq!(fragments, expected);
-    for (path, count) in [("archive", pages), ("v1", hot)] {
-        let keys = storage
-            .list_prefix(&format!("{prefix}/idempotency/{path}"))
-            .await
-            .unwrap();
-        assert_eq!(keys.len(), count, "{keys:?}");
-    }
+    let keys = storage
+        .list_prefix(&format!("{prefix}/idempotency/archive"))
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), pages);
+    assert_eq!(crate::receipts::live_receipts(storage, prefix).await, hot);
 }
 
 async fn retry_keys(writer: &s3wal::S3LogWriter, model: &mut Model) {
@@ -249,8 +250,8 @@ async fn exercise(server: &mut RustFs, gc: Collection, archive: Compaction) {
     } else {
         2
     };
-    let hot = if archive == Compaction::DeleteReceipts {
-        0
+    let hot = if archive == Compaction::RetireRow {
+        3
     } else {
         4
     };
@@ -273,7 +274,7 @@ async fn exercise(server: &mut RustFs, gc: Collection, archive: Compaction) {
     assert_eq!(cleanup_receipt_archive(&storage, &prefix).await.unwrap(), 0);
     check_objects(&storage, &prefix, KEEP, 2, 0).await;
     // Force a fresh reader of the archive, including keys now missing
-    // from both the log and the individual receipt directory.
+    // from both the log and the mutable claim pages.
     let audit = open(store.clone(), &prefix).await.unwrap();
     retry_keys(&audit, &mut model).await;
     model
@@ -299,7 +300,7 @@ async fn collection_and_compaction_crash_together() {
             Compaction::Pages,
             Compaction::Publish,
             Compaction::DeleteOldPages,
-            Compaction::DeleteReceipts,
+            Compaction::RetireRow,
         ] {
             eprintln!("{gc:?} / {archive:?}");
             tokio::time::timeout(Duration::from_secs(120), exercise(&mut server, gc, archive))

@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 
 use crate::interfaces::{FragmentPointer, ManifestPublisher};
 use crate::manifest::{manifest_path, snapshot_setsum};
-use crate::writer::{valid_hash, valid_ticket, DELETE_BATCH_SIZE};
+use crate::writer::{valid_hash, valid_page, valid_ticket, DELETE_BATCH_SIZE};
 use crate::{
     parse_fragment_path, unprefixed_fragment_path, unprefixed_snapshot_path, Error, FragmentSeqNo,
 };
@@ -23,7 +23,9 @@ fn owned_key(path: &str) -> bool {
     path == crate::gc::GARBAGE_PATH
         || path == crate::cursors::REGISTRY_PATH
         || path.strip_prefix("admission/").is_some_and(valid_ticket)
-        || path.strip_prefix("idempotency/v1/").is_some_and(valid_hash)
+        || path
+            .strip_prefix("idempotency/claims/")
+            .is_some_and(valid_page)
         || path
             .strip_prefix("idempotency/archive/")
             .is_some_and(valid_hash)

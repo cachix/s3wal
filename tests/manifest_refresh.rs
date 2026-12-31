@@ -144,7 +144,7 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
         state.requests.push(request.clone());
         (
             state.responses.pop_front().unwrap_or(Response::Object),
-            serde_json::to_vec(&serde_json::json!({"s3wal-v3": state.manifest})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"s3wal-v4": state.manifest})).unwrap(),
             state.etag.clone(),
         )
     };

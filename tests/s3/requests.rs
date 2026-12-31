@@ -9,11 +9,21 @@ use object_store::client::{
 
 // For a single compaction group made entirely of committed receipts.
 // The first manifest GET starts publication. The first delete starts
-// retirement of the superseded root and the individual receipts.
+// retirement of the superseded root and the archived receipt rows.
 #[derive(Debug, Default)]
 pub(crate) struct CompactionTimes {
     pub(crate) publish: OnceLock<Instant>,
     pub(crate) retire: OnceLock<Instant>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WriterRequests {
+    pub(crate) page_gets: AtomicU64,
+    pub(crate) page_unchanged: AtomicU64,
+    pub(crate) page_bytes: AtomicU64,
+    pub(crate) page_puts: AtomicU64,
+    pub(crate) page_conflicts: AtomicU64,
+    pub(crate) ticket_heads: AtomicU64,
 }
 
 // Count at the transport boundary so retries count as separate requests.
@@ -27,6 +37,7 @@ pub(crate) struct Requests {
     pub(crate) rtt_ms: Arc<AtomicU64>,
     pub(crate) delay_ns: Arc<AtomicU64>,
     pub(crate) compaction: Option<Arc<CompactionTimes>>,
+    pub(crate) writers: Option<Arc<WriterRequests>>,
 }
 
 impl Requests {
@@ -97,6 +108,22 @@ impl HttpService for Meter {
             _ => 3,
         };
         self.requests.counts[index].fetch_add(1, Ordering::Relaxed);
+        let mut page = None;
+        if let Some(counts) = &self.requests.writers {
+            let path = request.uri().path();
+            if request.method() == "HEAD" && path.contains("/admission/") {
+                counts.ticket_heads.fetch_add(1, Ordering::Relaxed);
+            }
+            if path.contains("/idempotency/claims/") {
+                if request.method() == "GET" {
+                    counts.page_gets.fetch_add(1, Ordering::Relaxed);
+                    page = Some(counts);
+                } else if request.method() == "PUT" {
+                    counts.page_puts.fetch_add(1, Ordering::Relaxed);
+                    page = Some(counts);
+                }
+            }
+        }
         if let Some(times) = &self.requests.compaction {
             if index == 0 && request.uri().path().ends_with("/manifest/MANIFEST") {
                 times.publish.get_or_init(Instant::now);
@@ -116,6 +143,20 @@ impl HttpService for Meter {
         let response = self.client.execute(request).await;
         if rtt_ms != 0 {
             self.requests.delay(half).await;
+        }
+        if let (Some(counts), Ok(r)) = (page, &response) {
+            if index == 0 && r.status() == 304 {
+                counts.page_unchanged.fetch_add(1, Ordering::Relaxed);
+            } else if index == 0 && r.status() == 200 {
+                let bytes = r
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok()?.parse().ok())
+                    .unwrap_or_default();
+                counts.page_bytes.fetch_add(bytes, Ordering::Relaxed);
+            } else if index != 0 && r.status() == 412 {
+                counts.page_conflicts.fetch_add(1, Ordering::Relaxed);
+            }
         }
         match &response {
             Err(_) => {

@@ -4,7 +4,7 @@ pub use once::archive::{
     cleanup_receipt_archive, compact_receipts, compact_receipts_with_options,
     ReceiptCompactionOptions,
 };
-pub(crate) use once::{archive::valid_hash, hash, turn::valid_ticket};
+pub(crate) use once::{archive::valid_hash, hash, hot::valid_page, turn::valid_ticket};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -176,6 +176,7 @@ pub struct LogWriter<
     _phantom_p: std::marker::PhantomData<P>,
     inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
     archive: once::archive::Archive,
+    hot: once::hot::Hot,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
     keyed: coalesce::Keyed,
     lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -190,15 +191,14 @@ impl crate::S3LogWriter {
             .await
     }
 
-    /// Archive completed keys with per-call limits on reads and deletes.
+    /// Archive completed keys with a per-call limit on concurrent page operations.
     /// See [crate::compact_receipts_with_options] for retry behavior.
     ///
     /// ```no_run
     /// # async fn compact(log: &s3wal::S3LogWriter) -> Result<(), s3wal::Error> {
     /// use std::num::NonZeroUsize;
     /// let options = s3wal::ReceiptCompactionOptions::default()
-    ///     .with_read_limit(NonZeroUsize::new(16).unwrap())
-    ///     .with_delete_batches(NonZeroUsize::new(256).unwrap(), NonZeroUsize::new(2).unwrap());
+    ///     .with_page_concurrency(NonZeroUsize::new(16).unwrap());
     /// let retired = log.compact_receipts_with_options(options).await?;
     /// # Ok(()) }
     /// ```
@@ -262,6 +262,7 @@ impl<
             _phantom_p: std::marker::PhantomData,
             inner: Mutex::new(inner),
             archive: Default::default(),
+            hot: Default::default(),
             snapshots: Default::default(),
             keyed: Default::default(),
             lifecycle: Default::default(),

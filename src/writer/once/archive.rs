@@ -1,7 +1,9 @@
 //! Immutable sorted runs over a copy-on-write B+ tree. The manifest's index
 //! digest is the generation. A fresh claim checks it *after* conditional
 //! create so retirement cannot turn an old key into a new operation.
-use super::{hash, Receipt, Uuid};
+#[cfg(test)]
+use super::Receipt;
+use super::{hash, hot, Uuid};
 use crate::{
     storage::PutMode, Error, LogPosition, ManifestManager, ManifestRefresh, S3LogWriter, Storage,
     StorageError,
@@ -21,7 +23,7 @@ const CACHED_DIRS: usize = 32;
 const DEPTH: u8 = 32;
 const GROUP: usize = PAGE * 2;
 // Leave room for appends and maintenance sharing the storage handle.
-const RECEIPT_READS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+const PAGE_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const FOLD_AT: usize = 8 * GROUP;
 
 mod packed;
@@ -381,13 +383,15 @@ impl S3LogWriter {
     // redundant, including a delayed claim for a conflicting payload.
     pub(super) async fn check_claim(
         &self,
-        path: &str,
+        page: &Arc<hot::Page>,
         key: &str,
         payload: &str,
     ) -> Result<Option<LogPosition>, Error> {
         let result = self.archived(key, payload).await;
         if matches!(result, Ok(Some(_)) | Err(Error::IdempotencyConflict)) {
-            let _ = self.new_manifest_publisher.storage.delete(path).await;
+            let _ = page
+                .retire(&self.new_manifest_publisher.storage, &[key.to_owned()])
+                .await;
         }
         result
     }
@@ -621,46 +625,12 @@ impl<'a> Merge<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DeleteBatches {
-    size: usize,
-    in_flight: usize,
-}
-
-impl DeleteBatches {
-    // Archive cleanup has always submitted one S3-sized batch at a time.
-    const ARCHIVE: Self = Self {
-        size: crate::writer::DELETE_BATCH_SIZE,
-        in_flight: 1,
-    };
-
-    async fn remove(self, store: &Storage, paths: &[String]) -> Result<(), Error> {
-        let chunks = paths.chunks(self.size);
-        if self.in_flight == 1 || chunks.len() <= 1 {
-            for chunk in chunks {
-                store.delete_many(chunk).await.map_err(Arc::new)?;
-            }
-            return Ok(());
-        }
-        // Each stream holds a storage permit until its results are drained.
-        // Keep the futures local so cancellation also drops pending work.
-        let mut pending = futures::stream::FuturesOrdered::new();
-        for chunk in chunks {
-            pending.push_back(store.delete_many(chunk));
-            if pending.len() == self.in_flight {
-                pending.try_next().await.map_err(Arc::new)?;
-            }
-        }
-        while let Some(result) = pending.next().await {
-            result.map_err(Arc::new)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
+// Only obsolete immutable objects are deleted. Mutable pages use ETag updates.
 async fn remove(store: &Storage, paths: &[String]) -> Result<(), Error> {
-    DeleteBatches::ARCHIVE.remove(store, paths).await
+    for chunk in paths.chunks(crate::writer::DELETE_BATCH_SIZE) {
+        store.delete_many(chunk).await.map_err(Arc::new)?;
+    }
+    Ok(())
 }
 
 enum Change<'a> {
@@ -729,12 +699,7 @@ impl Merge<'_> {
     }
 }
 
-async fn publish(
-    store: &Storage,
-    prefix: &str,
-    change: Change<'_>,
-    deletes: DeleteBatches,
-) -> Result<usize, Error> {
+async fn publish(store: &Storage, prefix: &str, change: Change<'_>) -> Result<usize, Error> {
     let path = crate::manifest::manifest_path(prefix);
     let load = || async {
         crate::interfaces::s3::manifest_load(&Default::default(), store, prefix)
@@ -757,7 +722,7 @@ async fn publish(
         if is_missing(&result) {
             (manifest, tag) = load().await?;
             if base != manifest.receipt_archive {
-                deletes.remove(store, &merge.created).await?;
+                remove(store, &merge.created).await?;
                 continue;
             }
         }
@@ -770,20 +735,12 @@ async fn publish(
             manifest.receipt_archive = Some(next.clone());
             let bytes = crate::interfaces::s3::encode_manifest(&manifest)?;
             match store.put_bytes(&path, bytes, tag.update().into()).await {
-                Ok(_) => {
-                    return deletes
-                        .remove(store, &merge.obsolete)
-                        .await
-                        .map(|()| reclaimed)
-                }
+                Ok(_) => return remove(store, &merge.obsolete).await.map(|()| reclaimed),
                 Err(StorageError::Precondition { .. } | StorageError::AlreadyExists { .. }) => {
                     (manifest, tag) = load().await?;
                     crate::metrics::event("compaction_retry");
                     if manifest.receipt_archive.as_ref() == Some(&next) {
-                        return deletes
-                            .remove(store, &merge.obsolete)
-                            .await
-                            .map(|()| reclaimed);
+                        return remove(store, &merge.obsolete).await.map(|()| reclaimed);
                     }
                     if manifest.receipt_archive != base {
                         break;
@@ -807,7 +764,7 @@ async fn publish(
 
 struct ReceiptGroup {
     entries: Entries,
-    retire: Vec<String>,
+    retire: Vec<(Arc<hot::Page>, Vec<String>)>,
     more: bool,
 }
 
@@ -816,53 +773,59 @@ async fn load_group(
     prefix: &str,
     hot: &str,
     archive: &Archive,
-    reads: NonZeroUsize,
+    concurrency: NonZeroUsize,
     paths: &mut futures::stream::BoxStream<'_, Result<String, StorageError>>,
 ) -> Result<ReceiptGroup, Error> {
     let mut entries = Entries::new();
     let mut retire = vec![];
     let mut more = true;
-    while more && retire.len() < GROUP {
-        // Stop at the publication boundary even if every listed key
-        // is committed. A slow GET need not stall unrelated reads.
-        let limit = GROUP - retire.len();
-        let mut loaded = paths
+    let mut scanned = 0;
+    while more && scanned + hot::CAPACITY <= GROUP {
+        // Reserve room for every row in the outstanding pages. Drain all
+        // reads before archive lookups, which need the same storage permits.
+        let limit = (GROUP - scanned) / hot::CAPACITY;
+        let pages: Vec<_> = paths
             .by_ref()
             .take(limit)
             .map_err(|e| Error::from(Arc::new(e)))
             .map_ok(|path| async move {
-                let receipt = Receipt::load(store, &path).await?;
-                Ok((path, receipt))
+                let name = path.strip_prefix(hot).ok_or(Error::InvalidReceipt)?;
+                if !hot::valid_page(name) {
+                    return Err(Error::InvalidReceipt);
+                }
+                hot::Page::load(store, &path).await
             })
-            .try_buffer_unordered(reads.get());
-        let mut scanned = 0;
-        let mut pending = Vec::new();
-        while let Some((path, value)) = loaded.try_next().await? {
-            scanned += 1;
-            let key = path
-                .strip_prefix(hot)
-                .filter(|k| valid_hash(k))
-                .ok_or(Error::InvalidReceipt)?;
-            let Some((receipt, _)) = value else { continue };
-            if receipt.committed {
-                entries.insert(key.to_owned(), (receipt.payload, receipt.position));
-                retire.push(path);
-            } else {
-                pending.push((path, receipt.payload));
+            .try_buffer_unordered(concurrency.get())
+            .try_collect()
+            .await?;
+        more = pages.len() == limit;
+        for page in pages.into_iter().flatten() {
+            scanned += page.body.rows.len();
+            let mut keys = Vec::new();
+            for (key, receipt) in &page.body.rows {
+                match receipt {
+                    hot::Row::Committed(payload, position) => {
+                        if entries
+                            .insert(key.clone(), (payload.clone(), *position))
+                            .is_some()
+                        {
+                            return Err(Error::InvalidReceipt);
+                        }
+                    }
+                    // A stale writer can install a claim after retirement.
+                    // Only an archive hit allows us to remove a pending row.
+                    hot::Row::Pending(row) => {
+                        match archive.lookup(store, prefix, key, &row.payload).await {
+                            Ok(Some(_)) | Err(Error::IdempotencyConflict) => (),
+                            Ok(None) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                keys.push(key.clone());
             }
-        }
-        more = scanned == limit;
-        // Drain the GETs before doing other I/O. Paused futures can
-        // hold storage permits needed by this or another compactor.
-        for (path, payload) in pending {
-            let key = &path[hot.len()..];
-            // A stale writer can recreate a retired key and stop
-            // before checking its generation. Only a proven archive
-            // hit permits deletion, even for a conflicting payload.
-            match archive.lookup(store, prefix, key, &payload).await {
-                Ok(Some(_)) | Err(Error::IdempotencyConflict) => retire.push(path),
-                Ok(None) => (),
-                Err(err) => return Err(err),
+            if !keys.is_empty() {
+                retire.push((page, keys));
             }
         }
     }
@@ -876,44 +839,25 @@ async fn load_group(
 /// Per-call limits for [compact_receipts_with_options] and
 /// [S3LogWriter::compact_receipts_with_options].
 ///
-/// By default the compactor reads up to 32 individual receipts at once
-/// and submits each group of retired receipts in a single delete stream.
+/// By default the compactor reads or conditionally updates up to 32 receipt pages at once.
 #[derive(Clone, Copy, Debug)]
 pub struct ReceiptCompactionOptions {
-    reads: NonZeroUsize,
-    deletes: Option<DeleteBatches>,
+    concurrency: NonZeroUsize,
 }
 
 impl Default for ReceiptCompactionOptions {
     fn default() -> Self {
         Self {
-            reads: RECEIPT_READS,
-            deletes: None,
+            concurrency: PAGE_CONCURRENCY,
         }
     }
 }
 
 impl ReceiptCompactionOptions {
-    /// Limit concurrent GETs for individual receipts. Values above 32 use 32.
+    /// Limit concurrent page reads and retirement updates. Values above 32 use 32.
     #[must_use]
-    pub fn with_read_limit(mut self, reads: NonZeroUsize) -> Self {
-        self.reads = reads.min(RECEIPT_READS);
-        self
-    }
-
-    /// Split receipt and obsolete archive deletes into batches of at most
-    /// `keys` paths (capped at 1,000). Run up to `in_flight` batches at once.
-    ///
-    /// The limit counts object store delete streams. An S3 client with
-    /// bulk deletion enabled can send each batch in one DeleteObjects
-    /// request. Other clients may issue multiple requests per stream.
-    /// Smaller batches can reduce append stalls at the cost of more requests.
-    #[must_use]
-    pub fn with_delete_batches(mut self, keys: NonZeroUsize, in_flight: NonZeroUsize) -> Self {
-        self.deletes = Some(DeleteBatches {
-            size: keys.get().min(crate::writer::DELETE_BATCH_SIZE),
-            in_flight: in_flight.get(),
-        });
+    pub fn with_page_concurrency(mut self, limit: NonZeroUsize) -> Self {
+        self.concurrency = limit.min(PAGE_CONCURRENCY);
         self
     }
 }
@@ -930,8 +874,8 @@ pub async fn compact_receipts(store: &Storage, prefix: &str) -> Result<usize, Er
     compact_receipts_with_options(store, prefix, ReceiptCompactionOptions::default()).await
 }
 
-/// Like [compact_receipts], with per-call limits on reads and deletes.
-/// A failed or cancelled delete can leave part of a published group in
+/// Like [compact_receipts], with per-call page concurrency.
+/// A failed or cancelled page update can leave part of a published group in
 /// storage. Run compaction again to retire the remaining receipts.
 pub async fn compact_receipts_with_options(
     store: &Storage,
@@ -949,7 +893,7 @@ pub(in crate::writer) async fn compact_with_cache(
 ) -> Result<usize, Error> {
     crate::storage::validate_prefix(prefix)?;
     let _timer = crate::metrics::timer("compact");
-    let hot = format!("{prefix}/idempotency/v1/");
+    let hot = format!("{prefix}/{}/", hot::ROOT);
     let archive = Archive::default();
     let mut paths = store.stream_keys(&hot).map_err(Arc::new)?;
     let mut count = 0;
@@ -958,7 +902,15 @@ pub(in crate::writer) async fn compact_with_cache(
             entries,
             retire,
             more,
-        } = load_group(store, prefix, &hot, &archive, options.reads, &mut paths).await?;
+        } = load_group(
+            store,
+            prefix,
+            &hot,
+            &archive,
+            options.concurrency,
+            &mut paths,
+        )
+        .await?;
         // A quiet log can finish a staged merge. Don't take an extra
         // step when a full last group is followed by an empty listing.
         if !entries.is_empty() || (count == 0 && !more) {
@@ -968,19 +920,18 @@ pub(in crate::writer) async fn compact_with_cache(
                 store,
                 prefix,
                 Change::Compact(&entries, cache.unwrap_or(&archive)),
-                options.deletes.unwrap_or(DeleteBatches::ARCHIVE),
             )
             .await?;
         }
-        if !retire.is_empty() {
-            if let Some(batches) = options.deletes {
-                batches.remove(store, &retire).await?;
-            } else {
-                // Preserve the client's batching across the entire group.
-                store.delete_many(&retire).await.map_err(Arc::new)?;
-            }
-            count += retire.len();
-            crate::metrics::progress("receipts", retire.len());
+        let retired: usize = retire.iter().map(|(_, keys)| keys.len()).sum();
+        if retired != 0 {
+            futures::stream::iter(retire)
+                .map(|(page, keys)| async move { page.retire(store, &keys).await })
+                .buffer_unordered(options.concurrency.get())
+                .try_collect::<Vec<_>>()
+                .await?;
+            count += retired;
+            crate::metrics::progress("receipts", retired);
         }
         if !more {
             return Ok(count);
@@ -1027,7 +978,7 @@ pub async fn cleanup_receipt_archive(store: &Storage, prefix: &str) -> Result<us
                 compact_receipts(store, prefix).await?;
             }
         }
-        let count = publish(store, prefix, Change::Sweep(&ids), DeleteBatches::ARCHIVE).await?;
+        let count = publish(store, prefix, Change::Sweep(&ids)).await?;
         crate::metrics::progress("archive_cleanup", count);
         total += count;
     }
