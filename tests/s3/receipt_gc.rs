@@ -333,6 +333,34 @@ async fn shared_receipt_pages_bound_claims_and_retire_by_conditional_put() {
 }
 
 #[tokio::test]
+async fn stale_batch_retires_only_archived_rows_on_a_shared_page() {
+    let (gate, store) = network();
+    let stale = open(&store, "stale").await;
+    let writer = open(&store, "writer").await;
+    // These three keys all route to primary page 00.
+    let entries = vec![("51", vec![1]), ("55", vec![2])];
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    // A conflicting first key must not strand the other archived key
+    // or remove the new pending key in between them.
+    let retry = vec![("51", vec![9]), ("178", vec![3]), ("55", vec![2])];
+    let retry = gate.hold(At::BeforeClaim, stale.append_keyed(retry)).await;
+    assert_eq!(writer.compact_receipts().await.unwrap(), 2);
+    gate.resume.notify_one();
+    assert!(matches!(
+        retry.await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 1);
+    assert!(matches!(
+        stale.append_once("178", vec![4]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(stale.append_once("178", vec![3]).await.unwrap(), pos(3));
+    assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+#[tokio::test]
 async fn compaction_refills_reads_while_a_receipt_is_slow() {
     let (gate, store) = network();
     let writer = open(&store, "compact").await;

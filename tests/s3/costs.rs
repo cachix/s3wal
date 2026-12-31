@@ -8,6 +8,67 @@ const SMALL: SnapshotOptions = SnapshotOptions {
 };
 
 #[tokio::test]
+async fn fresh_batch_manifest_requests() {
+    for width in [16, 128] {
+        let (disk, counts) = metered(support::store());
+        let writer = s3wal::open(disk, "fresh").await.unwrap();
+        let entries = (0..width).map(|n| (n.to_string(), vec![23])).collect();
+        counts.manifest_gets.store(0, Relaxed);
+        let start = std::time::Instant::now();
+        let positions = writer.append_keyed(entries).await.unwrap();
+        let elapsed = start.elapsed().as_micros();
+        let gets = counts.manifest_gets.load(Relaxed);
+        eprintln!("fresh keys={width} manifest_gets={gets} us={elapsed}");
+        assert_eq!(positions.len(), width);
+        assert_eq!(gets, 1);
+    }
+}
+
+#[tokio::test]
+async fn archived_batch_retry_cost_scales_with_claim_pages() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    for single_page in [false, true] {
+        let (disk, counts) = metered(support::store());
+        let stale = s3wal::open(disk.clone(), "retry").await.unwrap();
+        let writer = s3wal::open(disk.clone(), "retry").await.unwrap();
+        let entries: Vec<_> = (0..)
+            .map(|n| n.to_string())
+            .filter(|key| !single_page || digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
+            .take(128)
+            .map(|key| (key, vec![23]))
+            .collect();
+        let positions = writer.append_keyed(entries.clone()).await.unwrap();
+        assert_eq!(writer.compact_receipts().await.unwrap(), entries.len());
+        let store = Storage::new(disk.clone());
+        let pages = store
+            .list_prefix("retry/idempotency/claims")
+            .await
+            .unwrap()
+            .len();
+        let fresh = s3wal::open(disk, "retry").await.unwrap();
+        for (name, client) in [("stale", stale), ("fresh", fresh)] {
+            counts.claim_puts.store(0, Relaxed);
+            counts.claim_gets.store(0, Relaxed);
+            counts.claim_bytes.store(0, Relaxed);
+            counts.manifest_gets.store(0, Relaxed);
+            let batch = entries.clone();
+            let start = std::time::Instant::now();
+            let result = client.append_keyed(batch).await.unwrap();
+            let elapsed = start.elapsed().as_micros();
+            let puts = counts.claim_puts.load(Relaxed);
+            let gets = counts.claim_gets.load(Relaxed);
+            let bytes = counts.claim_bytes.load(Relaxed);
+            let manifest_gets = counts.manifest_gets.load(Relaxed);
+            eprintln!("retry client={name} pages={pages} puts={puts} gets={gets} bytes={bytes} us={elapsed} manifest_gets={manifest_gets}");
+            assert_eq!(result, positions);
+            let budget = if name == "stale" { pages } else { 0 };
+            assert!(gets <= budget && puts <= 3 * budget);
+            assert_eq!(crate::receipts::live_receipts(&store, "retry").await, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn limited_scan_only_reads_the_first_branch() {
     let (disk, counts) = metered(support::store());
     let store = Arc::new(Storage::new(disk));

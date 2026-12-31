@@ -8,12 +8,16 @@ use std::sync::{
 
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
+    pub(crate) manifest_gets: AtomicUsize,
     pub(crate) manifest_bytes: AtomicUsize,
     pub(crate) largest: AtomicUsize,
     pub(crate) snapshot_bytes: AtomicUsize,
     pub(crate) snapshot_puts: AtomicUsize,
     pub(crate) snapshot_gets: AtomicUsize,
     pub(crate) fragment_gets: AtomicUsize,
+    pub(crate) claim_puts: AtomicUsize,
+    pub(crate) claim_gets: AtomicUsize,
+    pub(crate) claim_bytes: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -44,15 +48,26 @@ impl ObjectStore for Meter {
                 .snapshot_bytes
                 .fetch_add(data.content_length(), Relaxed);
             self.counts.snapshot_puts.fetch_add(1, Relaxed);
+        } else if path.as_ref().contains("/idempotency/claims/") {
+            self.counts.claim_puts.fetch_add(1, Relaxed);
+            self.counts
+                .claim_bytes
+                .fetch_add(data.content_length(), Relaxed);
         }
         self.inner.put_opts(path, data, opts).await
     }
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        if path.as_ref().ends_with("/manifest/MANIFEST") {
+            self.counts.manifest_gets.fetch_add(1, Relaxed);
+        }
         if path.as_ref().contains("/snapshot/") {
             self.counts.snapshot_gets.fetch_add(1, Relaxed);
         }
         if path.as_ref().ends_with(".s3wal") {
             self.counts.fragment_gets.fetch_add(1, Relaxed);
+        }
+        if path.as_ref().contains("/idempotency/claims/") {
+            self.counts.claim_gets.fetch_add(1, Relaxed);
         }
         self.inner.get_opts(path, opts).await
     }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::{future::try_join_all, StreamExt};
 use uuid::Uuid;
 
 use super::{hash, hot, Member, Publication, Receipt, Row, Turn};
@@ -83,6 +83,45 @@ async fn completed(
         }
     }
     Ok(positions)
+}
+
+// A stale batch can claim keys already retired by another writer. Only
+// remove archive hits, sharing one conditional update per affected page.
+async fn retire_archived_claims(
+    writer: &S3LogWriter,
+    claims: &[Claim],
+    positions: &mut [Option<LogPosition>],
+) -> Result<bool, Error> {
+    let mut pages = BTreeMap::new();
+    let mut conflict = false;
+    for claim in claims {
+        let key = &claim.key;
+        match writer.archived(&key.key_hash, &key.payload).await {
+            Ok(None) => continue,
+            Ok(Some(at)) => positions[key.input] = Some(at),
+            // Still clean up other archived members of a conflicting batch.
+            Err(Error::IdempotencyConflict) => conflict = true,
+            Err(err) => return Err(err),
+        }
+        let (_, keys) = pages
+            .entry(&claim.tag.path)
+            .or_insert_with(|| (&claim.tag, Vec::new()));
+        keys.push(key.key_hash.clone());
+    }
+    if pages.is_empty() {
+        return Ok(false);
+    }
+    let store = &writer.new_manifest_publisher.storage;
+    futures::stream::iter(pages.into_values())
+        .for_each_concurrent(RECEIPT_CONCURRENCY, |(page, keys)| async move {
+            // As with a solo retry, compaction can finish interrupted cleanup.
+            let _ = page.retire(store, &keys).await;
+        })
+        .await;
+    if conflict {
+        return Err(Error::IdempotencyConflict);
+    }
+    Ok(true)
 }
 
 // Group by page for each phase. A peer can finish one member between the
@@ -358,29 +397,12 @@ impl S3LogWriter {
         }
 
         stale |= self.refresh_claim(&mut manager).await?;
-        if self.receipt_index().await? != checked {
-            let mut retired = false;
-            let mut conflict = false;
-            for claim in &claims {
-                // A conflict on one member must not strand later claims
-                // for keys that were also archived while we were writing.
-                match self
-                    .check_claim(&claim.tag, &claim.key.key_hash, &claim.key.payload)
-                    .await
-                {
-                    Ok(position) => retired |= position.is_some(),
-                    Err(Error::IdempotencyConflict) => conflict = true,
-                    Err(err) => return Err(err),
-                }
-            }
-            if conflict {
-                return Err(Error::IdempotencyConflict);
-            }
-            if retired {
-                // Reconcile all remaining members from the latest
-                // generation or their pending receipts.
-                return Ok(None);
-            }
+        if self.receipt_index().await? != checked
+            && retire_archived_claims(self, &claims, &mut positions).await?
+        {
+            // A fully archived retry is done. Mixed batches still have
+            // pending claims and must reconcile them individually.
+            return Ok(positions.into_iter().collect());
         }
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
         let mut attempts = 0;
