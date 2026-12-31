@@ -1184,4 +1184,10 @@ mod tests {
 mod distributed;
 
 #[cfg(test)]
+mod lookup;
+
+#[cfg(test)]
 mod run_tests;
+
+#[cfg(all(test, feature = "receipt-profile", target_os = "linux"))]
+mod profile;
