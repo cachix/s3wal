@@ -23,6 +23,8 @@ use super::{
 };
 use crate::randomized::{entry, Model};
 
+mod multipage;
+
 const TEST: &str = "rustfs_restart::maintenance::collection_and_compaction_crash_together";
 const KEEP: u64 = 4;
 const COUNT: u8 = 6;
@@ -45,7 +47,8 @@ enum Compaction {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum Job {
     Collect(Collection),
-    Compact(Compaction),
+    Compact(Compaction, usize),
+    Sweep { after_delete: bool },
 }
 
 impl HttpConnector for Job {
@@ -83,18 +86,24 @@ impl HttpService for Client {
             }
             return Ok(response);
         }
-        // This fixture fits in one page and one root. Stop after storing
-        // both, with the old manifest ETag still in the compactor's hands.
-        if page && self.pages.fetch_add(1, Ordering::Relaxed) == 1 {
-            pause("pages", "");
+        // Count only accepted archive objects. Hold the reply while the
+        // compactor still has the old manifest ETag.
+        if let Job::Compact(_, stop_after) = self.job {
+            if page && self.pages.fetch_add(1, Ordering::Relaxed) + 1 == stop_after {
+                pause("pages", "");
+            }
         }
         let stop = match self.job {
+            Job::Sweep { after_delete: true } => delete,
+            Job::Sweep {
+                after_delete: false,
+            } => manifest,
             Job::Collect(Collection::Plan) => plan,
-            Job::Collect(Collection::Manifest) | Job::Compact(Compaction::Publish) => manifest,
+            Job::Collect(Collection::Manifest) | Job::Compact(Compaction::Publish, _) => manifest,
             Job::Collect(Collection::DeleteFragments) => delete,
-            Job::Compact(Compaction::Pages) => false,
-            Job::Compact(Compaction::DeleteOldPages) => delete,
-            Job::Compact(Compaction::DeleteReceipts) => {
+            Job::Compact(Compaction::Pages, _) => false,
+            Job::Compact(Compaction::DeleteOldPages, _) => delete,
+            Job::Compact(Compaction::DeleteReceipts, _) => {
                 delete && self.deletes.fetch_add(1, Ordering::Relaxed) == 1
             }
         };
@@ -118,7 +127,12 @@ async fn worker(address: SocketAddr, prefix: String, job: Job) {
             .garbage_collect(&Default::default(), None)
             .await
             .unwrap(),
-        Job::Compact(_) => {
+        Job::Sweep { .. } => {
+            cleanup_receipt_archive(&Storage::new(store), &prefix)
+                .await
+                .unwrap();
+        }
+        Job::Compact(_, _) => {
             compact_receipts(&Storage::new(store), &prefix)
                 .await
                 .unwrap();
@@ -127,7 +141,13 @@ async fn worker(address: SocketAddr, prefix: String, job: Job) {
     panic!("missed {job:?}");
 }
 
-async fn interrupt(server: &mut RustFs, prefix: &str, gc: Collection, archive: Compaction) {
+async fn interrupt(
+    server: &mut RustFs,
+    prefix: &str,
+    gc: Collection,
+    archive: Compaction,
+    stop_after: usize,
+) {
     let spawn = |job| {
         Process::spawn(
             server,
@@ -136,7 +156,7 @@ async fn interrupt(server: &mut RustFs, prefix: &str, gc: Collection, archive: C
             (server.address, prefix.to_owned(), job),
         )
     };
-    let mut compactor = spawn(Job::Compact(archive));
+    let mut compactor = spawn(Job::Compact(archive, stop_after));
     compactor.wait_for("pages").await;
     let mut collector = spawn(Job::Collect(gc));
     collector.wait_for("accepted").await;
@@ -219,7 +239,7 @@ async fn exercise(server: &mut RustFs, gc: Collection, archive: Compaction) {
         .receipt_archive
         .unwrap();
     writer.close().await.unwrap();
-    interrupt(server, &prefix, gc, archive).await;
+    interrupt(server, &prefix, gc, archive, 2).await;
 
     // Inspect the persisted state before restarting either job.
     let store = server.store(server.address);
