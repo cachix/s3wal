@@ -7,16 +7,17 @@ Multiple writers can append to the same log using S3 conditional writes,
 without a separate coordination service. Each append returns a position
 you can use to replay records after a restart.
 
-**s3wal is unreleased.** Start each log on a fresh prefix. This build
-uses [storage format v5](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format)
-and rejects earlier manifests.
+**Version 0.1.0 uses [storage format v5](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format).**
+Start each log on a fresh prefix. Earlier experimental formats are
+unsupported. Use the same version for all writers and maintenance jobs.
 
 ## Try it locally
 
-Add s3wal and the dependencies for this example to a Rust project.
+For a local checkout, run `cargo add s3wal --path /path/to/s3wal` in
+your application. Once 0.1.0 is published, use `cargo add s3wal@0.1.0`
+instead. The example also needs Futures and Tokio.
 
 ```sh
-cargo add s3wal --git https://github.com/cachix/s3wal
 cargo add futures
 cargo add tokio --features macros,rt-multi-thread
 ```

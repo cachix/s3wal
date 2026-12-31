@@ -884,11 +884,11 @@ retries, pagination and HTTP headers require transport-level measurement.
 
 ## Storage format
 
-**Use a fresh prefix for each log.** This unreleased build accepts only
+**Use a fresh prefix for each log.** Version 0.1.0 accepts only
 the [v5 binary root](DESIGN.md#binary-manifest) in `manifest/MANIFEST`. Earlier manifests
 fail with `CorruptManifest`. There is no in-place migration. Preserve
 any earlier logs and use their matching build to read them. Use the same
-build for all writers and maintenance jobs. Earlier writers can miss
+version for all writers and maintenance jobs. Earlier writers can miss
 completed keys stored under `idempotency/groups/` after collection.
 
 Use `Manifest::decode` to inspect stored bytes and `Manifest::encode`

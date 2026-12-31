@@ -175,6 +175,12 @@ The byte length determines the record count. A retry verifies the ID,
 start, index and both digests. The starting position plus the index
 gives the answer even after collection. A missing object can mean
 publication is incomplete or compaction has already archived the answers.
+Within each lookup pass the writer groups members by upload ID. This
+keeps interleaved retries to one GET per group even when the groups
+exceed the cache capacity. The writer returns positions in caller order.
+If a recent key is missing from its claim page, the writer refreshes the
+archive before falling back to individual retries. A retired key can
+then share a call with new keys without splitting their fragment.
 
 After the receipt is durable, the writer can shorten the corresponding
 rows in its private cache. The stored page may still hold pending rows.
