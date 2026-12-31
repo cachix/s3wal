@@ -1,4 +1,4 @@
-"""Summarize a profiled keyed writer soak with a RustFS 1.0.6 path trace."""
+"""Summarize a profiled keyed writer soak or wide batch run with a RustFS 1.0.6 trace."""
 
 import argparse
 import csv
@@ -35,9 +35,25 @@ def check_metadata(changes, events, single):
         raise ValueError("unmatched ticket metadata removal")
 
 
-def summarize(log, trace):
-    if log.count("test result: ok. 1 passed; 0 failed;") != 1:
-        raise ValueError("expected one successful keyed writer soak")
+def wide_requests(log):
+    """Count complete ticket requests using only the timed append loop."""
+    headings = re.findall(r"wide writers=.*", log)
+    if len(headings) != 1:
+        raise ValueError("expected one wide batch run")
+    meta = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)(?= |$)", headings[0])}
+    samples = re.findall(r"wide_http op=(\w+) task=\d+ begin_us=(\d+) end_us=(\d+)", log)
+    puts = sum(op == "ticket_put" for op, _, _ in samples)
+    if len(samples) != meta["http"] or not puts or puts != meta["ticket_puts"]:
+        raise ValueError("incomplete wide HTTP profile")
+    modes = {op for op, _, _ in samples} & {"ticket_delete", "ticket_delete_objects"}
+    if len(modes) != 1:
+        raise ValueError("expected one ticket delete mode")
+    mode = modes.pop()
+    durations = [int(end) - int(start) for op, start, end in samples if op == mode]
+    return mode == "ticket_delete", puts, len(durations), sum(durations)
+
+
+def soak_requests(log):
     operations = {}
     for line in log.splitlines():
         if line.startswith("soak_operation name=ticket_"):
@@ -53,17 +69,23 @@ def summarize(log, trace):
     for op in (puts, deletes):
         if not op["attempts"] or op["cancelled"] or op["errors"] or op["conflicts"]:
             raise ValueError("expected completed, uncontested ticket writes")
+    return mode == "ticket_delete", puts["attempts"], deletes["attempts"], deletes["total_us"]
+
+
+def summarize(log, trace):
+    if log.count("test result: ok. 1 passed; 0 failed;") != 1:
+        raise ValueError("expected one successful writer test")
+    requests = wide_requests if "wide writers=" in log else soak_requests
+    single, count, attempts, http_us = requests(log)
     # The owner's delete can race expiry, generating a second HTTP attempt
     # without a second transaction. Each unique ticket was created once.
-    count = puts["attempts"]
-    if deletes["attempts"] < count:
+    if attempts < count:
         raise ValueError("fewer delete attempts than tickets")
     changes = []
     calls = sorted(sync_calls(trace, changes))
     if not calls:
         raise ValueError("empty sync trace")
     events = list(recovery_events(changes, TICKET))
-    single = mode == "ticket_delete"
     check_metadata(changes, events, single)
     phases = attribute(calls, events, 0, float("inf"),
                        count, tickets=True, single=single)
@@ -75,7 +97,7 @@ def summarize(log, trace):
 
     return dict(
         api="DELETE" if single else "DeleteObjects",
-        tickets=count, attempts=deletes["attempts"], http_us=deletes["total_us"],
+        tickets=count, attempts=attempts, http_us=http_us,
         syncs=sum(map(len, phases.values())), prepare_us=total(phases["prepare"]),
         marker_us=total(commit) - sum(directory), directory_us=sum(directory),
         cleanup_us=total(phases["cleanup"]), directory_p50_us=directory[(count - 1) // 2],

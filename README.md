@@ -109,6 +109,7 @@ orders/manifest/MANIFEST
 | `log/Bucket=<bucket>/FragmentSeqNo=<number>.s3wal` | Immutable batch of length-prefixed records with a CRC32 checksum |
 | `snapshot/SNAPSHOT.<setsum>` | Index of older fragments or other snapshots |
 | `idempotency/claims/<page>` | Shared pages of pending and completed receipts |
+| `idempotency/groups/<upload-id>` | Immutable answers for a batch of independent keys until compaction |
 | `idempotency/archive/` | Immutable pages of compacted receipts |
 | `cursor/REGISTRY` | Each consumer's first required position and the collector's reservation |
 | `gc/GARBAGE` | Saved plan for resuming interrupted garbage collection |

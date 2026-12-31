@@ -44,6 +44,8 @@ struct Hints {
 #[derive(Default)]
 struct Admission {
     busy: u8,
+    // End of this handle's last uncontended wide publication.
+    solo_tail: Option<LogPosition>,
     after: Option<Instant>,
     delay: Duration,
 }
@@ -119,6 +121,10 @@ fn payload_hash(records: &[Vec<u8>]) -> Result<String, Error> {
 struct Member {
     upload_id: [u8; 16],
     index: u32,
+    // Eligibility is known before claiming. A conflict or crash can
+    // still leave this member without a shared completion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -288,6 +294,7 @@ impl S3LogWriter {
                             storage,
                             &factory.prefix,
                             &[(&key_hash, &Row::Pending(receipt.clone()))],
+                            false,
                         )
                         .await?
                         .pages
@@ -344,6 +351,9 @@ impl S3LogWriter {
                     }
                     Row::Pending(receipt) => receipt,
                 };
+                if let Some(at) = self.group_position(&key_hash, &payload, &receipt).await? {
+                    return Ok(at);
+                }
                 let publisher = factory.open_publisher().await?;
                 self.observe_generation(publisher.latest().manifest.receipt_archive);
                 if let Some(at) = self.check_claim(&tag, &key_hash, &payload).await? {
@@ -366,7 +376,7 @@ impl S3LogWriter {
                 if !tag.unchanged(storage, &key_hash).await? {
                     continue;
                 }
-                return Err(Error::IdempotencyExpired);
+                return self.expired_claim(&key_hash, &payload, &receipt).await;
             }
             let (bytes, sum) = crate::fragment::encode_with_id(
                 position,
@@ -391,6 +401,9 @@ impl S3LogWriter {
                         if !tag.unchanged(storage, &key_hash).await? =>
                     {
                         continue;
+                    }
+                    Err(Error::IdempotencyExpired) => {
+                        return self.expired_claim(&key_hash, &payload, &receipt).await;
                     }
                     result => result?,
                 };
@@ -458,6 +471,27 @@ impl S3LogWriter {
             }
         }
         Err(Error::LogContentionFailure)
+    }
+
+    // A group can finish without changing this page while we read the
+    // fragment. Check the group before refreshing the archive so that
+    // deleting the group during compaction cannot hide both answers.
+    async fn expired_claim(
+        &self,
+        key: &str,
+        payload: &str,
+        receipt: &Receipt,
+    ) -> Result<LogPosition, Error> {
+        if receipt.member.as_ref().is_some_and(|m| m.shared) {
+            if let Some(at) = self.group_position(key, payload, receipt).await? {
+                return Ok(at);
+            }
+            self.refresh_generation().await?;
+            if let Some(at) = self.archived(key, payload).await? {
+                return Ok(at);
+            }
+        }
+        Err(Error::IdempotencyExpired)
     }
 
     fn finish_claim(&self, started: Instant, moves: usize) {

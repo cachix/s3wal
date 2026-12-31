@@ -1,0 +1,3 @@
+api,tickets,attempts,http_us,syncs,prepare_us,marker_us,directory_us,cleanup_us,directory_p50_us,directory_p95_us,directory_max_us
+DeleteObjects,6,6,812448,42,34968,7312,654409,4937,86990,271946,271946
+DELETE,6,6,452451,42,29855,9060,348811,5278,25570,123078,123078

@@ -110,9 +110,9 @@ caches on first use. Ordinary appends and replay can leave them absent.
    manifest. Large batches can use a read taken before step 1 under
    the conditions below. If another writer took the slot, verify the
    winning upload before moving the claim.
-3. After publication, replace the pending row with the payload digest and
-   final position. A retry can recover a published upload from a pending
-   row if the writer stopped before completing it.
+3. After publication, store the payload digest and final position in
+   the claim page or a shared batch receipt. If the writer stopped
+   earlier, a retry can recover the upload from a retained fragment.
 
 | API | Commit and retry unit |
 | --- | --- |
@@ -137,23 +137,70 @@ page. This ensures that a delayed writer cannot claim the same key at two
 depths. An unsealed page can reuse free rows. The number of pages reflects
 past occupancy, so compaction still reads empty pages.
 
-The writer caches up to 64 primary pages. A retry uses a conditional
-GET to validate a cached page. A 304 response lets the writer reuse
-the decoded rows. A 200 response supplies the new page for validation.
+The writer caches up to 64 primary pages and up to 256 empty first-level
+children. After observing a nonempty child it drops that child's cache
+entry. A retry uses a conditional GET to validate a cached page. A 304
+response lets the writer reuse the decoded rows. A 200 response supplies
+the new page for validation.
 A new page uses create-if-absent. Every replacement uses the page ETag.
 On conflict the writer reloads the page and applies changes only to rows
 that still match the observed claims. The [batch writer](../src/writer/once/batch.rs)
 groups claims and completions by page and runs up to 16 groups at once.
 
-[Online compaction](../src/writer/once/archive.rs) scans up to 8,192
-logical rows per group, reserving room for full pages before each read.
+For a batch eligible for shared completion, a writer that waited behind
+another ticket checks the latest fragment's record count. At 48 or more
+records it [reads the primaries first](../benchmarks/results.md#mixed-batch-sizes).
+With uniformly distributed keys, 48 independent claims touch about 34
+of the 64 pages on average. A GET can replace a failed conditional PUT
+and its recovery GET. Reading first saves requests when more than half
+the pages are stale. A cached sealed page that lacks the requested keys
+can still route them directly to its children. The count is only a hint.
+The preceding fragment may contain ordinary appends or few distinct keys.
+
+For 17 to 4,096 new candidates spread across at least 16 primary pages,
+the writer marks the proposed members as eligible for shared completion.
+If each primary inserts all its proposed rows and the fragment wins
+on the first attempt, the writer creates one [batch receipt](../src/writer/once/archive/group.rs)
+after manifest publication. Reloading a primary requires a fresh
+manifest check before upload. The batch can still share completion if
+the reload preserved every proposed member and index. Overflow, an
+existing claim, an index correction or a move requires page completion.
+
+The path `idempotency/groups/<upload-id>` uses the 16-byte group
+upload ID as 32 lowercase hex digits. The body contains `S3WG`, version
+byte 1, the upload ID, a big-endian 64-bit starting position, and
+one pair of 32-byte key and payload digests per record in fragment
+order. A big-endian CRC32 covers everything before the trailer.
+The byte length determines the record count. A retry verifies the ID,
+start, index and both digests. The starting position plus the index
+gives the answer even after collection. A missing object can mean
+publication is incomplete or compaction has already archived the answers.
+
+After the receipt is durable, the writer can shorten the corresponding
+rows in its private cache. The stored page may still hold pending rows.
+When a peer changes the page, the writer reloads and validates it.
+If the retirement counter is unchanged, no key could have been removed
+and claimed again. For each pending shared member, the writer can reuse
+a cached answer for the same key, payload digest and absolute position.
+It preserves every other row. The next conditional write uses the
+reloaded ETag and carries those shorter rows at no extra PUT.
+
+After a successful retirement, compaction on a writer handle tries to
+take the keyed writer lock to cache the updated page. It skips this
+update if the lock is busy. Installing a new ETag during an active
+batch could hide a key archived after the batch read the manifest.
+
+[Online compaction](../src/writer/once/archive.rs) streams batch receipts
+first. It publishes up to 8,192 entries at a time and combines the last
+set with claim rows where space permits. Repeated answers must agree.
+It reserves room for full pages before each read.
 It drains reads before checking pending rows against the archive. The
 default concurrency limit of 32 applies separately to reading claim
 pages and updating them during retirement. A caller can lower it per call.
 
 The compactor publishes completed rows into an immutable index through
-the manifest before removing them from claim pages. A pending row stays
-live unless its key is already archived. Conditional updates preserve
+the manifest before deleting batch receipts or retiring claim rows.
+A pending row stays live until its key is archived. Conditional updates preserve
 neighboring rows, including claims added after the scan. A crash can
 leave published rows in both locations. A later compaction can retire
 them. A fresh manifest read before claiming lets the writer resolve
@@ -166,7 +213,8 @@ restore an earlier ETag by restoring the same rows. The
 [recovery argument](recovery.md#independently-keyed-batches) explains
 why this proves absence. A reload, existing key or overflow requires
 the post-claim check before upload. Writers retire redundant rows
-together by page. Only obsolete immutable archive objects use bulk deletion.
+together by page. Obsolete archive objects and archived batch receipts
+use bulk deletion.
 
 The index starts as a copy-on-write B+ tree. With hashed keys, a single
 batch can touch almost every leaf. The compactor buffers these updates in
@@ -333,7 +381,7 @@ the time an individual writer waits.
 | --- | --- |
 | `Latency` | Starts the first eligible fragment immediately. Sequential calls have fewer opportunities to batch. |
 | `Throughput` | Briefly waits for returning producers to fill a batch. A burst that ends early can leave a caller waiting. |
-| `MultiWriter` | Paces independent writers and uses advisory tickets for contended keyed writes. Extra requests and pauses can reduce throughput for a lone writer. |
+| `MultiWriter` | Paces independent writers. Checks the queue before wide keyed batches and uses tickets on contention for smaller writes. A returning wide writer can skip ticket writes after an [idle check](operations.md#admission-for-keyed-writers). |
 
 Tickets provide no fairness guarantee. Conditional writes still determine
 which upload and manifest update succeed. If ordering is local to an
@@ -346,9 +394,9 @@ each prefix separately. There is no ordering across prefixes.
 For retry-heavy workloads, measure requests per committed record as well as
 latency. A warm, uncontended `Latency` writer typically uses two PUTs for
 an ordinary fragment. A fresh key adds two receipt PUTs and a conditional
-manifest GET. An atomic batch shares one receipt. A batch of independent
-keys needs two receipt PUTs per page it touches in the uncontended case.
-See the [shared page measurements](../benchmarks/results.md#shared-receipt-pages).
+manifest GET. An atomic batch shares one receipt. An uncontended batch
+of independent keys needs one claim PUT per page, then one completion
+PUT per page or [one for the batch](../benchmarks/results.md#sharing-batch-completion).
 
 For competing writers, compare per-writer gaps alongside aggregate
 throughput. The [contention measurements](../benchmarks/results.md#writer-handoff)

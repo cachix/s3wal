@@ -46,6 +46,468 @@ Host load varied substantially between runs. The elapsed times in the
 CSV are observations from this machine and cannot establish a latency
 improvement.
 
+### Reusing claim pages after compaction
+
+The next append on the same writer used **30% to 33% fewer claim
+page PUTs** in two local RustFS workloads. Previously, a page changed
+by compaction could cost a failed conditional write and a GET before
+the writer could claim it again. The compactor now saves the resulting
+page and ETag when the handle is idle. Both the initial claim and the
+completion still use conditional writes.
+
+| Append | Claim PUTs before / after | Claim GETs before / after | Submitted bytes before / after |
+| --- | ---: | ---: | ---: |
+| 513 keys on a fresh log | 128 / 128 | 0 / 0 | 284,591 / 285,001 |
+| 513 new keys after compacting 513 | 192 / 128 | 64 / 0 | 574,719 / 288,804 |
+| 128 new keys after compacting 8,320 | 251 / 176 | 75 / 0 | 579,354 / 78,452 |
+
+The larger workload left 182 claim pages. Retirement itself took 182
+GETs and 182 PUTs in both builds. The next batch reused 88 pages,
+including overflow pages. The cache keeps up to 64 primary pages and
+256 empty first-level children. Writers still reload after a conflict.
+An independent compactor cannot refresh another handle's cache.
+
+The [raw counts](claim-page-writes.csv) compare `1007a1e` (`control`)
+with the updated writer (`reuse`). Each [workload](README.md#claim-page-writes)
+ran once per build on a fresh prefix on the same disk-backed loopback
+RustFS 1.0.6 server. Both unoptimized builds used two CPUs and no
+injected delay. The request counts before compaction matched across
+all batch sizes. Serialized pending receipts vary in byte length.
+
+### Sharing batch completion
+
+One immutable receipt per eligible batch cut PUTs by **48%** for
+eight 128-key batches. On the first batch both versions claimed 59
+pages and published one fragment and one manifest. Completing those
+keys took 59 more page PUTs in the control and one batch PUT in the
+integrated writer, reducing total PUTs from 120 to 62.
+
+| Archived keys at start | Writer | Append PUTs | Append GETs | Append PUT bytes | Receipt bytes after eight batches | Compaction PUT bytes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Control | 902 | 8 | 1,599,060 | 170,733 | 80,616 |
+| 0 | Integrated | 467 | 8 | 996,760 | 271,500 | 80,616 |
+| 4,096 | Control | 890 | 10 | 1,639,009 | 477,616 | 384,546 |
+| 4,096 | Integrated | 461 | 10 | 1,016,787 | 577,231 | 384,546 |
+
+The [raw counts](receipt-completion.csv) label the paired runs
+`control` and `integrated`. Both versions include the page reuse
+change above. The table sums `first` and `next_seven` for appends.
+Including the measured compaction, HTTP attempts fell from 1,043 to
+618 on the empty log and from 1,037 to 618 on the seeded log. These
+sums exclude intervening single writes and retries, which have separate
+rows. Compaction added eight GETs, one LIST and one bulk delete in
+each run. Compaction PUT counts and bytes were unchanged.
+
+After eight batches on an initially empty log, receipts occupied
+**59% more storage** before compaction. The batch objects store 64
+bytes per record plus 33 bytes per batch. Claim pages can still contain
+the larger pending rows. A cold retry of the latest seeded batch used
+one extra GET for the batch receipt. After compaction, a fresh handle
+verified every position with zero PUTs in both workloads.
+
+#### Alternatives tested
+
+The earlier `baseline` run used the same page completion design as
+`control`. The two prototypes compared immediate archive publication
+(`archive`) with separate batch objects (`object`). Both reduced
+PUTs while leaving larger pending rows on disk. The `_fold` variants
+also shortened completed rows in the local cache so later conditional
+writes carried fewer bytes. For example, on an empty log `object`
+submitted 1,661,375 bytes and `object_fold` submitted 993,026.
+
+* Immediate archiving let a fresh writer retry the third batch after
+  collection in two GETs and zero PUTs. Page completion and batch
+  receipts took 56 GETs and 55 conditional PUT attempts. Starting with
+  a full archive page, `archive_fold` submitted 3,721,057 bytes on
+  append and added eight bulk deletes.
+* Publishing batch receipts and claim rows separately in `object_fold`
+  raised compaction bytes to 157,098 and 766,148. The `object_merge`
+  prototype merged them before publication. The integrated version
+  keeps that approach, uses an ordered [batch format](../src/writer/once/archive/group.rs)
+  and marks eligible pending rows. See the [recovery checks](../docs/recovery.md#independently-keyed-batches)
+  for retries racing collection and compaction.
+
+Each [workload](README.md#batch-completion-costs) ran once per variant
+on a fresh prefix on disk-backed loopback RustFS 1.0.6. The final pair
+ran on one server, control first. The unoptimized builds used two CPUs,
+one producer and no injected delay. Serialized pending rows vary in
+length. These measurements cover requests and storage.
+
+### Wide batches with competing writers
+
+The first implementation shared completion only when every primary
+accepted its first conditional write. **One writer used it for all 48
+batches. Two and four writers used it for none of their 96 batches.**
+The follow-ups measure [sharing after reload](#sharing-completion-after-a-page-reload)
+and [queueing before claiming](#queueing-before-wide-claims).
+
+| Writers | Build | Records/s | p50 ms | p95 ms | HTTP attempts/batch | Claim PUTs returning 412 | Shared completions |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Control | 239.7 | 554.7 | 780.4 | 111.8 | 0% | 0/48 |
+| 1 | Integrated | 413.9 | 314.3 | 460.3 | 58.4 | 0% | 48/48 |
+| 2 | Control | 190.5 | 1,255.2 | 1,943.4 | 266.4 | 32.4% | 0/48 |
+| 2 | Integrated | 195.9 | 1,272.8 | 1,700.7 | 267.8 | 32.4% | 0/48 |
+| 4 | Control | 149.2 | 3,160.7 | 4,414.1 | 408.0 | 38.6% | 0/48 |
+| 4 | Integrated | 138.1 | 3,290.2 | 4,763.8 | 408.5 | 38.5% | 0/48 |
+
+The keys were distinct, but each batch touched 49 to 59 of the 64
+primary claim pages. Any two batches had at least 40 pages in common.
+Even one stale page forced this implementation to finish the batch
+on its pages.
+
+With one writer, HTTP attempts fell from 1,342 to 701 per trial and
+throughput rose in every pair (+39% to +87%). With two and four writers,
+request counts were similar between builds. Paired throughput changes
+ranged from −26% to +49% with two writers and −25% to +6% with four.
+Those timings give no consistent evidence of a benefit under contention.
+
+All writers finished a batch among the first six acknowledgements in
+every trial. At most one other batch finished during a call with two
+writers, and at most three with four. No call needed a caller retry.
+All 24 trials verified replay and every key's position after compaction.
+
+The [workload](README.md#wide-batches-with-competing-writers) used
+`MultiWriter` for both builds, including the single writer. Each trial
+appended 12 synthetic batches of 128 keys to a fresh log. Both builds
+included page reuse. Only the integrated build supported shared completion.
+The [four pairs](wide-writers.csv) ran sequentially on one disk-backed
+loopback RustFS 1.0.6 server with no added latency. Each build ran
+first twice. The server and unoptimized clients shared two CPUs.
+Throughput is the median of four trial rates through the final
+acknowledgement. Latencies are nearest-rank percentiles across the
+[48 calls per row](wide-writer-calls.csv). With this small sample,
+the third slowest call determines p95.
+
+### Sharing completion after a page reload
+
+The writer rechecks the manifest after a claim page reload.
+If every primary inserts all its proposed rows and the batch wins its
+original slot, the writer can still use one batch receipt. This saved
+**17.5% of HTTP attempts with two writers and 11.7% with four**.
+Four-writer p95 increased even as median latency fell.
+
+| Writers | Build | Records/s | p50 ms | p95 ms | HTTP attempts/batch | Claim PUTs | Shared completions |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Direct | 431.0 | 272.1 | 541.6 | 58.4 | 2,612 | 48/48 |
+| 1 | Reload | 537.3 | 243.4 | 427.1 | 58.4 | 2,612 | 48/48 |
+| 2 | Direct | 158.9 | 1,370.8 | 2,625.2 | 252.3 | 7,677 | 3/48 |
+| 2 | Reload | 227.9 | 872.6 | 1,945.0 | 208.1 | 5,478 | 40/48 |
+| 4 | Direct | 150.1 | 3,101.5 | 3,817.6 | 414.7 | 9,917 | 0/48 |
+| 4 | Reload | 171.7 | 2,412.7 | 4,480.9 | 366.1 | 8,104 | 32/48 |
+
+These [24 new trials](reload-writers.csv) repeat the [same workload](README.md#wide-batches-with-competing-writers),
+build order, local RustFS setup and aggregation above. Direct is the
+previous integrated writer. Reload still waited for contention before
+queueing and discarded cached answers on a page change. Claim PUTs
+sum all four trials, including failed attempts. With two writers, 412
+responses fell from 2,166 to 1,932. With four they fell from 3,830 to
+3,610. Most of the savings came from skipping completion writes.
+
+Throughput rose in every pair. Even the single writer ran 4% to 58%
+faster with identical requests and no reloads. Host timing varied
+enough that the request savings are the stronger result.
+
+The [call timings](reload-writer-calls.csv) show where the longest
+waits occurred. With four writers, the five slowest calls on each
+build were a writer's first batch. In three of four reload trials,
+four peer batches finished while a call waited. The previous maximum
+was three. With two writers, each build had one trial in which one
+writer finished all six batches before its peer's first acknowledgement.
+All trials passed replay and post-compaction retries. No caller had
+to resubmit a batch during the timed run.
+
+#### Alternating two writers
+
+The [alternating test](README.md#wide-batches-with-competing-writers)
+isolates stale pages without losing a publication slot. Two handles
+took turns appending eight batches of 128 keys. Each build ran once
+on a fresh prefix on the same local RustFS server, Direct first.
+
+| Build | Shared completions | Claim GETs | Append PUTs | Append PUT bytes | Receipt bytes before compaction | Receipt bytes after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct | 1/8 | 339 | 1,183 | 2,661,433 | 205,986 | 79,216 |
+| Reload | 8/8 | 339 | 806 | 2,558,943 | 454,309 | 79,216 |
+
+Sharing after reload saved 32% of append PUTs but only 4% of submitted
+bytes. A writer can shorten its own completed rows in its cache. A
+peer reloading the page can still see the larger pending rows and
+carry them into its next PUT. Together with the batch receipts these
+rows occupied **2.2 times as much space before compaction**. Both
+compactions used 67 PUTs and 79,770 PUT bytes. A new handle verified
+all positions with zero PUTs in each case.
+
+### Queueing before wide claims
+
+The previous `MultiWriter` could start a second batch while other
+writers were still moving their first claims. Joining the advisory queue
+before claiming more than 16 candidate keys reduced the longest first
+batch from **6.58 to 1.59 seconds** across the four-writer trials.
+Each writer finished once before any writer finished twice in every
+new two- and four-writer trial. Tickets still allow races.
+
+| Writers | Build | Records/s | p50 ms | p95 ms | HTTP attempts/batch | Most peer completions during a call | Shared completions |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Prior | 449.6 | 278.0 | 323.8 | 58.4 | 0 | 48/48 |
+| 1 | Combined | 381.8 | 325.6 | 382.8 | 61.4 | 0 | 48/48 |
+| 2 | Prior | 304.5 | 779.7 | 1,580.2 | 220.1 | 3 | 40/48 |
+| 2 | Combined | 355.0 | 665.5 | 1,067.5 | 194.6 | 1 | 48/48 |
+| 4 | Prior | 265.6 | 1,541.0 | 4,432.5 | 350.5 | 6 | 33/48 |
+| 4 | Combined | 367.1 | 1,355.8 | 1,732.2 | 227.6 | 3 | 48/48 |
+
+These [24 trials](admission-writers.csv) used the [same synthetic workload](README.md#wide-batches-with-competing-writers),
+paired order and two-CPU disk-backed RustFS setup above. Each row
+reports median throughput across four trials and nearest-rank latencies
+across [48 calls](admission-writer-calls.csv). All trials verified
+replay and every archived position. All timed calls completed without
+caller retries. Local timings varied. The slowest prior four-writer
+trial accounts for all three calls at or above its pooled p95.
+
+The combined build improved throughput in every two- and four-writer
+pair. A lone `MultiWriter` spent three extra requests per batch on
+ticket creation, listing and deletion. Its throughput fell 15% to
+18% across pairs. Use `Latency` for one writer to avoid this cost.
+
+Two preliminary four-writer pairs isolated the queue change, reversing
+build order for the second pair. The slowest of 12 calls fell from
+3.97 to 1.48 seconds and from 3.00 to 1.39 seconds. Both queue-only
+trials wrote 12 shared receipts, up from eight each. These pilots are
+separate from the table.
+
+#### Reusing completed rows on reload
+
+The [alternating test](README.md#wide-batches-with-competing-writers)
+isolated the cache change because both handles used `Latency`. Each
+build ran once on a fresh prefix, prior first. Both made 339 claim
+GETs and 806 append PUTs, including failed conditional writes.
+Reusing matching answers cut submitted PUT bytes from 2,556,326 to
+1,947,683 **(24%)** and receipt bytes before compaction from 453,927
+to 308,450 **(32%)**. Both retained 79,216 bytes after compaction.
+Cold writers and pages that lost rows cannot reuse those answers.
+
+### Checking for an idle queue
+
+The first wide `MultiWriter` batch took a ticket in both builds. A
+returning writer could skip the next ticket PUT and DELETE if a LIST
+found no tickets and a fresh manifest GET confirmed its previous end
+position. Over 12 solo batches this saved **22 HTTP attempts** in
+every pair, reducing the total from 737 to 715. The LIST overlaps
+the required manifest GET.
+
+| Writers | Build | Records/s | p50 ms | p95 ms | HTTP attempts/batch | Most peer completions during a call |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Ticket | 375.5 | 332.5 | 523.7 | 61.4 | 0 |
+| 1 | Probe | 482.9 | 275.1 | 417.1 | 59.6 | 0 |
+| 2 | Ticket | 341.1 | 702.0 | 1,023.1 | 196.6 | 1 |
+| 2 | Probe | 303.6 | 784.5 | 1,163.2 | 206.0 | 1 |
+| 4 | Ticket | 337.6 | 1,414.6 | 2,183.1 | 232.9 | 3 |
+| 4 | Probe | 341.7 | 1,401.3 | 1,726.2 | 227.5 | 3 |
+
+The main [24 trials](idle-writers.csv) used the same [paired order](README.md#wide-batches-with-competing-writers),
+128-key synthetic batches, unoptimized clients and two-CPU disk-backed
+RustFS 1.0.6 setup as above. Throughput is the median of four trial
+rates. Each row pools [48 calls](idle-writer-calls.csv) for nearest-rank
+latencies. In every trial each writer finished once before any writer
+finished twice. Every batch shared completion and all archived positions
+matched on retry. A writer can still arrive after the queue check.
+
+Single-writer throughput rose 14% to 40% across pairs. Two-writer
+throughput fell in three pairs. Four-writer timing varied in both
+directions. The short trials on a shared host make timing sensitive
+to individual stalls.
+
+We ran [16 more trials](idle-repeat-writers.csv) with request counters.
+The probe now reads the next position directly from the fresh publisher
+to avoid cloning its manifest. Each solo run still used 12 LISTs and
+12 manifest GETs. Ticket PUTs fell from 12 to one. The first solo probe
+run overlapped a documentation build and throughput fell 14%. In the
+two pairs after the build, throughput rose 42% and 2%.
+
+Two-writer throughput fell in seven of eight pairs across both series.
+In the four repeat pairs each build issued 48 ticket PUTs, 92 LISTs,
+92 manifest GETs and 4,661 claim page PUTs. Ticket HEADs rose from
+2,586 to 2,659. A longer wait can itself cause more polls, so these
+counts do not establish the cause of the slowdown. The four-writer
+repeat also slowed by 31%. The [repeat calls](idle-repeat-writer-calls.csv)
+showed the same first-round progress and maximum peer completions as
+the main trials. These results support the solo request savings.
+They give no consistent evidence of improved throughput under contention.
+
+### Two-writer timing
+
+**The earlier two-writer slowdown did not repeat consistently.** Each
+build was faster in four of eight new sequential pairs. When both builds
+ran at the same time on independent logs, throughput differed by less
+than 0.3% in three pairs. The probe build was 3.4% slower in the fourth.
+All 288 batches took tickets. No writer issued an idle check before its
+ticket. In a separate four-batch solo control the probe build used one
+ticket and three idle checks, and the ticket build used four tickets.
+
+| Schedule | Pairs | Probe throughput change per pair | Claim pages | Ticket deletion | HEADs started during claims |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sequential | 8 | −14.0% to +35.4% | 66.4% | 23.6% | 85.2% |
+| Concurrent | 4 | −3.38% to +0.25% | 68.3% | 20.1% | 83.7% |
+
+In **all eight sequential pairs**, the slower run spent longer deleting
+tickets. Summing the slower minus faster elapsed times gives 5.77 seconds
+across the pairs. Ticket deletion accounted for 3.27 seconds of that
+difference and claim pages for 2.00 seconds. The two builds traded places
+as these times varied. Most HEADs started while the other writer was
+claiming pages, so longer claims also gave the waiter more time to poll.
+About 44% of claim page PUTs returned 412 in both schedules.
+
+The [24 profiles](idle-two-writers.csv) cover 12 synthetic 128-key batches
+per log on local disk-backed RustFS 1.0.6 with two CPUs, unoptimized
+clients and no injected delay. The [timing method](README.md#profiling-two-writers)
+counts overlapping page operations once and clips ticket deletion at the
+next admitted read. Time shares pool elapsed microseconds across both
+builds. HEAD shares pool request counts. All runs passed replay and
+post-compaction retries with at most one peer completion during each call.
+The earlier runs lack phase timings, so their exact cause remains unknown.
+These measurements give no reason to change the polling interval.
+
+### Refreshing claim pages after waiting
+
+**Reading primary pages first eliminated all 3,220 rejected claim PUTs
+in the paired runs.** Total HTTP attempts fell 19.3% with two writers
+and 22.3% with four. Solo trials stayed at 715 requests per 12 batches,
+with zero claim page GETs.
+
+| Writers | Build | Trials | Page GETs | Page PUTs | PUTs returning 412 | All HTTP attempts | Median records/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Direct | 2 | 0 | 1,306 | 0 | 1,430 | 329.7 |
+| 1 | Refresh | 2 | 0 | 1,306 | 0 | 1,430 | 368.3 |
+| 2 | Direct | 4 | 2,044 | 4,656 | 2,044 | 9,793 | 279.4 |
+| 2 | Refresh | 4 | 2,400 | 2,612 | 0 | 7,899 | 279.3 |
+| 4 | Direct | 2 | 1,176 | 2,482 | 1,176 | 6,034 | 255.2 |
+| 4 | Refresh | 2 | 1,200 | 1,306 | 0 | 4,691 | 262.4 |
+
+These trials refreshed batches eligible for shared completion after
+a writer saw an older ticket and the latest fragment contained at
+least 64 records. The [mixed trials](#mixed-batch-sizes) below led to
+a lower threshold. A refresh trades a possible failed PUT for an upfront
+GET. Including those reads, claim page requests fell 25.2% with two
+writers and 31.5% with four. Ticket polling also varied with wait time.
+All page writes still use conditional PUTs. A concurrent change after
+the GET can still force a retry.
+
+The [16 trials](claim-refresh.csv) used [sequential pairs](README.md#claim-page-refresh)
+on one local disk-backed RustFS 1.0.6 server, two CPUs, unoptimized
+clients, 12 synthetic 128-key batches per trial and no injected delay.
+Counts sum all trials in each row. Each batch used one shared receipt.
+All 192 calls passed replay and post-compaction retry checks. No caller
+retried during the timed window, and at most one or three peers finished
+during a call with two or four writers respectively.
+
+Two-writer throughput rose in three pairs and fell 28.2% in the other.
+That slower refresh run had one ticket HEAD without a completed timing
+sample. The totals include the attempt and the entire run. All page
+request samples were present. Four-writer throughput changed by −10.9%
+and +16.6%. These timings show no consistent speedup. Workloads with
+less overlap may pay for extra reads without avoiding many failed PUTs.
+
+### Mixed batch sizes
+
+**Lowering the refresh threshold from 64 to 48 records saved 6.3% of
+claim page requests and 6.9% of all HTTP attempts.** Page requests
+fell in all six [matched schedules](README.md#mixed-batch-sizes).
+The threshold refers to the latest fragment's size when a writer
+has waited behind another ticket. The new batch must still qualify
+for shared completion.
+
+| Threshold | Page GETs | Page PUTs | PUTs returning 412 | Page requests | All HTTP attempts |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 2,340 | 2,752 | 63 | 5,092 | 8,171 |
+| 48 | 2,139 | 3,046 | 357 | 5,185 | 8,109 |
+| 64 | 1,882 | 3,654 | 965 | 5,536 | 8,711 |
+
+Each row covers 76 batches and 4,476 distinct keys. A threshold of 32
+saved another 93 page requests over 48. But when two 32-key batches
+touched disjoint halves of the primary pages, it added 32 GETs and
+avoided zero failed PUTs. Both higher thresholds avoided that cost.
+At 48 independent uniformly distributed keys the expected number of
+touched pages is about 34 of 64. Reading first saves requests when
+more than half of the proposed page writes would fail.
+
+The [24 trials](claim-mixed.csv) include two additional controls on
+schedules 1 to 3. Those schedules used 3,339 page requests with refresh
+disabled, 3,016 at 96 and 2,766 at 48. Each trial ran two unoptimized
+clients on local disk-backed RustFS 1.0.6 with two CPUs and no injected
+delay. The 300 calls all passed replay and post-compaction retries.
+No caller retried during the timed window. In the schedule including
+small calls, up to two peer calls finished during one append at every
+threshold tested. Other schedules saw at most one. Timing varied with
+polling and disk load, so request counts guided the choice.
+
+The [recorded WAL tail](#replay-of-a-recorded-wal-tail) contains 974
+one-record batches, 81 pairs and four triples. None can trigger this
+optimization. A separate in-memory control replayed the recorded
+counts and byte lengths with synthetic data and one `MultiWriter`
+submitting immediately after each acknowledgement. It preserved all
+1,148 positions through compaction and retry. The manifest contains
+no arrival times. All wider schedules above are synthetic.
+
+### Wide batch ticket deletion
+
+**Keep DeleteObjects for the local RustFS client.** It finished the
+fixed work sooner in all [four untraced pairs](wide-delete.csv).
+Single DELETE had the lower worst individual delay. Both APIs spent
+about a quarter of trial time deleting tickets.
+
+| API | Deletes | Median ms | p95 ms | Max ms | Sum of delete times | Sum of trial times |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeleteObjects | 32 | 37.5 | 171.1 | 343.3 | 1.825 s | 7.318 s |
+| DELETE | 32 | 53.7 | 147.6 | 217.7 | 2.203 s | 7.838 s |
+
+Each [trial](README.md#wide-batch-ticket-deletion) used two writers,
+eight synthetic 128-key batches, fresh prefixes, two CPUs, unoptimized
+clients and no injected delay on disk-backed loopback RustFS 1.0.6.
+Percentiles use nearest rank over the individual HTTP attempts. All
+deletes finished before the next admitted manifest read or the final
+acknowledgement. Receipt completion can overlap deletion, so the delete
+times do not measure how much faster a different handoff would be.
+
+The [two traced runs](wide-delete-sync.csv) used six batches each.
+Both APIs issued seven syncs per ticket. The first directory `fsync`
+after publishing the commit marker took 654 of 812 ms of combined
+DeleteObjects time and 349 of 452 ms with DELETE. Both removed the
+ticket metadata before publishing that marker. The trace shows where
+RustFS spent time, but cannot pinpoint when a successor first saw
+the ticket disappear. The API order by total delete time reversed
+under tracing. These short Btrfs runs support the earlier
+[filesystem diagnosis](#ticket-deletion-on-rustfs) and give no evidence
+that switching APIs eliminates the costly sync.
+
+### Claim page layout
+
+We kept 64 primary pages with 128 rows each. Fewer primaries lowered
+the cost of a new 128-key batch, but small writes then rewrote more
+neighboring records. The 16-page, 128-row layout also reached overflow
+sooner. At 2,048 live receipts it spent nine extra PUTs and nine GETs
+on 16 individual appends.
+
+| Primary pages × rows | First 128 keys, PUTs | 16 batches of 16, PUTs | 16 single keys at 2,048 live receipts, PUTs | Bytes for those single keys |
+| --- | ---: | ---: | ---: | ---: |
+| 64 × 128 | 118 | 464 | 32 | 177,731 |
+| 32 × 256 | 64 | 416 | 32 | 334,270 |
+| 16 × 512 | 32 | 334 | 32 | 679,105 |
+| 16 × 128 | 32 | 334 | 41 | 280,988 |
+
+The [layout rows](claim-page-writes.csv) used the growth workload
+before the cache change. The prototypes routed on the first four or
+five digest bits in place of six. With five bits, the first overflow
+level consumed one bit. Other levels used two. Each layout ran on
+a separate fresh prefix with no added latency.
+
+Two [short contention runs](claim-page-contention.csv) per layout
+used the [shared-key workload](README.md#shared-pages-under-contention)
+with eight writers, five seconds per run and 5 ms added per HTTP attempt.
+We tested 64, 32 and 16 primary pages in that order and then in reverse,
+keeping total primary capacity at 8,192 rows. Of all claim PUTs through
+drain, 64 of 436 (14.7%), 58 of 379 (15.3%) and 92 of 396 (23.2%)
+respectively returned HTTP 412, including creates on occupied pages.
+These short runs give a conflict sample. They cannot establish sustained
+throughput or fairness.
+
 ### Stale writer retries
 
 In the first comparison, a client opened before another writer archived

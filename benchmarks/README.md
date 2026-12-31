@@ -9,6 +9,16 @@ or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
 | Workload | What it measures |
 | --- | --- |
 | [Shared receipt pages](results.md#shared-receipt-pages) | Requests, time and stored bytes for independent batches before and after compaction |
+| [Reusing claim pages](results.md#reusing-claim-pages-after-compaction) | Claim PUTs, reads and submitted bytes as the log fills and after retirement |
+| [Sharing batch completion](results.md#sharing-batch-completion) | All PUTs, retained receipt bytes, retries and compaction for eight 128-key batches |
+| [Wide batches with competing writers](results.md#wide-batches-with-competing-writers) | Throughput, append latency, claim conflicts and shared completions for one, two and four writers |
+| [Sharing completion after a page reload](results.md#sharing-completion-after-a-page-reload) | The same workload with shared completion enabled after a successful claim retry |
+| [Queueing before wide claims](results.md#queueing-before-wide-claims) | First-batch waits, progress and receipt storage after a peer changes a page |
+| [Checking for an idle queue](results.md#checking-for-an-idle-queue) | Ticket writes saved by a returning writer, tail latency and progress under contention |
+| [Two-writer timing](results.md#two-writer-timing) | Time spent claiming pages, publishing and releasing tickets in sequential and concurrent comparisons |
+| [Refreshing claim pages after waiting](results.md#refreshing-claim-pages-after-waiting) | Extra GETs, avoided PUTs and total requests for one, two and four writers |
+| [Mixed batch sizes](results.md#mixed-batch-sizes) | Claim page GETs and rejected PUTs at different refresh thresholds |
+| [Wide batch ticket deletion](results.md#wide-batch-ticket-deletion) | Handoff and filesystem costs of DeleteObjects and DELETE with two competing writers |
 | [Fresh appends with simulated latency](results.md#fresh-appends-with-simulated-latency) | Time saved on manifest reads and the full append with 0, 5 and 30 ms of added delay |
 | [Shared pages under contention](results.md#shared-pages-under-contention) | Conditional reads, page conflicts, ticket polls and progress for 8, 16 and 32 writers |
 | [Ticket expiry](results.md#ticket-expiry) | Admission time, abandoned tickets and repeated cleanup attempts on disk |
@@ -157,6 +167,274 @@ the append loop and the compaction separately. They exclude opening,
 measuring the footprint, closing and reopening. The test checks every
 returned position and retries the first, middle and last keys independently
 after reopening.
+
+### Claim page writes
+
+Run the [page reuse measurements](results.md#reusing-claim-pages-after-compaction)
+on disk-backed RustFS without injected delay.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --include-ignored --nocapture --test-threads=1 --exact \
+  receipt_gc::shared_receipt_pages_bound_claims_and_retire_by_conditional_put \
+  scale::claim_page_writes
+```
+
+The original page reuse runs predate [shared batch completion](#batch-completion-costs).
+The current writer can complete eligible batches in a separate object,
+so their claim page counts will be lower.
+The [cycle test](../tests/s3/receipt_gc.rs) writes and compacts two
+successive 513-key batches. A separate handle verifies each batch so
+the producer's cache reflects compaction alone. The [growth test](../tests/s3/scale.rs)
+appends 8,320 synthetic one-byte records using consecutive decimal
+keys. It compacts once, checks every position from a fresh handle and
+writes 128 more keys on the original handle. The producer waits for
+each acknowledgement. The `start` column counts records appended
+before the phase. The meter counts logical claim page requests and
+PUT body bytes, including failed conditional writes. It excludes
+manifest, fragment and immutable archive traffic.
+
+For the control, use these tests on `1007a1e` with the previous
+three-PUT bound per page and allow 64 claim GETs in the second cycle.
+The [layout experiment](results.md#claim-page-layout) used the same
+growth test with different digest prefix lengths and page capacities.
+
+### Batch completion costs
+
+Run the [batch completion workload](../tests/s3/scale.rs) with a
+disk-backed temporary directory. This writer produces the `integrated`
+rows in the [comparison](results.md#sharing-batch-completion).
+The control includes claim page reuse and completes each page with
+a separate PUT. The other rows record the earlier design experiments.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --exact scale::receipt_completion_costs
+```
+
+Each prefix starts empty. With `seed=4096` the writer first appends
+and compacts 4,096 keys. Then one producer submits eight batches of
+128 new decimal keys, waiting for each acknowledgement. Every payload
+is the single byte 23. The data and schedule are synthetic.
+
+On the unseeded log the writer adds 16 single keys, retries the last
+batch and collects all fragments. A new handle retries key 7 and a
+handle opened before the writes retries key 516. The test also checks
+that changing the payload of key 15 fails. For `cold_batch` a new
+handle retries the third batch on the unseeded log or the last batch
+on the seeded log. Both runs then compact and verify every
+position on a fresh handle without any PUTs.
+
+Each [CSV row](receipt-completion.csv) covers one phase. `gets`,
+`lists`, `deletes` and `other` count HTTP attempts, including SDK
+retries. A bulk delete counts once. `puts` and `put_bytes` count
+logical PUT attempts and submitted body bytes across all objects,
+including failed conditions. `claim_puts` and `claim_bytes` are the
+claim page subset. The last two columns measure all objects under
+`idempotency/` after one and eight batches. Blank cells mean the
+footprint was not sampled. Opening, seeding, collecting, checking the
+conflict and inspecting storage are outside the counts.
+
+### Wide batches with competing writers
+
+Run the [fixed-work test](../tests/s3/continuous/wide.rs) with a
+disk-backed temporary directory. Set `S3WAL_WIDE_WRITERS` to 1, 2 or 4
+to repeat the [comparison](results.md#wide-batches-with-competing-writers).
+The total batch count must be a positive multiple of the writer count.
+
+```sh
+S3WAL_WIDE_WRITERS=4 S3WAL_WIDE_BATCHES=12 S3WAL_BENCH_RTT_MS=0 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --test-threads=1 --exact continuous::wide::keyed_batch_writers
+```
+
+Each invocation opens a fresh log with one client per `MultiWriter`
+handle. All handles start together. Writer `w` submits batches numbered
+`w`, `w + writers` and so on, waiting for each acknowledgement. Batch
+`b` defaults to 128 consecutive `order-i` keys starting at `i = 128 * b`.
+Each payload encodes `i` as eight big-endian bytes. The keys, payloads
+and timing are synthetic.
+
+The [trial rows](wide-writers.csv) cover the first start through the last
+acknowledgement. `http` counts HTTP attempts including retries. `page_puts`
+counts claim page PUT attempts and `conflicts` counts their 412 responses.
+`groups` counts shared receipt objects before compaction. Outside the timer,
+the test checks replay, compacts and retries every key from a fresh handle,
+verifying that each position and the log end stay unchanged.
+
+The [call rows](wide-writer-calls.csv) use the same clock for every writer
+in a trial. Latency includes preparing entries and any caller retries.
+`peers` counts other writers' completions during the call. Each trial
+reports the largest such count and how many distinct writers finished a
+batch in the first half of completions. Join the files on `run` and match
+the two builds on `pair` and `writers`.
+
+The first comparison used `1007a1e` with the [claim page reuse](#claim-page-writes)
+change as its control. The integrated build shared completion only if
+every primary accepted its first conditional write.
+
+The [reload comparison](results.md#sharing-completion-after-a-page-reload)
+uses the same [trial](reload-writers.csv) and [call](reload-writer-calls.csv)
+columns. Its `direct` baseline is the previous integrated build. The
+`reload` build allows shared completion after reloading the claim
+page. To repeat the direct policy on that build, require
+`shared && direct && attempts == 0` for `complete_together` in
+[the batch writer](../src/writer/once/batch.rs).
+
+The [admission comparison](results.md#queueing-before-wide-claims) uses
+the same [trial](admission-writers.csv) and [call](admission-writer-calls.csv)
+columns. The `prior` build used the reload policy above. The
+`combined` build joins the queue before wide claims and reuses matching
+cached completions on reload. For the prior behavior, use `turn.join(self, 0)`
+in the wide branch, wait for the admission delay after joining, and
+omit `reuse_completions` when refreshing a page. For the queue-only
+pilot, omit just the completion reuse.
+
+The [idle comparison](results.md#checking-for-an-idle-queue) uses
+`ticket` for the previous combined build and `probe` for the current
+writer. To reproduce the ticket policy, skip the idle check in
+[`join_wide`](../src/writer/once/turn.rs) and always call `wait` for
+the first admission attempt on a wide `MultiWriter` batch.
+
+The main comparisons ran the builds back to back at each writer count. The
+four pairs used writer counts in the orders 1/2/4, 4/2/1, 2/4/1 and
+1/4/2. The baseline ran first in pairs 1 and 4.
+
+The [repeat trials](idle-repeat-writers.csv) and [call samples](idle-repeat-writer-calls.csv)
+use independent run numbers. They repeat the four pairs at two writers,
+with a solo pair before the first and a four-writer pair after the
+second. The solo pair ran the probe first. The four-writer pair ran the
+ticket build first. A documentation build overlapped the first solo
+probe run, so we added two solo pairs on a fresh local RustFS instance
+after the build finished. The ticket build ran first in the second
+solo pair and last in the third.
+
+The extra columns count manifest GETs, LISTs, ticket PUTs and ticket
+HEADs during the append loop.
+Manifest GETs include post-claim checks after a page reload.
+
+To isolate the cost of stale pages, run the [alternating writer test](../tests/s3/scale.rs).
+Two `Latency` handles take turns appending eight batches in total. Each
+batch has 128 consecutive decimal keys with a single byte of value 23.
+The next append starts after acknowledgement, so no other writer can
+take its slot. The meter includes failed conditional PUTs and counts
+all bytes submitted. The test measures stored bytes under `idempotency/`
+before and after compaction and checks all 1,024 positions on a fresh handle.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --exact scale::alternating_writer_completion_costs
+```
+
+#### Profiling two writers
+
+Set `S3WAL_WIDE_PROFILE=1` to collect HTTP timings from the append loop.
+The test prints one `wide_http` line per completed attempt after verification.
+Each line gives the operation, Tokio task and times from dispatch to
+response headers or a transport error, in microseconds on the trial clock.
+
+```sh
+S3WAL_WIDE_PROFILE=1 S3WAL_WIDE_WRITERS=2 S3WAL_WIDE_BATCHES=12 S3WAL_BENCH_RTT_MS=0 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --test-threads=1 --exact continuous::wide::keyed_batch_writers \
+  > wide.log 2>&1
+python3 benchmarks/wide_profile.py wide.log
+```
+
+The [summarizer](wide_profile.py) expects one successful run with a
+single publication and shared completion per batch. It rejects missing
+request samples and overlapping publication turns. It splits elapsed
+time into six intervals, summed across the run.
+
+| Column | Interval |
+| --- | --- |
+| `start_us` | Trial start to the first admitted manifest GET |
+| `tail_us` | Admitted manifest GET to the first claim page request |
+| `pages_us` | First page request through the last page response, including gaps and retries |
+| `publish_us` | Last page response through the manifest PUT response, including any tail recheck |
+| `delete_us` | Ticket deletion overlapping the interval from publication to the next admitted GET or final acknowledgement |
+| `gap_us` | Remainder of that interval, including the final drain |
+
+An admitted GET supplies the publisher used for claiming. A manifest
+GET before ticket creation, or a batch without a ticket, counts as an
+idle check in `probes`. The `heads_in_pages` column counts ticket HEADs
+started during the page interval. Their duration already overlaps the
+other writer's work.
+
+The [two-writer trials](idle-two-writers.csv) use the ticket and probe
+builds above. Match rows by `mode` and `pair`. In sequential mode the
+ticket build ran first in pairs 1, 4, 6 and 7. In concurrent mode both
+processes launched together against separate prefixes on one server,
+with the ticket process launched first in pairs 1 and 4. Each mode
+started a fresh server. Each process measured its own elapsed time.
+
+#### Claim page refresh
+
+The [refresh trials](claim-refresh.csv) use the same profiled command
+with one, two or four writers. The `direct` control used the idle check
+and attempted the claim before refreshing a stale page. To repeat that
+policy, set `refresh_primary` to `false` in the
+[batch writer](../src/writer/once/batch.rs). The `refresh` build used
+a 64-record threshold. Both builds still validate cached key collisions.
+
+Run both builds back to back with writer counts 1, 2, 4, 2, 2, 4, 2, 1
+on one local server. Run the control first at steps 1, 2, 6 and 7.
+Match rows by `writers` and `pair`. The table uses the [repeat trial](idle-repeat-writers.csv)
+columns plus `page_gets` and `missing_heads`. We counted completed
+`page_get` samples for these trials. The benchmark now also prints
+`page_gets` without profiling. Subtract completed `ticket_head` samples
+from `ticket_heads` for the number of HEAD attempts without a timing.
+
+#### Mixed batch sizes
+
+Set `S3WAL_WIDE_WIDTHS` instead of `S3WAL_WIDE_BATCHES`. Each positive
+integer gives one batch's key count. The list length must be a multiple
+of the writer count. Keys start at the sum of all preceding widths.
+Each `wide_call` includes the width and the first returned log offset.
+
+```sh
+S3WAL_WIDE_WRITERS=2 S3WAL_WIDE_PROFILE=1 S3WAL_BENCH_RTT_MS=0 \
+  S3WAL_WIDE_WIDTHS=32,32,128,128,48,48,64,64,63,63,96,96 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --test-threads=1 --exact continuous::wide::keyed_batch_writers
+```
+
+In the [mixed trials](claim-mixed.csv) each of two writers submitted
+the same sequence. Duplicate **each** number in the middle column for
+the command above. Both writers started together and submitted the
+next call after acknowledgement. All keys and timings were synthetic.
+
+| Schedule | Widths per writer | Thresholds in run order |
+| ---: | --- | --- |
+| 1 | 32, 128, 48, 64, 63, 96 | off, 32, 48, 64, 96 |
+| 2 | 96, 63, 64, 48, 128, 32 | 96, 64, 48, 32, off |
+| 3 | 64, 32, 96, 48, 63, 128 | 48, 96, off, 64, 32 |
+| 4 | 24, 56, 40, 80, 47, 48 | 32, 48, 64 |
+| 5 | 48, 47, 80, 40, 56, 24 | 64, 48, 32 |
+| 6 | 1, 16, 32, 48, 63, 64, 128, 3 | 48, 64, 32 |
+
+Change `REFRESH_AFTER_RECORDS` in the [batch writer](../src/writer/once/batch.rs)
+to repeat a threshold. We used the original 64-record build and a local
+comparison build that varied this one number, using 4,097 for off.
+Schedules 1 to 3 shared one RustFS server and 4 to 6 shared a second.
+Each run used a fresh prefix. The HTTP totals include any extra polls.
+
+#### Wide batch ticket deletion
+
+Use the [profile command](#profiling-two-writers) with eight 128-key
+batches. Set `S3WAL_WIDE_SINGLE_DELETE=1` to disable bulk deletion on
+the test clients. The [four pairs](wide-delete.csv) used one server,
+with DeleteObjects first in pairs 1 and 4. Sum the durations of the
+`ticket_delete_objects` or `ticket_delete` samples for `delete_http_us`.
+The space-separated values in `delete_samples_us` give the individual
+attempt durations in dispatch order.
+The phase columns come from `wide_profile.py`.
+
+For the [two filesystem traces](wide-delete-sync.csv), set the batch
+count to six and run once per API on fresh disk-backed servers with
+the [path tracing settings](#ticket-deletion-on-rustfs). Analyze each
+log with `python3 -B benchmarks/ticket_sync.py wide.log "$run/trace"`.
+The analyzer checks the ticket transaction sequence for both workloads.
 
 ### Stale writer retries
 

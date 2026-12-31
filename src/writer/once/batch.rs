@@ -1,7 +1,7 @@
 //! Independent keys can share one fragment. Individual retries race that upload
 //! at the same slot, so a partial set of claims survives a writer crash.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::{future::try_join_all, StreamExt};
@@ -14,6 +14,11 @@ use crate::{Error, LogPosition, ManifestManager, ManifestManagerFactory, Profile
 // Bound concurrent requests regardless of the number of records.
 const RECEIPT_CONCURRENCY: usize = 16;
 
+// A stale primary costs two extra requests (failed PUT and GET). Reading
+// first costs one. With 48 independent keys a peer touches about 34 of
+// 64 primaries, just over half. Fragment size is only a hint.
+const REFRESH_AFTER_RECORDS: u64 = 48;
+
 struct Candidate {
     input: usize,
     key_hash: String,
@@ -21,21 +26,43 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn member(&self, group: &Receipt, index: u32) -> Receipt {
+    fn member(&self, group: &Receipt, index: u32, shared: bool) -> Receipt {
         Receipt {
             payload: self.payload.clone(),
             upload_id: *Uuid::new_v4().as_bytes(),
             member: Some(Member {
                 upload_id: group.upload_id,
                 index,
+                shared,
             }),
             ..group.clone()
         }
     }
 
-    fn completed(&self, row: &Row) -> Result<Option<LogPosition>, Error> {
+    async fn completed(
+        &self,
+        writer: &S3LogWriter,
+        row: &Row,
+        missing: &mut HashSet<[u8; 16]>,
+    ) -> Result<Option<LogPosition>, Error> {
         match row {
-            Row::Pending(_) => Ok(None),
+            Row::Pending(receipt) => {
+                let Some(member) = receipt.member.as_ref().filter(|m| m.shared) else {
+                    return Ok(None);
+                };
+                // Limit a missing group to one probe in this pass. Recovery
+                // rechecks each unresolved member against current storage.
+                if missing.contains(&member.upload_id) {
+                    return Ok(None);
+                }
+                let at = writer
+                    .group_position(&self.key_hash, &self.payload, receipt)
+                    .await?;
+                if at.is_none() {
+                    missing.insert(member.upload_id);
+                }
+                Ok(at)
+            }
             Row::Committed(digest, position) if digest == &self.payload => Ok(Some(*position)),
             Row::Committed(..) => Err(Error::IdempotencyConflict),
         }
@@ -72,13 +99,14 @@ fn groups(keys: &[Candidate]) -> Vec<Vec<usize>> {
     shards.into_values().collect()
 }
 
-// A pending receipt must go through the ordinary per-key recovery protocol.
+// Only unresolved receipts need the per-key recovery protocol.
 async fn completed(
     writer: &S3LogWriter,
     keys: &[Candidate],
 ) -> Result<Vec<Option<LogPosition>>, Error> {
     let factory = &writer.new_manifest_publisher;
     let mut positions = vec![None; keys.len()];
+    let mut missing = HashSet::new();
     for chunk in groups(keys).chunks(RECEIPT_CONCURRENCY) {
         let loaded = try_join_all(chunk.iter().map(|indices| async {
             let hashes: Vec<_> = indices.iter().map(|&i| keys[i].key_hash.as_str()).collect();
@@ -93,7 +121,9 @@ async fn completed(
             for (&i, page) in indices.iter().zip(pages) {
                 if let Some(page) = page {
                     let key = &keys[i];
-                    positions[i] = key.completed(&page.body.rows[&key.key_hash])?;
+                    positions[i] = key
+                        .completed(writer, &page.body.rows[&key.key_hash], &mut missing)
+                        .await?;
                 }
             }
         }
@@ -192,7 +222,8 @@ impl S3LogWriter {
     /// in input order. Each pair can be retried with [Self::append_once].
     ///
     /// New keys normally share a fragment, even when mixed with completed
-    /// keys. Identical pairs return the same position. Pending claims or
+    /// keys. A fresh batch can also share an immutable receipt until
+    /// compaction. Identical pairs return the same position. Pending claims or
     /// contention can split the batch. An error may leave some records durable.
     /// Retry with the same keys and bytes. For atomic batches use
     /// [Self::append_many_once] instead.
@@ -303,36 +334,40 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        // Peers ahead of us often finish shared keys. Probe them in
-        // parallel with the tail GET and the final admission check.
         let wide = candidates.len() > RECEIPT_CONCURRENCY;
-        let prepared = if wide {
-            turn.join(self, 0).await;
-            None
-        } else {
-            turn.join_with(self, 0, || async {
-                tokio::try_join!(factory.open_publisher(), completed(self, &candidates))
-            })
-            .await
-        };
-        let started = std::time::Instant::now();
-        let (mut manager, fresh) = if let Some(read) = prepared {
-            let (manager, completed) = read?;
-            for (key, at) in candidates.iter().zip(completed) {
-                positions[key.input] = at;
-            }
-            candidates.retain(|key| positions[key.input].is_none());
-            if candidates.is_empty() {
-                return Ok(positions.into_iter().collect());
-            }
+        let started;
+        let (mut manager, fresh) = if wide {
+            self.admit_claim().await;
+            let prepared = turn.join_wide(self).await;
+            started = std::time::Instant::now();
+            // A stale wide retry can otherwise rewrite every page just to
+            // remove the same rows again.
+            let manager = match prepared {
+                Some(manager) => manager,
+                None => factory.open_publisher().await?,
+            };
             (manager, true)
         } else {
-            self.admit_claim().await;
-            // A wide retry can otherwise rewrite every page just to remove
-            // the same rows again. Keep the cached tail for small batches.
-            if wide {
-                (factory.open_publisher().await?, true)
+            // Peers ahead of us often finish shared keys. Probe them in
+            // parallel with the tail GET and the final admission check.
+            let prepared = turn
+                .join_with(self, 0, || async {
+                    tokio::try_join!(factory.open_publisher(), completed(self, &candidates))
+                })
+                .await;
+            started = std::time::Instant::now();
+            if let Some(read) = prepared {
+                let (manager, completed) = read?;
+                for (key, at) in candidates.iter().zip(completed) {
+                    positions[key.input] = at;
+                }
+                candidates.retain(|key| positions[key.input].is_none());
+                if candidates.is_empty() {
+                    return Ok(positions.into_iter().collect());
+                }
+                (manager, true)
             } else {
+                self.admit_claim().await;
                 self.claim_manager().await?
             }
         };
@@ -348,14 +383,23 @@ impl S3LogWriter {
         let mut stale = false;
         let mut group = Receipt::pending(String::new(), &manifest, candidates.len())?;
         let mut claims = Vec::with_capacity(candidates.len());
+        let groups = groups(&candidates);
+        // Keep small, concentrated or oversized batches on page completion.
+        let eligible =
+            wide && groups.len() >= RECEIPT_CONCURRENCY && candidates.len() <= super::archive::PAGE;
+        let refresh_primary = eligible
+            && turn.waited
+            && manifest.fragments.last().is_some_and(|f| {
+                f.limit.offset().saturating_sub(f.start.offset()) >= REFRESH_AFTER_RECORDS
+            });
         let proposed: Vec<_> = candidates
             .iter()
             .enumerate()
-            .map(|(i, k)| Row::Pending(k.member(&group, i as u32)))
+            .map(|(i, k)| Row::Pending(k.member(&group, i as u32, eligible)))
             .collect();
         let mut tags = vec![None; candidates.len()];
         let mut direct = wide;
-        let groups = groups(&candidates);
+        let mut shared = eligible;
         for chunk in groups.chunks(RECEIPT_CONCURRENCY) {
             let saved = try_join_all(chunk.iter().map(|indices| async {
                 let rows: Vec<_> = indices
@@ -364,18 +408,22 @@ impl S3LogWriter {
                     .collect();
                 self.keyed()
                     .hot
-                    .claim(&factory.storage, &factory.prefix, &rows)
+                    .claim(&factory.storage, &factory.prefix, &rows, refresh_primary)
                     .await
             }))
             .await?;
             for (indices, claimed) in chunk.iter().zip(saved) {
-                direct &= claimed.direct;
+                // A reload requires the archive check below. Inserting all
+                // rows still preserves the proposed membership and indices.
+                direct &= claimed.primary == hot::PrimaryClaim::Direct;
+                shared &= claimed.primary != hot::PrimaryClaim::Incomplete;
                 for (&i, tag) in indices.iter().zip(claimed.pages) {
                     tags[i] = Some(tag);
                 }
             }
         }
         let mut existing = Vec::new();
+        let mut missing = HashSet::new();
         for ((key, receipt), tag) in candidates.into_iter().zip(proposed).zip(tags) {
             self.remember_key(key.key_hash.clone());
             let tag = tag.ok_or(Error::InvalidReceipt)?;
@@ -383,7 +431,7 @@ impl S3LogWriter {
             if row == &receipt {
                 claims.push(Claim { key, receipt, tag });
             } else {
-                positions[key.input] = key.completed(row)?;
+                positions[key.input] = key.completed(self, row, &mut missing).await?;
                 existing.push(key);
             }
         }
@@ -477,20 +525,38 @@ impl S3LogWriter {
         self.observe_keyed_publication(view);
         self.finish_claim(started, attempts);
 
+        let complete_together = shared && attempts == 0;
+        let end = group.position + claims.len();
         for (index, claim) in claims.iter_mut().enumerate() {
             let at = group.position + index;
             positions[claim.key.input] = Some(at);
-            claim.receipt = Row::Committed(claim.key.payload.clone(), at);
+            if !complete_together {
+                claim.receipt = Row::Committed(claim.key.payload.clone(), at);
+            }
         }
         // The manifest is durable. Hand the next slot to a peer while
         // committing these receipts. An overlapping retry can help.
         let commit = async {
-            if !update_claims(self, &mut claims).await? {
+            if complete_together {
+                self.complete_group(
+                    &group,
+                    claims
+                        .iter()
+                        .map(|c| (c.key.key_hash.as_str(), c.key.payload.as_str())),
+                )
+                .await?;
+                // Release the page references before updating the cache.
+                drop(claims);
+                self.keyed().hot.complete_group(&group.upload_id);
+            } else if !update_claims(self, &mut claims).await? {
                 return Ok(None);
             }
             Ok(positions.into_iter().collect())
         };
         let (result, ()) = tokio::join!(commit, turn.release(self));
+        if wide && turn.alone && attempts == 0 && matches!(result, Ok(Some(_))) {
+            self.hints().admission.solo_tail = Some(end);
+        }
         result
     }
 
@@ -539,7 +605,7 @@ impl S3LogWriter {
         // A partial move is recoverable one key at a time. Never upload
         // the new batch unless every conditional update succeeded.
         for (index, claim) in claims.iter_mut().enumerate() {
-            claim.receipt = Row::Pending(claim.key.member(&moved, index as u32));
+            claim.receipt = Row::Pending(claim.key.member(&moved, index as u32, false));
         }
         if !update_claims(self, claims).await? {
             return Ok(None);

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 // Only level zero carries membership filters. Keep those GETs small and
 // give the cheaper routing levels room to cover the same key space.
 const LEAF_LINKS: usize = 8;
@@ -26,9 +26,11 @@ const GROUP: usize = PAGE * 2;
 const PAGE_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const FOLD_AT: usize = 8 * GROUP;
 
+mod group;
 mod packed;
 mod runs;
 mod xor8;
+pub(crate) use group::valid_group;
 use packed::Page;
 use runs::Index;
 type Entries = BTreeMap<String, (String, LogPosition)>;
@@ -210,6 +212,7 @@ pub(in crate::writer) struct Archive {
     roots: Mutex<VecDeque<(String, Arc<Index>)>>,
     dirs: Mutex<VecDeque<(String, Arc<Directory>)>>,
     pages: Mutex<VecDeque<(String, Arc<Page>)>>,
+    groups: Mutex<VecDeque<(String, Arc<group::Group>)>>,
     #[cfg(test)]
     serial_checks: bool,
 }
@@ -777,11 +780,12 @@ async fn load_group(
     archive: &Archive,
     concurrency: NonZeroUsize,
     paths: &mut futures::stream::BoxStream<'_, Result<String, StorageError>>,
+    completions: &Entries,
 ) -> Result<ReceiptGroup, Error> {
     let mut entries = Entries::new();
     let mut retire = vec![];
     let mut more = true;
-    let mut scanned = 0;
+    let mut scanned = completions.len();
     while more && scanned + hot::CAPACITY <= GROUP {
         // Reserve room for every row in the outstanding pages. Drain all
         // reads before archive lookups, which need the same storage permits.
@@ -814,6 +818,8 @@ async fn load_group(
                             return Err(Error::InvalidReceipt);
                         }
                     }
+                    // Publish the group and any completed neighbors in one CAS.
+                    hot::Row::Pending(_) if completions.contains_key(key) => (),
                     // A stale writer can install a claim after retirement.
                     // Only an archive hit allows us to remove a pending row.
                     hot::Row::Pending(row) => {
@@ -868,8 +874,9 @@ impl ReceiptCompactionOptions {
 /// and collectors run. Returns the number of individual receipts submitted
 /// for retirement. Concurrent runs may count the same receipt.
 ///
-/// Pending claims stay live unless the key is already archived. This also
-/// clears redundant claims left behind by interrupted writers.
+/// Compaction archives batch receipts before deleting them. A pending
+/// row stays live until the archive contains its key. This also clears
+/// redundant claims left behind by interrupted writers.
 /// Each published group advances one pending range merge. A call without
 /// new receipts can advance one range and still return zero.
 pub async fn compact_receipts(store: &Storage, prefix: &str) -> Result<usize, Error> {
@@ -890,18 +897,20 @@ pub async fn compact_receipts_with_options(
 pub(in crate::writer) async fn compact_with_cache(
     store: &Storage,
     prefix: &str,
-    cache: Option<&Archive>,
+    keyed: Option<&super::Keyed>,
     options: ReceiptCompactionOptions,
 ) -> Result<usize, Error> {
     crate::storage::validate_prefix(prefix)?;
     let _timer = crate::metrics::timer("compact");
     let hot = format!("{prefix}/{}/", hot::ROOT);
     let archive = Archive::default();
+    let (mut completions, mut objects) = group::collect(store, prefix, &archive).await?;
+    let no_groups = completions.is_empty();
     let mut paths = store.stream_keys(&hot).map_err(Arc::new)?;
     let mut count = 0;
     loop {
         let ReceiptGroup {
-            entries,
+            mut entries,
             retire,
             more,
         } = load_group(
@@ -911,24 +920,34 @@ pub(in crate::writer) async fn compact_with_cache(
             &archive,
             options.concurrency,
             &mut paths,
+            &completions,
         )
         .await?;
+        merge_entries(&mut entries, std::mem::take(&mut completions))?;
         // A quiet log can finish a staged merge. Don't take an extra
         // step when a full last group is followed by an empty listing.
-        if !entries.is_empty() || (count == 0 && !more) {
+        if !entries.is_empty() || (no_groups && count == 0 && !more) {
             // Keep pending-claim generation refreshes independent of the
             // writer. Only share immutable directory lookups.
-            publish(
-                store,
-                prefix,
-                Change::Compact(&entries, cache.unwrap_or(&archive)),
-            )
-            .await?;
+            let cache = keyed.map_or(&archive, |state| &state.archive);
+            publish(store, prefix, Change::Compact(&entries, cache)).await?;
+            remove(store, &objects).await?;
+            objects.clear();
         }
         let retired: usize = retire.iter().map(|(_, keys)| keys.len()).sum();
         if retired != 0 {
             futures::stream::iter(retire)
-                .map(|(page, keys)| async move { page.retire(store, &keys).await })
+                .map(|(page, keys)| async move {
+                    let updated = page.retire(store, &keys).await?;
+                    // A wide batch relies on cached versions predating its
+                    // manifest read. Skip the hint while a writer is active.
+                    if let Some(state) = keyed {
+                        if let Ok(_guard) = state.gate.try_lock() {
+                            state.hot.remember(&updated);
+                        }
+                    }
+                    Ok::<_, Error>(())
+                })
                 .buffer_unordered(options.concurrency.get())
                 .try_collect::<Vec<_>>()
                 .await?;

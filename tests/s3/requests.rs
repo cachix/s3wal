@@ -36,6 +36,8 @@ pub(crate) struct WriterRequests {
     pub(crate) page_puts: AtomicU64,
     pub(crate) page_conflicts: AtomicU64,
     pub(crate) create_conflicts: AtomicU64,
+    pub(crate) manifest_gets: AtomicU64,
+    pub(crate) ticket_puts: AtomicU64,
     pub(crate) ticket_heads: AtomicU64,
     pub(crate) first_head_delay: Option<Duration>,
     pub(crate) head_delay_finished: AtomicBool,
@@ -141,6 +143,8 @@ pub(crate) fn writer_operation(request: &HttpRequest, index: usize) -> &'static 
     match request.method().as_str() {
         "HEAD" if path.contains("/admission/") => "ticket_head",
         "PUT" if path.contains("/admission/") => "ticket_put",
+        "GET" if path.contains("/idempotency/groups/") => "group_get",
+        "PUT" if path.contains("/idempotency/groups/") => "group_put",
         "GET" if page => "page_get",
         "PUT" if page && request.headers().contains_key("if-none-match") => "page_create",
         "PUT" if page => "page_update",
@@ -213,6 +217,12 @@ impl HttpService for Meter {
                         tokio::time::sleep(delay).await;
                     }
                 }
+            }
+            if index == 0 && path.ends_with("/manifest/MANIFEST") {
+                counts.manifest_gets.fetch_add(1, Ordering::Relaxed);
+            }
+            if request.method() == "PUT" && path.contains("/admission/") {
+                counts.ticket_puts.fetch_add(1, Ordering::Relaxed);
             }
             if request.method() == "HEAD" && path.contains("/admission/") {
                 let prior = counts.ticket_heads.fetch_add(1, Ordering::Relaxed);

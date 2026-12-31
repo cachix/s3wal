@@ -4,7 +4,12 @@ pub use once::archive::{
     cleanup_receipt_archive, compact_receipts, compact_receipts_with_options,
     ReceiptCompactionOptions,
 };
-pub(crate) use once::{archive::valid_hash, hash, hot::valid_page, turn::valid_ticket};
+pub(crate) use once::{
+    archive::{valid_group, valid_hash},
+    hash,
+    hot::valid_page,
+    turn::valid_ticket,
+};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
@@ -193,7 +198,7 @@ impl crate::S3LogWriter {
     ) -> Result<usize, Error> {
         let _permit = self.admit().await?;
         let (store, prefix) = self.new_manifest_publisher.manifest_target();
-        once::archive::compact_with_cache(store, prefix, Some(&self.keyed().archive), options).await
+        once::archive::compact_with_cache(store, prefix, Some(self.keyed()), options).await
     }
 
     /// Reclaim abandoned receipt pages for this log. See [crate::cleanup_receipt_archive].

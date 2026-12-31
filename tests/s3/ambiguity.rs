@@ -21,6 +21,7 @@ enum Fault {
     FragmentConflict,
     ReadbackUnavailable,
     ManifestTimeout,
+    GroupTimeout,
     SnapshotUnavailable,
     DelayFragmentAck,
     DelayFragmentTimeout,
@@ -89,7 +90,9 @@ impl ObjectStore for FaultStore {
             }
             return self.inner.put_opts(k, p, o).await;
         }
-        let target = if self.fault == Fault::ManifestTimeout {
+        let target = if self.fault == Fault::GroupTimeout {
+            k.as_ref().contains("/idempotency/groups/")
+        } else if self.fault == Fault::ManifestTimeout {
             k.as_ref().ends_with("/MANIFEST") && matches!(o.mode, PutMode::Update(_))
         } else {
             k.as_ref().ends_with(".s3wal")
@@ -1149,4 +1152,20 @@ async fn destroy_can_resume_after_a_full_batch_of_deletes() {
     let reopened = manifests.open_publisher().await.unwrap();
     s3wal::destroy(&reopened).await.unwrap();
     assert!(storage.list_prefix("resume").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn group_receipt_is_read_back_after_a_lost_acknowledgement() {
+    let store = Arc::new(FaultStore {
+        fault: Fault::GroupTimeout,
+        ..Default::default()
+    });
+    let writer = open_or_initialize(store.clone(), "test", "writer")
+        .await
+        .unwrap();
+    let batch = (0..128).map(|i| (i.to_string(), vec![23])).collect();
+    let at = writer.append_keyed(batch).await.unwrap();
+    assert!(store.triggered.load(Ordering::SeqCst));
+    let peer = open_or_initialize(store, "test", "peer").await.unwrap();
+    assert_eq!(peer.append_once("127", vec![23]).await.unwrap(), at[127]);
 }

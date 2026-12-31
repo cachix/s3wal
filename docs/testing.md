@@ -145,6 +145,26 @@ object store client. `continuous_keyed_independent_clients` opens a
 separate RustFS client per writer and another for collection and replay.
 In memory, separate wrappers share one backing store.
 
+The [wide batch test](../benchmarks/README.md#wide-batches-with-competing-writers)
+records each writer's start and acknowledgement times for fixed or
+[mixed batch sizes](../benchmarks/README.md#mixed-batch-sizes) and
+checks all positions after compaction. Its optional
+[HTTP profile](../benchmarks/README.md#profiling-two-writers) measures
+claim page work and ticket release on the same clock. The admission
+tests in [receipt_gc.rs](../tests/s3/receipt_gc.rs) hold a fresh
+`MultiWriter` behind a ticket before its first 17-key claim and check
+that a 16-key batch on an idle writer skips the queue.
+The [idle queue tests](../tests/s3/receipt_gc/idle.rs) force the LIST
+and manifest GET to overlap, advance the tail without a ticket, fail a
+LIST and introduce a competing writer on either side of the check.
+They count ticket PUTs and verify both positions after a displaced
+batch moves and its receipts are compacted.
+The [claim refresh tests](../tests/s3/receipt_gc/refresh.rs) put one
+key on each primary, force a queue handoff and count page requests
+after predecessors with 47 and 48 records.
+They also compact after the waiter's tail read and before it reads
+the emptied pages, then verify the original positions on retry.
+
 `continuous_keyed_unpaced` uses the same independent clients but lets
 each producer finish all its rounds without waiting for the others.
 Replay and collection run once at the end. Use this control to see
@@ -208,6 +228,7 @@ cargo test --locked --test simulation -- compaction sweep
 cargo test --locked --lib writer::once::archive
 cargo test --locked --test s3 receipt_retirement
 bash benchmarks/rustfs.sh cargo test --locked --test s3 shared_receipt_pages
+bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_gc::groups -- --test-threads=1
 bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_compactor_crash -- --ignored
 bash benchmarks/rustfs.sh cargo test --locked --test s3 two_compactors
 cargo test --locked --test metrics
@@ -215,10 +236,23 @@ cargo test --locked --test metrics
 
 The retirement tests pause concurrent updates, cancel compaction and
 inject a failure after a partial update. They verify the original
-positions on retry. The request count test retires two groups of 513
-keys with conditional page writes. Only the second compaction deletes
-obsolete archive objects. The [shared page benchmark](../benchmarks/README.md#shared-receipt-pages)
-reports request counts and storage before and after compaction.
+positions on retry. The request count test writes two batches of 513
+keys with one claim per page and one completion per batch. Both
+compactions delete their batch receipt. The second also deletes obsolete
+archive objects. The [batch benchmark](../benchmarks/README.md#batch-completion-costs)
+measures requests and storage before and after compaction.
+
+The [batch tests](../tests/s3/receipt_gc/groups.rs) interrupt publication
+and retirement, race two compactors, and overlap a new batch with a
+compactor publishing the previous one. They check retries after
+collection, including a retry paused while the fragment disappears.
+They also force a claim page reload and distinguish three cases.
+Retiring unrelated keys permits a shared receipt after the manifest
+check. Archiving the proposed keys returns their original positions.
+Losing the slot forces the moved batch to complete on its pages.
+Another test forces a stale page update that adds a neighbor while
+shortening two previously completed members. It checks the stored rows
+and reopens after compaction to verify all positions.
 
 The archive tests abandon a range merge before publication, rotate the
 root during cleanup and finish the merge with idle compaction calls.
@@ -586,6 +620,14 @@ To run just these 24 cases, put `rustfs` and `curl` on PATH and run
 
 ```sh
 cargo test --locked --test s3 receipt_writes_survive_restarts -- --ignored --nocapture
+```
+
+The batch restart test collects the original fragment, kills RustFS
+and reopens the log on the same disk. It retries every member before
+and after compaction, then checks the next append position.
+
+```sh
+cargo test --locked --test s3 batch_receipt_survives_restart -- --ignored
 ```
 
 The concurrent test runs four independent `MultiWriter` clients against one

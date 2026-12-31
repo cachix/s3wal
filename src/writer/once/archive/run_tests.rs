@@ -1003,7 +1003,7 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
             .map(String::as_str)
             .zip(&rows)
             .collect();
-        let claimed = cache.claim(&store, "log", &proposed).await.unwrap();
+        let claimed = cache.claim(&store, "log", &proposed, false).await.unwrap();
         ids.push(claimed.pages[0].path.clone());
     }
     let child = format!("{hot}000");
@@ -1015,9 +1015,17 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
             .map(Ok),
     )
     .boxed();
-    let first = load_group(&store, "log", hot, &archive, PAGE_CONCURRENCY, &mut paths)
-        .await
-        .unwrap();
+    let first = load_group(
+        &store,
+        "log",
+        hot,
+        &archive,
+        PAGE_CONCURRENCY,
+        &mut paths,
+        &Entries::new(),
+    )
+    .await
+    .unwrap();
     assert!(first.more);
     assert_eq!(
         first
@@ -1030,9 +1038,17 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
     assert_eq!(first.entries.len(), GROUP - 2);
     assert!(!first.entries.contains_key(&keys[0]));
     assert!(!first.entries.contains_key(&keys[1]));
-    let last = load_group(&store, "log", hot, &archive, PAGE_CONCURRENCY, &mut paths)
-        .await
-        .unwrap();
+    let last = load_group(
+        &store,
+        "log",
+        hot,
+        &archive,
+        PAGE_CONCURRENCY,
+        &mut paths,
+        &Entries::new(),
+    )
+    .await
+    .unwrap();
     assert!(!last.more);
     assert_eq!(last.retire.len(), 1);
     assert_eq!(last.retire[0].0.path, child);
@@ -1072,7 +1088,7 @@ async fn invalid_receipt_after_the_read_window_aborts_the_whole_group() {
     for i in 0..valid {
         let key = format!("{:02x}{:062x}", i * 4, i);
         cache
-            .claim(&store, "log", &[(&key, &receipt)])
+            .claim(&store, "log", &[(&key, &receipt)], false)
             .await
             .unwrap();
     }

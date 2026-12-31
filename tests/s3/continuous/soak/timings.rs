@@ -123,6 +123,10 @@ fn identify_ticket_requests_and_conditional_page_writes() {
         .headers_mut()
         .insert("if-none-match", "*".parse().unwrap());
     assert_eq!(writer_operation(&request, 3), "page_create");
+    *request.uri_mut() = "/log/idempotency/groups/123".parse().unwrap();
+    assert_eq!(writer_operation(&request, 3), "group_put");
+    *request.method_mut() = "GET".parse().unwrap();
+    assert_eq!(writer_operation(&request, 0), "group_get");
     *request.method_mut() = "HEAD".parse().unwrap();
     *request.uri_mut() = "/log/manifest/MANIFEST".parse().unwrap();
     assert_eq!(writer_operation(&request, 3), "manifest_head");

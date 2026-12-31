@@ -633,7 +633,10 @@ pub enum Profile {
     /// Periodically let competing writers catch up after a burst of writes.
     /// Refresh the manifest before claiming an idempotency key. After a
     /// keyed slot conflict, briefly wait and check for publication before
-    /// attempting recovery. Under contention, use short-lived advisory tickets.
+    /// attempting recovery. Check admission for wide keyed batches
+    /// (more than 16 candidates) and for smaller writes under contention.
+    /// A returning wide writer can skip ticket writes when the queue
+    /// is empty and the log still ends at its last publication.
     MultiWriter,
 }
 

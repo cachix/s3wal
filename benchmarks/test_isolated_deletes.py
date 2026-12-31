@@ -160,7 +160,7 @@ def ticket_log(single):
     )
 
 
-def analyze_ticket(ops, single=False):
+def analyze_ticket(ops, single=False, log=None):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         for i in range(2):
@@ -168,10 +168,29 @@ def analyze_ticket(ops, single=False):
                 f"1.{j * 100:06} {op} = 0 <0.{j + 1:06}>\n"
                 for j, op in enumerate(ops) if j % 2 == i
             ))
-        return ticket_sync.summarize(ticket_log(single), path)
+        return ticket_sync.summarize(ticket_log(single) if log is None else log, path)
 
 
 class TicketRecoveryTest(unittest.TestCase):
+    def test_wide_profile_attributes_only_ticket_deletes(self):
+        for single in (True, False):
+            api = "ticket_delete" if single else "ticket_delete_objects"
+            log = (
+                "wide writers=2 width=mixed http=3 ticket_puts=1\n"
+                "wide_http op=ticket_put task=6 begin_us=1 end_us=11\n"
+                "wide_http op=other_delete task=7 begin_us=3 end_us=20\n"
+                f"wide_http op={api} task=6 begin_us=12 end_us=40\n"
+                "test result: ok. 1 passed; 0 failed;\n"
+            )
+            row = analyze_ticket(ticket_trace(single), log=log)
+            self.assertEqual(row["api"], "DELETE" if single else "DeleteObjects")
+            self.assertEqual((row["tickets"], row["attempts"], row["http_us"]), (1, 1, 28))
+            for bad in (log.replace("http=3", "http=4"),
+                        log.replace("ticket_puts=1", "ticket_puts=2"),
+                        log.replace(api, "other_delete")):
+                with self.assertRaises(ValueError):
+                    ticket_sync.summarize(bad, None)
+
     def test_require_one_successful_profile_without_cancelled_writes(self):
         log = ticket_log(False)
         for invalid in (

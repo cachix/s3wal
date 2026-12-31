@@ -182,6 +182,8 @@ impl Tickets {
             ["ticket_head", "ticket_put"]
         } else if path == &manifest() {
             ["manifest_get", "manifest_put"]
+        } else if key.contains("/idempotency/groups/") {
+            ["group_get", "group_put"]
         } else if key.contains("/idempotency/claims/") {
             ["page_get", "page_put"]
         } else if key.ends_with(".s3wal") {

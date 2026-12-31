@@ -2,6 +2,7 @@
 //! The fragment create, receipt checks and manifest CAS still fence it.
 use super::{now_micros, Duration, Instant, S3LogWriter, Uuid};
 use crate::storage::{PutMode, StorageError};
+use crate::{LogPosition, ManifestManager, ManifestManagerFactory, ManifestPublisher, Profile};
 use futures::{StreamExt, TryStreamExt};
 
 const STALE_HEAD: Duration = Duration::from_secs(2);
@@ -23,6 +24,8 @@ pub(in crate::writer) struct Turn {
     path: Option<String>,
     attempted: bool,
     standalone: bool,
+    pub(super) alone: bool,
+    pub(super) waited: bool,
 }
 
 // Do not send all writers back into contention when a long queue
@@ -94,6 +97,39 @@ impl Turn {
         self.join_with(log, losses, || async {}).await;
     }
 
+    // No positions have been reserved on this fresh manager. Read its
+    // next position without cloning the manifest or making another GET.
+    async fn idle_publisher(log: &S3LogWriter, tail: LogPosition) -> Option<ManifestManager> {
+        let factory = &log.new_manifest_publisher;
+        let root = format!("{}/admission/", factory.prefix);
+        let mut tickets = factory.storage.stream_keys(&root).ok()?;
+        let (ticket, manager) = tokio::join!(tickets.try_next(), factory.open_publisher());
+        if ticket.ok()?.is_some() {
+            return None;
+        }
+        let manager = manager.ok()?;
+        (manager.next_fragment_start().await.ok()? == tail).then_some(manager)
+    }
+
+    // The first wide batch takes a ticket. Only the last publisher can
+    // see its own end position at the current tail. Any peer or probe
+    // error discards both reads and sends us through normal admission.
+    pub(super) async fn join_wide(&mut self, log: &S3LogWriter) -> Option<ManifestManager> {
+        if self.attempted || log.options.profile != Profile::MultiWriter {
+            return None;
+        }
+        let last = log.hints().admission.solo_tail.take();
+        if let Some(tail) = last {
+            if let Some(manager) = Self::idle_publisher(log, tail).await {
+                // Leave attempted clear so a slot loss can still queue.
+                self.alone = true;
+                return Some(manager);
+            }
+        }
+        self.wait(log, || async {}).await;
+        None
+    }
+
     // Read only when this call acquired a ticket. Overlap one attempt
     // with the final LIST. A late ticket invalidates the entire result,
     // including errors, so the callback must only perform reads.
@@ -103,7 +139,7 @@ impl Turn {
         losses: usize,
         read: impl Fn() -> F,
     ) -> Option<F::Output> {
-        if self.attempted || log.options.profile != crate::Profile::MultiWriter {
+        if self.attempted || log.options.profile != Profile::MultiWriter {
             return None;
         }
         {
@@ -116,6 +152,14 @@ impl Turn {
             }
             state.admission.busy -= 1;
         }
+        self.wait(log, read).await
+    }
+
+    async fn wait<F: std::future::Future>(
+        &mut self,
+        log: &S3LogWriter,
+        read: impl Fn() -> F,
+    ) -> Option<F::Output> {
         self.attempted = true;
         let factory = &log.new_manifest_publisher;
         let storage = &factory.storage;
@@ -155,6 +199,8 @@ impl Turn {
                 break;
             };
             tickets.retain(|p| p.strip_prefix(&root).is_some_and(valid_ticket));
+            // Only a first LIST containing exactly our ticket is quiet.
+            self.alone = !self.waited && tickets.len() == 1 && tickets[0] == path;
             if tickets.len() > 1 {
                 log.hints().admission.busy = 8;
             }
@@ -166,6 +212,7 @@ impl Turn {
                 }
                 break;
             };
+            self.waited = true;
             if !progress.keep_waiting(Instant::now(), tickets.len()) {
                 crate::metrics::event("admission_timeout");
                 break;

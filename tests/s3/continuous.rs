@@ -1,6 +1,7 @@
 //! Independent keyed producers with a concurrent replay and collection loop.
 mod profile;
 mod soak;
+mod wide;
 
 use std::{
     collections::BTreeMap,

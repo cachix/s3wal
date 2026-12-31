@@ -254,9 +254,10 @@ Empty keys are rejected. A key protects one append. Consumers still need
 to checkpoint their own side effects.
 
 Each key has a receipt row in a [shared page](DESIGN.md#retry-identity-and-receipts)
-under `idempotency/claims/`. The writer claims the row before uploading
-and conditionally replaces it with the payload digest and final position
-after publication. Compaction moves completed rows to the archive.
+under `idempotency/claims/`. The writer claims the row before uploading.
+After publication it stores the answer in that page or in an immutable
+[batch receipt](#compact-completed-receipts) under `idempotency/groups/`.
+Compaction moves both forms of completion to the archive.
 
 A pending receipt fixes the payload digest, position, sequence number,
 timestamp and upload ID. A retry can reconstruct the exact upload. Before
@@ -296,8 +297,24 @@ additional move doubles the window up to 16 times the PUT duration,
 with a ceiling of 250 ms per pause. The first conflict and recovery
 of an orphan with an unchanged ETag incur no extra delay.
 
-Under contention, `MultiWriter` creates short-lived tickets under
-`admission/`. Writers use LIST to find their place in the queue.
+### Admission for keyed writers
+
+`MultiWriter` uses short-lived tickets under `admission/`. With more
+than 16 candidates left to claim, the first wide batch joins the queue
+before claiming pages. This [reduces competition at startup](../benchmarks/results.md#queueing-before-wide-claims).
+Smaller writes use tickets after signs of contention. For a single
+producer, use `Latency` to avoid ticket requests.
+
+After a solo wide batch succeeds on its first attempt, the same handle
+can [skip the next ticket PUT and DELETE](../benchmarks/results.md#checking-for-an-idle-queue).
+It lists the queue in parallel with its fresh manifest GET. The queue
+must be empty and the tail must still equal the end of its own batch.
+If either check fails, the writer discards the reads, takes a ticket
+and reads the manifest again after admission. A new writer can still
+arrive after the check. If it wins the slot, the original writer can
+queue before moving its claims.
+
+Writers use LIST to find their place in the queue.
 As they move forward, they estimate how long a turn takes and space
 out checks based on the number of tickets ahead. A writer with just
 one ticket ahead waits 2 ms before each HEAD of that ticket. This
@@ -339,7 +356,12 @@ failed upload.
 
 The writer remembers up to 256 recent key hashes to decide whether to read
 the page first. A recent retry typically takes one GET before compaction.
-The writer caches up to 64 primary pages for conditional reads and writes.
+The writer caches up to 64 primary pages and 256 empty first-level
+overflow pages for conditional reads and writes. Calling
+`compact_receipts` on the same handle can [save a failed PUT and a GET
+per reused page](../benchmarks/results.md#reusing-claim-pages-after-compaction).
+Compaction skips the cache update if a keyed writer is busy. A separate
+maintenance process cannot update the writer's cache.
 A conditional GET avoids transferring and decoding unchanged pages.
 A cold writer can try to create a page that already exists.
 A stale page can fail its ETag check. Both cases require a fresh GET.
@@ -348,8 +370,9 @@ Retries always check durable state before returning a position.
 ### When collection overtakes a retry
 
 A completed receipt returns the original position even after garbage
-collection removes the record. A pending receipt needs the fragment to
-verify which upload won. Once the manifest retires that fragment, retries
+collection removes the record. A pending row can reference a completed
+batch. Without a durable answer a retry needs the fragment to verify
+which upload won. Once the manifest retires that fragment, retries
 can no longer use it, even if the object is still in the bucket. The writer
 checks whether another writer completed the receipt or moved the claim
 before returning `Error::IdempotencyExpired`.
@@ -402,19 +425,45 @@ key within one call are rejected before writing. Both APIs reject empty
 batches.
 
 On an active, uncontended `Latency` writer, one batch key takes four PUTs
-and one conditional GET. For fresh independent keys touching `p` pages,
-the writer claims and completes each page once. Including the fragment
-and manifest, the total is `2p + 2` PUTs and one manifest GET when
-primary pages are new or current in cache and no rollover is needed.
+and one conditional GET. For fresh independent keys touching `p` new
+or current primary pages, the cost includes one manifest GET, the
+fragment PUT, the manifest PUT and the following receipt writes.
+
+| First-attempt publication without rollover | Receipt writes | Total PUTs |
+| --- | --- | --- |
+| 17 to 4,096 candidates touching at least 16 primary pages | One claim per page and one shared completion | `p + 3` |
+| Other fresh batches | One claim and one completion per page | `2p + 2` |
+
 With up to 16 distinct keys left to claim, the writer normally checks
 the manifest after claiming. Larger batches read it first so a stale
 writer can [resolve archived keys without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
 If every primary page accepts all its keys on the first conditional
-write, that [one read suffices](../benchmarks/results.md#manifest-reads-for-new-batches).
-Cold existing pages, conflicts, index corrections and overflow can
-add requests. A batch of
-2,048 independent keys touched 64 pages in the
-[local RustFS test](../benchmarks/results.md#shared-receipt-pages).
+write without a page read, that [one manifest read suffices](../benchmarks/results.md#manifest-reads-for-new-batches).
+Cold pages and conflicts add requests. The writer can still share
+completion after a reload if every primary inserts all its proposed
+rows and the batch wins its original slot. An existing row, overflow
+or a move requires page completion. Sharing the receipt reduced
+the first 128-key batch from 120 to 62 PUTs in the
+[local RustFS comparison](../benchmarks/results.md#sharing-batch-completion).
+Budget for more receipt bytes until compaction and an extra GET on a
+cold retry of a member whose answer is still in a batch receipt.
+
+For wide batches on one log, distinct keys can still compete for the
+same claim pages. In the [local 128-key trials](../benchmarks/results.md#queueing-before-wide-claims),
+early ticket admission let four writers share completion on all 48
+batches. A single writer had the lowest p95 latency. Budget for page
+completion and larger pending rows when several writers append
+concurrently. A writer can shorten a pending member on its next
+conditional PUT when the key, payload and position match a cached
+answer and no rows were retired. This [reduced receipt bytes by 32%](../benchmarks/results.md#reusing-completed-rows-on-reload)
+before compaction with two alternating writers.
+
+After waiting behind a ticket, a `MultiWriter` batch eligible for shared
+completion [reads primary pages before writing](../benchmarks/results.md#mixed-batch-sizes)
+if the latest fragment contains at least 48 records. Budget for one
+GET per unsealed primary and a manifest recheck. This avoids many
+failed PUTs when the previous writer changed most pages. It can cost
+extra reads when the batches touch different pages.
 
 With `MultiWriter`, losing a slot can trigger a [group retry](../benchmarks/results.md#keyed-writer-fairness).
 The writer checks the published fragment against the batch upload ID and
@@ -433,8 +482,8 @@ expired even when they shared the same fragment.
 
 Run `compact_receipts` alongside appends, readers and garbage collection.
 It keeps completed keys indefinitely, even after collection removes the
-original data. It preserves pending claims unless the key is already in
-the archive. This clears redundant claims left by interrupted writers.
+original data. It retires a pending row only after the archive holds
+the answer, including answers from a shared batch receipt.
 
 ```rust
 let retired = log.compact_receipts().await?;
@@ -445,9 +494,11 @@ maintenance jobs, the free functions `s3wal::compact_receipts` and
 `s3wal::cleanup_receipt_archive` take a `&Storage` and a prefix.
 
 The compactor needs list, read, conditional write and delete access.
-It scans up to 8,192 rows per group. A manifest ETag update publishes
-the changed archive before the compactor removes those rows from claim
-pages. Removing rows advances a counter stored on each affected page.
+It lists `idempotency/groups/` on each pass and reads each batch
+receipt once. It combines up to 8,192 entries at a time with rows from
+claim pages. A manifest ETag update publishes the changed archive before
+the compactor deletes batch receipts or removes rows from claim pages.
+Removing rows advances a counter stored on each affected page.
 Unless the first conditional writes [prove the keys were absent](recovery.md#independently-keyed-batches)
 at the pre-claim read, the writer checks for a newer archive after
 claiming and before uploading. A delayed claim cannot reuse an archived
@@ -478,7 +529,8 @@ let retired = log.compact_receipts_with_options(options).await?;
 The same limit applies through
 `s3wal::compact_receipts_with_options(&store, prefix, options).await?`.
 Values above 32 use 32. The limit applies only to this call. Obsolete
-archive objects use serial delete batches of up to 1,000 paths.
+archive objects and archived batch receipts use serial delete batches
+of up to 1,000 paths.
 If retirement stops after publication, retries of archived keys still
 return their original positions. Repeat compaction to finish retirement.
 
@@ -515,7 +567,8 @@ directories group up to eight leaves with their Bloom filters.
 Shallow roots can hold 16 leaves. Higher levels
 route to up to 64 directories each. This reduces the bytes a cold writer
 reads but can add directory requests to small merges and cleanup.
-Each writer caches one root, up to 32 other directories and four leaves.
+Each writer caches one root, up to 32 other directories, four leaves
+and four batch receipts.
 Repeated calls to `log.compact_receipts()` can reuse unchanged directories
 from that cache for duplicate checks. The free function shares directories
 only across groups in the same call. The first cold group still pays for
@@ -527,8 +580,9 @@ unless the page is already cached. Reuse an open writer across retries to
 amortize the first root read. See the
 [cold lookup measurements](../benchmarks/results.md#cold-receipt-lookups).
 
-Always restore the manifest, archive, claim pages, cursors, fragments
-and snapshots from the same point in time. Restoring an older manifest
+Always restore the manifest, archive, claim pages, batch receipts,
+cursors, fragments and snapshots from the same point in time.
+Restoring an older manifest
 alone can discard idempotency history. A record-only copy starts a fresh
 key namespace. Do not apply a TTL to receipts. Bounded retention would allow
 a late retry to create a second record.
@@ -833,7 +887,9 @@ retries, pagination and HTTP headers require transport-level measurement.
 **Use a fresh prefix for each log.** This unreleased build accepts only
 the [v5 binary root](DESIGN.md#binary-manifest) in `manifest/MANIFEST`. Earlier manifests
 fail with `CorruptManifest`. There is no in-place migration. Preserve
-any earlier logs and use their matching build to read them.
+any earlier logs and use their matching build to read them. Use the same
+build for all writers and maintenance jobs. Earlier writers can miss
+completed keys stored under `idempotency/groups/` after collection.
 
 Use `Manifest::decode` to inspect stored bytes and `Manifest::encode`
 to serialize a checked root. Serde JSON is useful for diagnostic output.

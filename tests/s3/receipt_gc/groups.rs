@@ -1,0 +1,291 @@
+//! Exercise batch receipts at publication and retirement boundaries.
+use super::{collect, competing_writers, open, pos, replay, At, PREFIX};
+use s3wal::{Error, Storage};
+
+async fn objects(store: &Storage) -> Vec<String> {
+    store
+        .list_prefix(&format!("{PREFIX}/idempotency/groups"))
+        .await
+        .unwrap()
+}
+
+fn members() -> Vec<(String, Vec<u8>)> {
+    (0..128).map(|i| (i.to_string(), vec![23])).collect()
+}
+
+#[tokio::test]
+async fn neighbor_update_preserves_cached_batch_answers_on_reload() {
+    let (_, store, owner, peer) = competing_writers().await;
+    let at = owner.append_keyed(members()).await.unwrap();
+    // Both neighbors and members 51 and 55 occupy primary 00.
+    assert_eq!(peer.append_once("178", vec![1]).await.unwrap(), pos(129));
+    let path = format!("{PREFIX}/idempotency/claims/00");
+    let pending = store.get(&path).await.unwrap();
+    assert_eq!(owner.append_once("245", vec![2]).await.unwrap(), pos(130));
+    let updated = store.get(&path).await.unwrap();
+    // The writer added one row but shortened two pending members.
+    assert!(updated.len() < pending.len());
+    let (body, _) = updated.split_last_chunk::<4>().unwrap();
+    let page: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let rows = page["rows"].as_object().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.values().all(|row| row.get("committed").is_some()));
+    assert_eq!(owner.compact_receipts().await.unwrap(), 130);
+    let audit = open(&store, "cold").await;
+    assert_eq!(audit.append_keyed(members()).await.unwrap(), at);
+    assert_eq!(audit.append_once("178", vec![1]).await.unwrap(), pos(129));
+    assert_eq!(audit.append_once("245", vec![2]).await.unwrap(), pos(130));
+}
+
+#[tokio::test]
+async fn reloaded_primary_can_share_completion_after_unrelated_retirement() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let (gate, store, owner, peer) = super::competing_on(disk).await;
+    // Both neighbors and members 51 and 55 use primary 00. Leave the
+    // peer with a stale ETag, then change the archive during the reload.
+    peer.append_once("178", vec![1]).await.unwrap();
+    owner.append_once("245", vec![2]).await.unwrap();
+    let batch = gate
+        .hold(At::ReceiptConflict, peer.append_keyed(members()))
+        .await;
+    assert_eq!(owner.compact_receipts().await.unwrap(), 2);
+    counts.manifest_gets.store(0, Relaxed);
+    gate.resume.notify_one();
+    let at = batch.await.unwrap();
+    assert_eq!(counts.manifest_gets.load(Relaxed), 1);
+    assert_eq!(at, (3..131).map(pos).collect::<Vec<_>>());
+    assert_eq!(objects(&store).await.len(), 1);
+
+    collect(&owner, 131).await;
+    let audit = open(&store, "cold").await;
+    assert_eq!(audit.append_keyed(members()).await.unwrap(), at);
+    assert_eq!(audit.compact_receipts().await.unwrap(), 128);
+    assert!(objects(&store).await.is_empty());
+    let fresh = open(&store, "archived").await;
+    assert_eq!(fresh.append_keyed(members()).await.unwrap(), at);
+    assert_eq!(fresh.append_once("245", vec![2]).await.unwrap(), pos(2));
+}
+
+#[tokio::test]
+async fn reload_rechecks_archived_members_before_publishing() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let at = owner.append_keyed(members()).await.unwrap();
+    let retry = gate
+        .hold(At::BeforeClaim, peer.append_keyed(members()))
+        .await;
+    assert_eq!(owner.compact_receipts().await.unwrap(), 128);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), at);
+    assert!(objects(&store).await.is_empty());
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+    assert_eq!(replay(&store, 1).await, [23; 128]);
+}
+
+#[tokio::test]
+async fn losing_the_slot_during_reload_keeps_completion_on_pages() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    owner.append_once("178", vec![1]).await.unwrap();
+    let batch = gate
+        .hold(At::ReceiptRead, peer.append_keyed(members()))
+        .await;
+    assert_eq!(owner.append(vec![2]).await.unwrap(), pos(2));
+    gate.resume.notify_one();
+    let at = batch.await.unwrap();
+    assert_eq!(at, (3..131).map(pos).collect::<Vec<_>>());
+    assert!(objects(&store).await.is_empty());
+    collect(&owner, 131).await;
+    assert_eq!(
+        open(&store, "cold")
+            .await
+            .append_keyed(members())
+            .await
+            .unwrap(),
+        at
+    );
+}
+
+#[tokio::test]
+async fn members_survive_collection_and_reversed_retry() {
+    let (_, store, owner, peer) = competing_writers().await;
+    let stale = open(&store, "stale").await;
+    let at = owner.append_keyed(members()).await.unwrap();
+    assert_eq!(objects(&store).await.len(), 1);
+    collect(&owner, 129).await;
+    assert_eq!(stale.append_once("7", vec![23]).await.unwrap(), pos(8));
+    assert_eq!(peer.append_once("101", vec![23]).await.unwrap(), pos(102));
+    let fresh = open(&store, "fresh").await;
+    assert!(matches!(
+        fresh.append_once("17", vec![24]).await,
+        Err(Error::IdempotencyConflict)
+    ));
+    let mut records = members();
+    records.reverse();
+    let mut expected = at.clone();
+    expected.reverse();
+    assert_eq!(fresh.append_keyed(records).await.unwrap(), expected);
+    let live = crate::receipts::live_receipts(&store, PREFIX).await;
+    assert_eq!(fresh.compact_receipts().await.unwrap(), live);
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+    assert!(objects(&store).await.is_empty());
+    assert_eq!(owner.append_keyed(members()).await.unwrap(), at);
+    assert_eq!(
+        open(&store, "tail").await.append(vec![42]).await.unwrap(),
+        pos(129)
+    );
+    assert_eq!(replay(&store, 129).await, [42]);
+}
+
+#[tokio::test]
+async fn only_stored_completions_survive_collection_after_cancellation() {
+    for point in [At::BeforeGroup, At::GroupStored] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        drop(gate.hold(point, owner.append_keyed(members())).await);
+        assert_eq!(peer.append_once("7", vec![23]).await.unwrap(), pos(8));
+        collect(&owner, 129).await;
+        let fresh = open(&store, "cold").await;
+        let result = fresh.append_once("53", vec![23]).await;
+        if point == At::BeforeGroup {
+            assert!(matches!(result, Err(Error::IdempotencyExpired)));
+        } else {
+            assert_eq!(result.unwrap(), pos(54));
+        }
+        assert_eq!(fresh.append(vec![99]).await.unwrap(), pos(129));
+    }
+}
+
+#[tokio::test]
+async fn retry_rechecks_completion_after_losing_the_fragment() {
+    for compaction in [false, true] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        let publish = gate
+            .hold(At::BeforeGroup, owner.append_keyed(members()))
+            .await;
+        let retry = gate
+            .hold(At::BeforeFragment, peer.append_once("7", vec![23]))
+            .await;
+        gate.resume.notify_one();
+        assert_eq!(publish.await.unwrap()[7], pos(8));
+        if compaction {
+            drop(
+                gate.hold(At::BeforeReceiptUpdate, owner.compact_receipts())
+                    .await,
+            );
+            assert!(objects(&store).await.is_empty());
+        }
+        collect(&owner, 129).await;
+        gate.resume.notify_one();
+        let outcome = retry.await;
+        assert_eq!(
+            open(&store, "cold")
+                .await
+                .append_once("7", vec![23])
+                .await
+                .unwrap(),
+            pos(8)
+        );
+        assert_eq!(outcome.unwrap(), pos(8));
+    }
+}
+
+#[tokio::test]
+async fn compaction_resumes_on_either_side_of_group_deletion() {
+    for point in [At::Published, At::BeforeReceiptUpdate] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        let at = owner.append_keyed(members()).await.unwrap();
+        collect(&owner, 129).await;
+        drop(gate.hold(point, owner.compact_receipts()).await);
+        assert_eq!(peer.append_once("100", vec![23]).await.unwrap(), pos(101));
+        let next = open(&store, "next").await;
+        next.compact_receipts().await.unwrap();
+        assert_eq!(next.append_keyed(members()).await.unwrap(), at);
+        assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+        assert!(objects(&store).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn overlapping_compactors_can_lose_the_group_before_or_after_reading_it() {
+    for point in [At::BeforeGroupRead, At::GroupRead, At::BeforeManifest] {
+        let (gate, store, owner, peer) = competing_writers().await;
+        let positions = owner.append_keyed(members()).await.unwrap();
+        collect(&owner, 129).await;
+        let slow = gate.hold(point, owner.compact_receipts()).await;
+        assert_eq!(peer.compact_receipts().await.unwrap(), 128);
+        assert!(objects(&store).await.is_empty());
+        gate.resume.notify_one();
+        slow.await.unwrap();
+        let recovered = open(&store, "recovered").await;
+        assert_eq!(recovered.append_keyed(members()).await.unwrap(), positions);
+        assert_eq!(recovered.compact_receipts().await.unwrap(), 0);
+        assert_eq!(recovered.append(vec![42]).await.unwrap(), pos(129));
+    }
+}
+
+#[tokio::test]
+async fn group_validation_precedes_retry_and_retirement() {
+    let (_, store, writer, peer) = competing_writers().await;
+    writer.append_keyed(members()).await.unwrap();
+    let path = objects(&store).await.pop().unwrap();
+    let bytes = store.get(&path).await.unwrap();
+    let mut broken = (*bytes).clone();
+    broken[0] ^= 1;
+    store
+        .put_bytes(&path, broken, Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.append_once("7", vec![23]).await,
+        Err(Error::InvalidReceipt)
+    ));
+    assert!(matches!(
+        writer.compact_receipts().await,
+        Err(Error::InvalidReceipt)
+    ));
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 128);
+    store
+        .put_bytes(&path, (*bytes).clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(writer.compact_receipts().await.unwrap(), 128);
+    assert_eq!(peer.append_once("7", vec![23]).await.unwrap(), pos(8));
+}
+
+#[tokio::test]
+async fn retirement_preserves_a_new_group_claimed_during_publication() {
+    let (gate, store, owner, _) = competing_writers().await;
+    let first = owner.append_keyed(members()).await.unwrap();
+    let compact = gate
+        .hold(At::BeforeManifest, owner.compact_receipts())
+        .await;
+    let more: Vec<_> = (128..256).map(|i| (i.to_string(), vec![24])).collect();
+    let second = owner.append_keyed(more.clone()).await.unwrap();
+    assert_eq!(objects(&store).await.len(), 2);
+    gate.resume.notify_one();
+    assert_eq!(compact.await.unwrap(), first.len());
+    assert_eq!(objects(&store).await.len(), 1);
+    assert_eq!(
+        crate::receipts::live_receipts(&store, PREFIX).await,
+        second.len()
+    );
+    collect(&owner, 257).await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_keyed(members()).await.unwrap(), first);
+    assert_eq!(audit.append_keyed(more).await.unwrap(), second);
+    assert_eq!(audit.compact_receipts().await.unwrap(), second.len());
+    assert!(objects(&store).await.is_empty());
+}
+
+#[tokio::test]
+async fn existing_member_forces_page_completion_with_corrected_indices() {
+    let (_, store, owner, peer) = competing_writers().await;
+    assert_eq!(owner.append_once("7", vec![23]).await.unwrap(), pos(1));
+    let at = peer.append_keyed(members()).await.unwrap();
+    let mut expected = (2..=128).map(pos).collect::<Vec<_>>();
+    expected.insert(7, pos(1));
+    assert_eq!(at, expected);
+    assert!(objects(&store).await.is_empty());
+    collect(&peer, 129).await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_keyed(members()).await.unwrap(), expected);
+}

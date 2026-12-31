@@ -257,3 +257,34 @@ async fn missing_copy_source_leaves_the_destination_available_for_retry() {
         .unwrap();
     assert_record(&store, "destination", 42).await;
 }
+
+#[tokio::test]
+async fn destroy_recognizes_only_canonical_batch_receipt_paths() {
+    let store = support::store();
+    let storage = Storage::new(store.clone());
+    let writer = open(store.clone(), "tenant").await.unwrap();
+    let batch = (0..128).map(|i| (i.to_string(), vec![23])).collect();
+    writer.append_keyed(batch).await.unwrap();
+    writer.close().await.unwrap();
+    let prefix = "tenant/idempotency/groups";
+    let paths = storage.list_prefix(prefix).await.unwrap();
+    assert_eq!(paths.len(), 1);
+    let foreign = format!("{prefix}/{}", "A".repeat(32));
+    storage
+        .put_bytes(&foreign, vec![1], Default::default())
+        .await
+        .unwrap();
+    let publisher = factories(&store, "tenant")
+        .1
+        .open_publisher()
+        .await
+        .unwrap();
+    assert!(matches!(
+        destroy(&publisher).await,
+        Err(Error::GarbageCollection(_))
+    ));
+    assert!(storage.get(&paths[0]).await.is_ok());
+    storage.delete(&foreign).await.unwrap();
+    destroy(&publisher).await.unwrap();
+    assert!(storage.list_prefix("tenant").await.unwrap().is_empty());
+}

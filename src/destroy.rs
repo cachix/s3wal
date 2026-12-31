@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 
 use crate::interfaces::ManifestPublisher;
 use crate::manifest::{manifest_path, snapshot_setsum};
-use crate::writer::{valid_hash, valid_page, valid_ticket, DELETE_BATCH_SIZE};
+use crate::writer::{valid_group, valid_hash, valid_page, valid_ticket, DELETE_BATCH_SIZE};
 use crate::{
     parse_fragment_path, unprefixed_fragment_path, unprefixed_snapshot_path, Error, FragmentSeqNo,
 };
@@ -26,6 +26,9 @@ fn owned_key(path: &str) -> bool {
         || path
             .strip_prefix("idempotency/claims/")
             .is_some_and(valid_page)
+        || path
+            .strip_prefix("idempotency/groups/")
+            .is_some_and(valid_group)
         || path
             .strip_prefix("idempotency/archive/")
             .is_some_and(valid_hash)

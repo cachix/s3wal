@@ -8,6 +8,8 @@ use std::sync::{
 
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
+    pub(crate) puts: AtomicUsize,
+    pub(crate) put_bytes: AtomicUsize,
     pub(crate) manifest_gets: AtomicUsize,
     pub(crate) manifest_get_us: AtomicU64,
     pub(crate) manifest_bytes: AtomicUsize,
@@ -36,6 +38,10 @@ impl std::fmt::Display for Meter {
 #[async_trait::async_trait]
 impl ObjectStore for Meter {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.counts.puts.fetch_add(1, Relaxed);
+        self.counts
+            .put_bytes
+            .fetch_add(data.content_length(), Relaxed);
         if path.as_ref().ends_with("/manifest/MANIFEST") && matches!(opts.mode, PutMode::Update(_))
         {
             self.counts

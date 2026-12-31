@@ -24,6 +24,22 @@ v4 JSON root. Earlier experimental formats are unsupported.
   retirement counter on pages that lose rows. Earlier builds reject
   those pages, so upgrade all writers and compactors together.
   Group any redundant claims by page before removing them.
+- Reuse claim page ETags after compaction on the same writer. Cache
+  empty first-level overflow pages until reuse. Busy writers keep
+  their current page versions throughout an append.
+- Check admission before claiming more than 16 keys with `MultiWriter`.
+  After a solo publication, skip ticket writes if the queue is empty
+  and the tail is unchanged. After waiting behind another ticket,
+  refresh primary pages for eligible batches if the latest fragment
+  has at least 48 records. On a page reload, reuse matching completed
+  answers when the retirement counter is unchanged to reduce pending row bytes.
+- Finish wide keyed appends with one immutable batch receipt when
+  every primary inserts all its proposed rows and publication succeeds
+  on the first attempt. A page reload still requires a manifest check.
+  Each key remains independently retryable after collection.
+  Compaction archives those answers before deleting the batch receipt.
+  Include `idempotency/groups/` in backups and storage permissions.
+  Use the same build for every writer and maintenance job on a prefix.
 - Refresh retention before planning garbage collection. Read the registry
   directly and check it again before publication. Split-phase callers pass
   the same `PreparedGarbage` from phase one to phases two and three.

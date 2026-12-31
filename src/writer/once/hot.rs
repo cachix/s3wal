@@ -64,6 +64,29 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Rows {
+    // A neighbor can change the page ETag before our next PUT carries
+    // the shorter, committed rows. With no retirements, the same key
+    // cannot have been removed and claimed again in the meantime.
+    fn reuse_completions(&mut self, cached: &Self) {
+        if self.retirements != cached.retirements {
+            return;
+        }
+        for (key, row) in &mut self.rows {
+            let Row::Pending(claim) = row else { continue };
+            let Some(member) = claim.member.as_ref().filter(|m| m.shared) else {
+                continue;
+            };
+            let Some(Row::Committed(payload, at)) = cached.rows.get(key) else {
+                continue;
+            };
+            if &claim.payload == payload
+                && claim.position.offset().checked_add(u64::from(member.index)) == Some(at.offset())
+            {
+                *row = Row::Committed(std::mem::take(&mut claim.payload), *at);
+            }
+        }
+    }
+
     pub(super) fn decode(id: &str, bytes: &[u8]) -> Result<Self, Error> {
         let (body, crc) = bytes.split_last_chunk::<4>().ok_or(Error::InvalidReceipt)?;
         if crc32fast::hash(body) != u32::from_be_bytes(*crc) || !valid_page(id) {
@@ -86,6 +109,48 @@ impl Rows {
         }
         Ok(rows)
     }
+}
+
+#[test]
+fn reuse_only_matching_shared_members_before_retirement() {
+    let payload = super::hash(b"payload");
+    let manifest = crate::Manifest::new_empty("test");
+    let mut claim = Receipt::pending(payload.clone(), &manifest, 2).unwrap();
+    claim.member = Some(super::Member {
+        upload_id: [1; 16],
+        index: 1,
+        shared: true,
+    });
+    let mut cached = Rows::default();
+    let at = claim.position + 1usize;
+    cached
+        .rows
+        .insert("key".into(), Row::Committed(payload, at));
+    let reused = |key: &str, claim: &Receipt, retirements| {
+        let mut current = Rows {
+            retirements,
+            ..Rows::default()
+        };
+        current.rows.insert(key.into(), Row::Pending(claim.clone()));
+        current.reuse_completions(&cached);
+        current.rows[key] == cached.rows["key"]
+    };
+    assert!(reused("key", &claim, 0));
+    assert!(!reused("other", &claim, 0));
+    assert!(!reused("key", &claim, 1));
+    let mut changed = claim.clone();
+    changed.payload = super::hash(b"other");
+    assert!(!reused("key", &changed, 0));
+    changed = claim.clone();
+    changed.member.as_mut().unwrap().index = 0;
+    assert!(!reused("key", &changed, 0));
+    changed = claim.clone();
+    changed.position = LogPosition::MAX;
+    assert!(!reused("key", &changed, 0));
+    claim.member.as_mut().unwrap().shared = false;
+    assert!(!reused("key", &claim, 0));
+    claim.member = None;
+    assert!(!reused("key", &claim, 0));
 }
 
 #[test]
@@ -164,11 +229,17 @@ impl Page {
         };
         match result {
             Ok(None) => Ok(cached),
-            Ok(Some((data, Some(tag)))) => Ok(Some(Arc::new(Self {
-                path: path.to_owned(),
-                tag,
-                body: Rows::decode(id, &data)?,
-            }))),
+            Ok(Some((data, Some(tag)))) => {
+                let mut body = Rows::decode(id, &data)?;
+                if let Some(page) = cached {
+                    body.reuse_completions(&page.body);
+                }
+                Ok(Some(Arc::new(Self {
+                    path: path.to_owned(),
+                    tag,
+                    body,
+                })))
+            }
             Ok(Some((_, None))) => Err(Error::InvalidReceipt),
             Err(StorageError::NotFound { .. }) => Ok(None),
             Err(e) => Err(Arc::new(e).into()),
@@ -213,7 +284,7 @@ impl Page {
         self: &Arc<Self>,
         store: &Storage,
         keys: &[String],
-    ) -> Result<(), Error> {
+    ) -> Result<Arc<Self>, Error> {
         let mut current = self.clone();
         for _ in 0..CLAIM_ATTEMPTS {
             let mut body = current.body.clone();
@@ -221,17 +292,14 @@ impl Page {
                 body.rows.remove(key);
             }
             if body.rows.len() == current.body.rows.len() {
-                return Ok(());
+                return Ok(current);
             }
             body.retirements = body
                 .retirements
                 .checked_add(1)
                 .ok_or(Error::InvalidReceipt)?;
-            if Self::save(store, &self.path, body, Some(&current.tag))
-                .await?
-                .is_some()
-            {
-                return Ok(());
+            if let Some(saved) = Self::save(store, &self.path, body, Some(&current.tag)).await? {
+                return Ok(saved);
             }
             current = Self::load(store, &self.path)
                 .await?
@@ -241,33 +309,61 @@ impl Page {
     }
 }
 
-// Primary pages supply ETags for conditional GETs and PUTs. A cache hit
-// alone never establishes whether a claim exists.
+// Keep the 64 primaries and at most 256 empty first-level children.
+// An ETag lets us reuse a retired page without a failed create and GET.
+// A cache hit alone never establishes whether a claim exists.
 #[derive(Default)]
-pub(in crate::writer) struct Hot(Mutex<BTreeMap<u8, Arc<Page>>>);
+pub(in crate::writer) struct Hot(Mutex<BTreeMap<String, Arc<Page>>>);
 
 pub(super) struct Claimed {
     pub(super) pages: Vec<Arc<Page>>,
-    // All keys were inserted by one create or one update against the
-    // previously cached primary page, without reading newer state.
-    pub(super) direct: bool,
+    pub(super) primary: PrimaryClaim,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum PrimaryClaim {
+    // One create or update against the previously cached primary.
+    Direct,
+    // All proposed rows were inserted together after a page read.
+    Reloaded,
+    // At least one key already existed or needed an overflow page.
+    Incomplete,
 }
 
 impl Hot {
-    fn cached(&self, key: &str, len: usize) -> Option<Arc<Page>> {
-        if len != 2 {
-            return None;
+    // The durable group gives these rows their final answers. Keep the
+    // original ETag so the next successful page CAS can write the shorter
+    // rows along with a new claim. Never modify a shared page snapshot.
+    pub(super) fn complete_group(&self, id: &[u8; 16]) {
+        for page in self.0.lock().unwrap().values_mut() {
+            let Some(page) = Arc::get_mut(page) else {
+                continue;
+            };
+            for row in page.body.rows.values_mut() {
+                let Row::Pending(r) = row else { continue };
+                if let Some(m) = r.member.as_ref().filter(|m| m.shared && &m.upload_id == id) {
+                    *row = Row::Committed(
+                        std::mem::take(&mut r.payload),
+                        r.position + m.index as usize,
+                    );
+                }
+            }
         }
-        self.0.lock().unwrap().get(&shard(key)).cloned()
     }
 
-    fn remember(&self, page: &Arc<Page>) {
+    fn cached(&self, id: &str) -> Option<Arc<Page>> {
+        if id.len() > 3 {
+            return None;
+        }
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    pub(super) fn remember(&self, page: &Arc<Page>) {
         let id = page.path.rsplit('/').next().unwrap();
-        if id.len() == 2 {
-            self.0
-                .lock()
-                .unwrap()
-                .insert(u8::from_str_radix(id, 16).unwrap(), page.clone());
+        if id.len() == 2 || (id.len() == 3 && page.body.rows.is_empty()) {
+            self.0.lock().unwrap().insert(id.to_owned(), page.clone());
+        } else if id.len() == 3 {
+            self.0.lock().unwrap().remove(id);
         }
     }
 
@@ -302,7 +398,7 @@ impl Hot {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
                         let path = format!("{prefix}/{ROOT}/{}", e.key());
-                        let page = Page::refresh(store, &path, self.cached(key, len)).await?;
+                        let page = Page::refresh(store, &path, self.cached(e.key())).await?;
                         if let Some(page) = &page {
                             self.remember(page);
                         }
@@ -329,19 +425,25 @@ impl Hot {
         store: &Storage,
         prefix: &str,
         rows: &[(&str, &Row)],
+        refresh_primary: bool,
     ) -> Result<Claimed, Error> {
-        let mut direct = false;
+        let mut primary = PrimaryClaim::Incomplete;
         let mut result = vec![None; rows.len()];
         let mut todo = vec![(2, (0..rows.len()).collect::<Vec<_>>())];
         while let Some((len, indices)) = todo.pop() {
             let first = rows[indices[0]].0;
-            let path = format!("{prefix}/{ROOT}/{}", name(first, len));
-            let mut current = self.cached(first, len);
-            // A cached collision could have been retired.
-            let collision = current
-                .as_ref()
-                .is_some_and(|p| indices.iter().any(|&i| p.body.rows.contains_key(rows[i].0)));
-            if collision {
+            let id = name(first, len);
+            let path = format!("{prefix}/{ROOT}/{id}");
+            let mut current = self.cached(&id);
+            // A cached collision could have been retired. A sealed page
+            // missing these keys can still route them without another GET.
+            let read_first =
+                refresh_primary && len == 2 && !current.as_ref().is_some_and(|p| p.body.sealed);
+            let refresh = read_first
+                || current
+                    .as_ref()
+                    .is_some_and(|p| indices.iter().any(|&i| p.body.rows.contains_key(rows[i].0)));
+            if refresh {
                 current = Page::refresh(store, &path, current).await?;
             }
             for attempt in 0..=CLAIM_ATTEMPTS {
@@ -376,12 +478,18 @@ impl Hot {
                 {
                     saved
                 } else {
-                    current = Page::load(store, &path).await?;
+                    current = Page::refresh(store, &path, current).await?;
                     continue;
                 };
                 self.remember(&page);
-                if len == 2 {
-                    direct = !collision && attempt == 0 && inserted.len() == rows.len();
+                if len == 2 && inserted.len() == rows.len() {
+                    // A page read after the manifest cannot prove absence
+                    // at the earlier read, even if the first PUT succeeds.
+                    primary = if !refresh && attempt == 0 {
+                        PrimaryClaim::Direct
+                    } else {
+                        PrimaryClaim::Reloaded
+                    };
                 }
                 for i in inserted {
                     result[i] = Some(page.clone());
@@ -394,7 +502,7 @@ impl Hot {
             .into_iter()
             .map(|p| p.ok_or(Error::InvalidReceipt))
             .collect::<Result<_, _>>()?;
-        Ok(Claimed { pages, direct })
+        Ok(Claimed { pages, primary })
     }
 
     // Rebase a failed CAS only for rows that still match the exact claim
