@@ -2,6 +2,9 @@
 use super::*;
 use std::sync::OnceLock;
 
+mod markers;
+mod timings;
+
 #[derive(Default)]
 struct Window {
     completed: usize,
@@ -37,6 +40,7 @@ impl Window {
 struct Progress {
     window: Window,
     max_wait: Duration,
+    append_time: Duration,
     peers: usize,
     retries: usize,
     positions: Vec<[LogPosition; 3]>,
@@ -59,6 +63,7 @@ async fn drive(
             .await
             .unwrap_or_else(|e| panic!("writer {writer}, round {round}: {e:?}"));
         progress.window.observe(start.elapsed(), duration);
+        progress.append_time += batch.latency;
         progress.max_wait = progress.max_wait.max(batch.latency);
         progress.peers = progress.peers.max(batch.peers);
         progress.retries += batch.retries;
@@ -106,14 +111,66 @@ async fn start_readers(
 }
 
 async fn soak(writers: usize, duration: Duration) {
-    let counts = Arc::new(crate::requests::WriterRequests::default());
+    let delay = |name| {
+        std::env::var(name)
+            .ok()
+            .map(|ms| Duration::from_millis(ms.parse().unwrap()))
+    };
+    let stale_delete_delay = delay("S3WAL_SOAK_STALE_DELETE_MS");
+    let ticket_delete_delay = delay("S3WAL_SOAK_TICKET_DELETE_MS");
+    let first_head_delay = delay("S3WAL_SOAK_HEAD_DELAY_MS");
+    let profile_http = std::env::var("S3WAL_SOAK_PROFILE").as_deref() == Ok("1");
+    let single_delete = std::env::var("S3WAL_SOAK_SINGLE_DELETE").as_deref() == Ok("1");
+    if stale_delete_delay.is_some()
+        || ticket_delete_delay.is_some()
+        || first_head_delay.is_some()
+        || profile_http
+        || single_delete
+    {
+        assert!(
+            std::env::var_os("S3WAL_TEST_ENDPOINT").is_some(),
+            "ticket delays, delete controls and HTTP profiling require an S3 endpoint"
+        );
+    }
+    let counts = Arc::new(crate::requests::WriterRequests {
+        timings: profile_http.then(Default::default),
+        stale_delete_delay,
+        ticket_delete_delay,
+        first_head_delay,
+        ..Default::default()
+    });
     let requests = Requests {
         writers: Some(counts.clone()),
         ..Default::default()
     };
-    let (rtt, disk) = clients(requests.clone());
+    let (rtt, disk) = clients(requests.clone(), single_delete);
+    let release = markers::Mode::configured();
+    let trace = (std::env::var("S3WAL_SOAK_TICKET_TRACE").as_deref() == Ok("1")).then(|| {
+        assert!(
+            matches!(
+                release,
+                Some(markers::Mode::Background | markers::Mode::Manifest | markers::Mode::Paced)
+            ),
+            "ticket tracing requires background, manifest or paced release"
+        );
+        Arc::new(markers::trace::Trace::default())
+    });
+    let maintenance = release.map(|mode| (mode, disk()));
+    if let Some((mode, store)) = &maintenance {
+        markers::sweep(&**store, *mode).await.unwrap();
+    }
     let client = || Arc::new(Storage::new(disk()));
     let storage = client();
+    if stale_delete_delay.is_some() {
+        storage
+            .put_bytes(
+                &format!("{PREFIX}/{}", crate::requests::STRANDED),
+                vec![],
+                s3wal::storage::PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+    }
     let pressure = std::env::var("S3WAL_SOAK_PRESSURE").as_deref() == Ok("1");
     let barrier = Arc::new(Barrier::new(writers + 1 + if pressure { 2 } else { 0 }));
     let (stop, rx) = tokio::sync::watch::channel(false);
@@ -130,8 +187,16 @@ async fn soak(writers: usize, duration: Duration) {
     let completed = Arc::new(AtomicUsize::new(0));
     let mut producers = JoinSet::new();
     for writer in 0..writers {
+        let tickets = release.map(|mode| {
+            let mut tickets = markers::Tickets::new(disk(), mode);
+            tickets.trace = trace.as_ref().map(|t| t.client(writer));
+            tickets
+        });
+        let writer_store = tickets
+            .as_ref()
+            .map_or_else(client, |t| Arc::new(Storage::new(Arc::new(t.clone()))));
         let log = open_with_profile(
-            &client(),
+            &writer_store,
             &format!("writer-{writer}"),
             Profile::MultiWriter,
             SMALL_SNAPSHOTS,
@@ -140,14 +205,16 @@ async fn soak(writers: usize, duration: Duration) {
         let ready = barrier.clone();
         let start = start.clone();
         let completed = completed.clone();
-        producers.spawn(async move {
+        producers.spawn(profile::measure_writer(async move {
             ready.wait().await;
             let started = *start.get_or_init(Instant::now);
-            (
-                writer,
-                drive(log, writer, writers, &completed, started, duration).await,
-            )
-        });
+            let result = drive(log, writer, writers, &completed, started, duration).await;
+            if let Some(tickets) = tickets {
+                tickets.drain().await.unwrap();
+                tickets.report(writer);
+            }
+            (writer, result)
+        }));
     }
     requests.take();
     let take_writer_counts = || {
@@ -158,22 +225,59 @@ async fn soak(writers: usize, duration: Duration) {
             &counts.page_puts,
             &counts.page_conflicts,
             &counts.ticket_heads,
+            &counts.create_conflicts,
+            &counts.stale_deletes,
+            &counts.delayed_ticket_deletes,
+            &counts.total_us,
+            &counts.slowest_us,
         ]
         .map(|n| n.swap(0, Ordering::Relaxed))
     };
     take_writer_counts();
+    if let Some(times) = &counts.timings {
+        times.lock().unwrap().clear();
+    }
     requests.rtt_ms.store(rtt.into(), Ordering::Relaxed);
     barrier.wait().await;
     let results = producers.join_all().await;
+    // Include the outstanding cleanup and its HTTP requests in the result.
+    let swept = if let Some((mode, store)) = &maintenance {
+        markers::sweep(&**store, *mode).await.unwrap()
+    } else {
+        0
+    };
     let elapsed = start.get().unwrap().elapsed();
+    if let Some(mode) = release {
+        eprintln!("soak_release mode={mode:?} swept={swept}");
+    }
     requests.rtt_ms.store(0, Ordering::Relaxed);
     let calls = requests.take();
     let http = calls.iter().sum::<u64>();
     let [gets, lists, deletes, other] = calls;
-    let [page_gets, unchanged, bytes, page_puts, page_conflicts, ticket_heads] =
+    let [page_gets, unchanged, bytes, page_puts, page_conflicts, ticket_heads, creates, stale_deletes, delayed_deletes, total_us, slowest_us] =
         take_writer_counts();
     assert!(unchanged <= page_gets && page_gets <= gets);
     assert!(page_puts + ticket_heads <= other && page_conflicts <= page_puts);
+    assert!(creates <= page_conflicts);
+    if stale_delete_delay.is_some() {
+        assert!(stale_deletes > 0, "the stranded ticket was never cleared");
+    }
+    if let Some(delay) = ticket_delete_delay {
+        assert!(delayed_deletes > 0, "no ticket deletion to delay");
+        eprintln!(
+            "soak_ticket_delete delay_ms={} attempts={delayed_deletes}",
+            delay.as_millis()
+        );
+    }
+    if let Some(delay) = first_head_delay {
+        assert!(ticket_heads > 0, "no ticket HEAD to delay");
+        eprintln!(
+            "soak_head delay_ms={} finished={}",
+            delay.as_millis(),
+            u8::from(counts.head_delay_finished.load(Ordering::Relaxed))
+        );
+    }
+    eprintln!("soak_latency total_us={total_us} slowest_us={slowest_us} create_conflicts={creates} stale_deletes={stale_deletes}");
     eprintln!("soak_pages gets={page_gets} unchanged={unchanged} bytes={bytes} puts={page_puts} conflicts={page_conflicts} ticket_heads={ticket_heads}");
     eprintln!("soak_requests gets={gets} lists={lists} deletes={deletes} other={other}");
     if let Some(readers) = readers {
@@ -190,7 +294,15 @@ async fn soak(writers: usize, duration: Duration) {
     let mut shared = BTreeMap::new();
     let mut in_window = 0;
     let total = completed.load(Ordering::SeqCst);
-    for (writer, result) in results {
+    let mut admission = profile::Admission::default();
+    let mut append = Duration::ZERO;
+    for ((writer, result), stats) in results {
+        admission.waits += stats.waits;
+        admission.elapsed += stats.elapsed;
+        admission.longest = admission.longest.max(stats.longest);
+        admission.expired += stats.expired;
+        admission.bypassed += stats.bypassed;
+        append += result.append_time;
         in_window += result.window.completed;
         let (gap_start, gap) = result.window.longest_gap(duration);
         eprintln!(
@@ -213,7 +325,25 @@ async fn soak(writers: usize, duration: Duration) {
             }
         }
     }
+    eprintln!("soak_admission waits={} admission_ms={} max_admission_ms={} append_ms={} ticket_timeouts={} admission_timeouts={}",
+        admission.waits, admission.elapsed.as_millis(), admission.longest.map_or(0, |(d, ..)| d.as_millis()),
+        append.as_millis(), admission.expired, admission.bypassed);
+    if let Some(times) = &counts.timings {
+        let rows = std::mem::take(&mut *times.lock().unwrap());
+        timings::report(rows, &admission, http, total_us, slowest_us);
+    }
+    if let Some(trace) = trace {
+        trace.report(*start.get().unwrap(), admission.expired);
+    }
     assert!(total > 0, "no writer attempted a batch");
+    assert!(
+        storage
+            .list_prefix(&format!("{PREFIX}/admission"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "ticket left after all writers closed"
+    );
     assert_eq!(history.len(), 2 * total + shared.len());
     let key_count = history.len();
     let reader = LogReader::open_classic(Default::default(), storage.clone(), PREFIX.into())

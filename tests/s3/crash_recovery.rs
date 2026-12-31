@@ -13,8 +13,8 @@ use s3wal::{
 
 use crate::{common::assert_numbered_replay, support};
 
-const WORKER: &str = "S3WAL_CRASH_WORKER";
-const CRASH: i32 = 86;
+pub(super) const WORKER: &str = "S3WAL_CRASH_WORKER";
+pub(super) const CRASH: i32 = 86;
 const MANIFEST: &str = "orders/manifest/MANIFEST";
 const BATCH_END: u8 = 17;
 
@@ -88,7 +88,7 @@ impl HttpService for CrashClient {
     }
 }
 
-fn start_watchdog() {
+pub(super) fn start_watchdog() {
     // A stuck writer should fail the test, never look like the intended exit.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
@@ -122,7 +122,7 @@ fn crash_at(prefix: &str, point: Point) {
     run_child("crash_recovery::writer_process_crash", prefix, point);
 }
 
-fn run_child(test: &str, prefix: &str, point: impl serde::Serialize + std::fmt::Debug) {
+pub(super) fn run_child(test: &str, prefix: &str, point: impl serde::Serialize + std::fmt::Debug) {
     let output = process::Command::new(env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture"])
         .env(WORKER, serde_json::to_string(&(prefix, &point)).unwrap())

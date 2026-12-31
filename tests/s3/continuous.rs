@@ -191,14 +191,22 @@ async fn audit(
 
 // Each S3 client has a separate connection pool but uses the same prefix.
 // In memory the backing store itself must be shared.
-fn clients(requests: Requests) -> (u16, impl Fn() -> Arc<dyn object_store::ObjectStore>) {
+fn clients(
+    requests: Requests,
+    single_delete: bool,
+) -> (u16, impl Fn() -> Arc<dyn object_store::ObjectStore>) {
     let endpoint = std::env::var("S3WAL_TEST_ENDPOINT").ok();
     let rtt_ms = Requests::configured_rtt_ms(endpoint.is_some()).unwrap();
     let prefix = format!("test-{}", uuid::Uuid::new_v4());
     let memory = Arc::new(object_store::memory::InMemory::new());
     let client = move || -> Arc<dyn object_store::ObjectStore> {
         match &endpoint {
-            Some(url) => crate::support::s3_store(url.clone(), prefix.clone(), requests.clone()),
+            Some(url) => crate::support::s3_store_with_deletes(
+                url.clone(),
+                prefix.clone(),
+                requests.clone(),
+                single_delete,
+            ),
             None => memory.clone(),
         }
     };
@@ -221,7 +229,7 @@ async fn check_replay(reader: &LogReader, history: &BTreeMap<u64, usize>, start:
 async fn workload(rounds: usize, snapshots: SnapshotOptions, mode: Workload) {
     let mut stats = profile::Profile::new();
     let requests = Requests::default();
-    let (rtt_ms, disk) = clients(requests.clone());
+    let (rtt_ms, disk) = clients(requests.clone(), false);
     let client = || crate::receipt_gc::measured(disk());
     let (gate, storage) = client();
     let mut clients = vec![gate];

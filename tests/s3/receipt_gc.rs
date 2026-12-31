@@ -57,6 +57,23 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    // Let a peer run while the caller owns a ticket but has not yet
+    // attempted its fragment. Await the returned future to resume.
+    pub(super) async fn hold_before_create<'a, F>(
+        &'a self,
+        work: F,
+    ) -> impl Future<Output = F::Output> + 'a
+    where
+        F: Future + 'a,
+        F::Output: std::fmt::Debug,
+    {
+        let held = self.hold(At::BeforeCreate, work).await;
+        async move {
+            self.resume.notify_one();
+            held.await
+        }
+    }
+
     pub(super) fn report(clients: &[Arc<Gate>]) {
         let total = |counter: fn(&Gate) -> &AtomicUsize| {
             clients
@@ -1312,7 +1329,13 @@ async fn snapshot_uploads_are_isolated_by_client_and_prefix() {
 }
 
 async fn competing_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
-    let (gate, store) = network();
+    competing_on(crate::support::store()).await
+}
+
+async fn competing_on(
+    disk: Arc<dyn ObjectStore>,
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store) = measured(disk);
     let owner = open(&store, "owner").await;
     let peer = crate::gc_recovery::open_with_profile(
         &store,
@@ -1693,14 +1716,31 @@ async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
 }
 
 async fn queued_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
-    let (gate, store, owner, peer) = competing_writers().await;
+    queued_on(crate::support::store()).await
+}
+
+pub(super) async fn queued_on(
+    disk: Arc<dyn ObjectStore>,
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    queued_pair(disk, 1, ["owner", "first"]).await
+}
+
+pub(super) async fn queued_pair(
+    disk: Arc<dyn ObjectStore>,
+    offset: u8,
+    [winner, loser]: [&str; 2],
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store, owner, peer) = competing_on(disk).await;
     // Lose the first slot to put the independent writer into the queue.
     let first = gate
-        .hold(At::Claimed, peer.append_once("first", vec![2]))
+        .hold(At::Claimed, peer.append_once(loser, vec![offset + 1]))
         .await;
-    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(
+        owner.append_once(winner, vec![offset]).await.unwrap(),
+        pos(offset.into())
+    );
     gate.resume.notify_one();
-    assert_eq!(first.await.unwrap(), pos(2));
+    assert_eq!(first.await.unwrap(), pos((offset + 1).into()));
     (gate, store, owner, peer)
 }
 

@@ -19,6 +19,15 @@ pub fn s3_store(
     prefix: String,
     connector: impl HttpConnector,
 ) -> Arc<dyn object_store::ObjectStore> {
+    s3_store_with_deletes(endpoint, prefix, connector, false)
+}
+
+pub fn s3_store_with_deletes(
+    endpoint: String,
+    prefix: String,
+    connector: impl HttpConnector,
+    disable_bulk_delete: bool,
+) -> Arc<dyn object_store::ObjectStore> {
     let store = AmazonS3Builder::new()
         .with_http_connector(connector)
         .with_endpoint(endpoint)
@@ -27,6 +36,7 @@ pub fn s3_store(
         .with_secret_access_key(std::env::var("AWS_SECRET_ACCESS_KEY").expect("test secret key"))
         .with_region("us-east-1")
         .with_bucket_name("s3wal-tests")
+        .with_disable_bulk_delete(disable_bulk_delete)
         .build()
         .unwrap();
     Arc::new(PrefixStore::new(store, prefix))
