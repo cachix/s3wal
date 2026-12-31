@@ -7,6 +7,17 @@ use futures::{StreamExt, TryStreamExt};
 const STALE_HEAD: Duration = Duration::from_secs(2);
 const MIN_POLL: Duration = Duration::from_millis(2);
 
+// Give the immediate successor one interval to clear the head. Everyone
+// else can still recover the queue if that successor is also gone.
+fn head_expired(ahead: usize, observed: Duration) -> bool {
+    let timeout = if ahead == 1 {
+        STALE_HEAD
+    } else {
+        STALE_HEAD * 2
+    };
+    observed >= timeout
+}
+
 #[derive(Default)]
 pub(in crate::writer) struct Turn {
     path: Option<String>,
@@ -162,33 +173,36 @@ impl Turn {
             if *head != previous {
                 previous = head.clone();
                 changed = Instant::now();
-            } else if changed.elapsed() > STALE_HEAD {
+            } else if head_expired(tickets.len(), poll.duration_since(changed)) {
+                // Use the start of this LIST. Time spent waiting for its
+                // response says nothing about whether the head stayed put.
                 // A crash can strand a ticket. Removing a slow live ticket
                 // only lets another writer compete for the same slot.
                 crate::metrics::event("ticket_timeout");
                 if storage.delete(head).await.is_err() {
                     break;
                 }
-                // Recheck the order. Many waiters can see the same stalled
-                // ticket, but only its immediate successor should advance.
+                // Other waiters can still race us. Recheck the order.
                 previous.clear();
                 continue;
             }
             latency = latency.min(poll.elapsed().max(Duration::from_millis(4)));
             let delay = progress.delay(latency, tickets.len());
-            // With a single predecessor, check just that object until
-            // it disappears. Re-list before advancing or clearing it.
+            // All probes of the same predecessor share a deadline. A
+            // stalled HEAD must give way to a fresh LIST, just like an
+            // error. Only a confirmed disappearance permits prefetch.
+            let deadline = changed + STALE_HEAD;
             loop {
                 tokio::time::sleep(delay).await;
-                if tickets.len() != 1 || changed.elapsed() >= STALE_HEAD {
+                if tickets.len() != 1 || Instant::now() >= deadline {
                     break;
                 }
-                match storage.head(head).await {
-                    Ok(_) => continue,
-                    Err(StorageError::NotFound { .. }) => {
+                match tokio::time::timeout_at(deadline.into(), storage.head(head)).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(StorageError::NotFound { .. })) => {
                         prefetch = speculative.take().map(|start| start())
                     }
-                    Err(_) => (),
+                    Ok(Err(_)) | Err(_) => (),
                 }
                 break;
             }
@@ -209,6 +223,17 @@ pub(crate) fn valid_ticket(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[test]
+fn successor_gets_first_chance_to_clear_the_head() {
+    let before = STALE_HEAD - Duration::from_millis(1);
+    assert!(!head_expired(1, before));
+    assert!(head_expired(1, STALE_HEAD));
+    for ahead in [2, 8, 32, 128] {
+        assert!(!head_expired(ahead, STALE_HEAD + before));
+        assert!(head_expired(ahead, STALE_HEAD * 2));
+    }
 }
 
 #[test]
@@ -246,6 +271,33 @@ fn polling_tracks_turn_time_without_delaying_the_next_writer() {
     assert_eq!(progress.delay(latency, 7), ms(360));
     assert_eq!(progress.delay(latency, 1), ms(2));
     assert_eq!(progress.delay(latency, 128), ms(2000));
+}
+
+#[tokio::test]
+async fn two_abandoned_tickets_cannot_strand_the_queue() {
+    use crate::{open_with_profile, Profile, Storage};
+
+    let disk = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let store = Storage::new(disk.clone());
+    let log = open_with_profile(disk, "queue", "waiting", Profile::MultiWriter)
+        .await
+        .unwrap();
+    for id in [1, 2] {
+        let path = format!("queue/admission/{id:048x}");
+        store
+            .put_bytes(&path, vec![], PutMode::Create.into())
+            .await
+            .unwrap();
+    }
+
+    let mut turn = Turn::default();
+    turn.join(&log, 1).await;
+    assert_eq!(
+        store.list_prefix("queue/admission").await.unwrap(),
+        [turn.path.clone().unwrap()]
+    );
+    turn.release(&log).await;
+    log.close().await.unwrap();
 }
 
 #[tokio::test]

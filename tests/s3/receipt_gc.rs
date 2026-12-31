@@ -47,6 +47,7 @@ pub(super) struct Gate {
     reads: AtomicUsize,
     manifest_puts: AtomicUsize,
     maintenance_reads: AtomicUsize,
+    ticket_lists: AtomicUsize,
     fail_next_snapshot: AtomicBool,
     snapshot_puts: AtomicUsize,
     snapshot_creates: AtomicUsize,
@@ -210,6 +211,7 @@ impl ObjectStore for Gate {
     fn list(&self, path: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let entries = self.disk.list(path);
         if path.is_some_and(|p| p.as_ref().ends_with("/admission")) {
+            self.ticket_lists.fetch_add(1, Ordering::Relaxed);
             if let Some(barrier) = self.handoff.lock().unwrap().clone() {
                 return futures::stream::once(async move {
                     barrier.wait().await;
@@ -353,6 +355,7 @@ pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) 
         reads: AtomicUsize::new(0),
         manifest_puts: AtomicUsize::new(0),
         maintenance_reads: AtomicUsize::new(0),
+        ticket_lists: AtomicUsize::new(0),
         fail_next_snapshot: AtomicBool::new(false),
         snapshot_puts: AtomicUsize::new(0),
         snapshot_creates: AtomicUsize::new(0),
@@ -1699,6 +1702,44 @@ async fn queued_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter)
     gate.resume.notify_one();
     assert_eq!(first.await.unwrap(), pos(2));
     (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn stalled_ticket_head_rechecks_order_before_advancing() {
+    let (gate, store, _owner, peer) = queued_writers().await;
+    let ticket = |id| format!("{PREFIX}/admission/{id:048x}");
+    store
+        .put_bytes(&ticket(0), vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let waiting = gate
+        .hold(
+            At::BeforeTicketHead,
+            peer.append_keyed(vec![("a", vec![3]), ("b", vec![4])]),
+        )
+        .await;
+    let lists = gate.ticket_lists.load(Ordering::Relaxed);
+    let reads = gate.maintenance_reads.load(Ordering::Relaxed);
+
+    // Replace the predecessor while the first HEAD is stuck. Never resume
+    // that request. The next HEAD must follow a LIST, without a prefetch.
+    store
+        .put_bytes(&ticket(1), vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    store.delete(&ticket(0)).await.unwrap();
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        gate.hold(At::BeforeTicketHead, waiting),
+    )
+    .await
+    .expect("stalled HEAD prevented a fresh ticket listing");
+    assert!(gate.ticket_lists.load(Ordering::Relaxed) > lists);
+    assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), reads);
+    store.delete(&ticket(1)).await.unwrap();
+    gate.resume.notify_one();
+    assert_eq!(waiting.await.unwrap(), [pos(3), pos(4)]);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
 }
 
 #[tokio::test]
