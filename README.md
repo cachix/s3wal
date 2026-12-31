@@ -7,6 +7,10 @@ Multiple writers can append to the same log using S3 conditional writes,
 without a separate coordination service. Each append returns a position
 you can use to replay records after a restart.
 
+**s3wal is unreleased.** Start each log on a fresh prefix. This build
+uses [storage format v5](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format)
+and rejects earlier manifests.
+
 ## Try it locally
 
 Add s3wal and the dependencies for this example to a Rust project.
@@ -101,10 +105,10 @@ orders/manifest/MANIFEST
 
 | Object under `orders/` | Purpose |
 | --- | --- |
-| `manifest/MANIFEST` | Current log index, updated conditionally by ETag |
+| `manifest/MANIFEST` | Checksummed binary log index, updated conditionally by ETag |
 | `log/Bucket=<bucket>/FragmentSeqNo=<number>.s3wal` | Immutable batch of length-prefixed records with a CRC32 checksum |
 | `snapshot/SNAPSHOT.<setsum>` | Index of older fragments or other snapshots |
-| `idempotency/v1/<key hash>` | Pending or completed receipt for a retryable write |
+| `idempotency/claims/<page>` | Shared pages of pending and completed receipts |
 | `idempotency/archive/` | Immutable pages of compacted receipts |
 | `cursor/REGISTRY` | Each consumer's first required position and the collector's reservation |
 | `gc/GARBAGE` | Saved plan for resuming interrupted garbage collection |
@@ -164,6 +168,12 @@ Keep records long enough to [resolve pending retries](https://github.com/cachix/
 For [batch retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#batch-retries),
 use `append_many_once` when the whole batch must commit together or
 `append_keyed` when each record needs its own key.
+
+Run `log.compact_receipts().await?` to
+[archive completed keys](https://github.com/cachix/s3wal/blob/main/docs/operations.md#compact-completed-receipts)
+while the log is live. Use `log.cleanup_receipt_archive().await?` to
+[reclaim abandoned pages](https://github.com/cachix/s3wal/blob/main/docs/operations.md#reclaim-abandoned-archive-objects)
+after an interrupted compaction.
 
 ### Keeping records for readers
 

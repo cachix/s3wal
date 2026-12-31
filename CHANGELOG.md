@@ -1,10 +1,35 @@
 # Changelog
 
-## 0.1.0
+## Unreleased
 
-First standalone release of `s3wal`, extracted from Chroma's wal3. The crate
-uses `object_store` and has no Chroma dependencies.
+Start each log on a fresh prefix. The v5 binary manifest replaces the
+v4 JSON root. Earlier experimental formats are unsupported.
 
+- Store each direct fragment in 48 bytes in the manifest. Reconstruct
+  paths and contiguous ranges on read and check the root CRC32.
+  Reuse the same encoded payload for conditional publication retries.
+- Remove the forwarding `LogWriterTrait` and `LogReaderTrait`. Use the
+  handle methods directly. `copy` takes a `&LogReader`. For paired
+  low-level consumers use `LogReader::new` in place of `LogReader::open`.
+  The factory and publisher traits now share a concrete fragment pointer.
+- Allocate the keyed queue, admission history and receipt caches on first
+  use. Completed receipts still survive collection.
+
+- Share conditional page writes across independently retryable keys.
+  Retire archived rows by updating their pages, preserving concurrent
+  claims and keeping empty pages available for reuse and routing.
+- Refresh retention before planning garbage collection. Read the registry
+  directly and check it again before publication. Split-phase callers pass
+  the `PreparedGarbage` returned by phase one to phase two.
+- Group 128 direct fragments per leaf and 128 full sibling snapshots
+  per parent by default. Stop bounded scans at the requested window
+  and copy logs in bounded batches.
+- Compact receipt pages and directories into a packed tree with sorted
+  runs. Merge large updates across eight ranges, reuse verified objects
+  and check up to four sibling objects concurrently.
+- Run `compact_receipts` and `cleanup_receipt_archive` on an open writer.
+  Use `compact_receipts_with_options` with `ReceiptCompactionOptions` to
+  limit concurrent page reads and retirement updates for one call.
 - Append individual records or atomic batches and replay them by log position.
 - Open a log with `open`, stream records with `replay_from`, and follow
   new writes with `tail` or `tail_from`.
@@ -12,8 +37,6 @@ uses `object_store` and has no Chroma dependencies.
   restarts. Completed receipts survive garbage collection.
 - Retry an atomic batch with `append_many_once` or group independently
   retryable records with `append_keyed`.
-- Compact completed receipts online into indexed pages.
-- Reclaim abandoned archive objects online with `cleanup_receipt_archive`.
 - Use `open_reader` and `Record::checkpoint` to resume without opening a writer.
 - Drain a shared writer with `flush` or `shutdown`. Use `Error::retry_advice`
   to handle failed appends.
@@ -25,5 +48,5 @@ uses `object_store` and has no Chroma dependencies.
 - Recover unpublished fragments on open and resume interrupted garbage
   collection using cursors and retention bounds.
 
-Start with a fresh prefix. The backend must support atomic creation,
+The backend must support atomic creation,
 ETag-conditional updates and read-after-write consistency.

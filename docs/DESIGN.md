@@ -27,6 +27,10 @@ into immutable snapshots. A snapshot can also group adjacent snapshots,
 forming a tree. The writer stores each new snapshot before publishing
 its pointer. Rollover leaves the newest fragment directly in the manifest
 so a writer can determine the next number without reading the tree.
+By default a leaf groups 128 fragment references and a parent groups
+128 consecutive pointers of the same depth. A normal append creates at
+most one snapshot. The [rollover measurements](../benchmarks/results.md#binary-manifest)
+show the cost in write traffic and cold scan requests.
 Snapshots index the log. Applications save their own state separately.
 
 Two checks cover different kinds of damage. A CRC32 covers the encoded
@@ -95,15 +99,19 @@ An upload ID identifies a particular fragment upload. A caller that restarts
 needs an identity it can reproduce. The [keyed writer](../src/writer/once.rs)
 uses a caller-supplied key scoped to the log prefix.
 
-1. Conditionally create a pending receipt with the payload digest, proposed
-   position, fragment number, timestamp and upload ID.
-2. Refresh the manifest to check both the receipt archive generation and
-   the proposed slot. Upload only if the slot is still at the tail.
-   If another writer took the slot, verify which upload was published
-   before moving the claim with an ETag check.
-3. Mark the receipt complete with the published position. If the writer
-   stopped after publication, a retry can identify its upload and finish
-   the receipt.
+Each writer allocates its keyed queue, admission history and receipt
+caches on first use. Ordinary appends and replay can leave them absent.
+
+1. Reserve a row in a [claim page](../src/writer/once/hot.rs) with a
+   conditional PUT. The row fixes the payload digest, proposed position,
+   fragment number, timestamp and upload ID. A member of an independent
+   batch also carries the group upload ID and its index in the fragment.
+2. Check both the archive generation and the proposed slot against a
+   fresh manifest. If another writer took the slot, verify the winning
+   upload before moving the claim.
+3. After publication, replace the pending row with the payload digest and
+   final position. A retry can recover a published upload from a pending
+   row if the writer stopped before completing it.
 
 | API | Commit and retry unit |
 | --- | --- |
@@ -111,12 +119,143 @@ uses a caller-supplied key scoped to the log prefix.
 | `append_once`, `append_many_once` | One key for the record or ordered atomic batch. Repeat the same key and bytes. |
 | `append_keyed` | One key per record. Some keys can succeed independently, so any subset can be retried. |
 
-[Online compaction](../src/writer/once/archive.rs) copies completed receipts
-into an immutable index and publishes its root digest in the manifest before
-removing individual receipts. A writer that creates a claim during this
-transition checks the generation after creation so it cannot reuse a key
-that just moved into the archive. Compaction reduces object count while
-retaining the history of completed keys.
+Each `idempotency/claims/<page>` object holds up to 128 rows, indexed by
+the full SHA-256 key digest. A JSON body contains the sorted map and a
+`sealed` flag, followed by a big-endian CRC32 of the body. The high six
+bits of the digest select one of 64 primary pages named `00` through
+`3f`. Each overflow level consumes the next two bits and appends a
+digit from `0` to `3`. Children are created only when needed. For
+example, a digest starting with byte `7e` selects page `1f` and then
+child `1f2` if that page is sealed and the key is absent.
+
+An insertion that would overflow a page first seals it with a conditional
+PUT. Existing rows stay in place. Only an absent key can descend through
+a sealed page. Sealing is permanent, even after compaction empties the
+page. This ensures that a delayed writer cannot claim the same key at two
+depths. An unsealed page can reuse free rows. The number of pages reflects
+past occupancy, so compaction still reads empty pages.
+
+The writer caches up to 64 primary pages. A retry uses a conditional
+GET to validate a cached page. A 304 response lets the writer reuse
+the decoded rows. A 200 response supplies the new page for validation.
+A new page uses create-if-absent. Every replacement uses the page ETag.
+On conflict the writer reloads the page and applies changes only to rows
+that still match the observed claims. The [batch writer](../src/writer/once/batch.rs)
+groups claims and completions by page and runs up to 16 groups at once.
+
+[Online compaction](../src/writer/once/archive.rs) scans up to 8,192
+logical rows per group, reserving room for full pages before each read.
+It drains reads before checking pending rows against the archive. The
+default concurrency limit of 32 applies separately to reading claim
+pages and updating them during retirement. A caller can lower it per call.
+
+The compactor publishes completed rows into an immutable index through
+the manifest before removing them from claim pages. A pending row stays
+live unless its key is already archived. Conditional updates preserve
+neighboring rows, including claims added after the scan. A crash can
+leave published rows in both locations. A later compaction can retire
+them. Writers check the archive generation after claiming a key, so a
+delayed claim cannot supersede an archived answer. Only obsolete immutable
+archive objects use bulk deletion.
+
+The index starts as a copy-on-write B+ tree. With hashed keys, a single
+batch can touch almost every leaf. The compactor buffers these updates in
+[immutable sorted runs](../src/writer/once/archive/runs.rs) alongside the
+base tree. The root contains the runs' page links and filters so a
+lookup can usually rule out an absent key without fetching run pages.
+Before adding a key, compaction checks candidate pages for a previous
+receipt. A repeated position and payload digest are safe to retire.
+Any disagreement aborts publication.
+
+Each sibling covers a disjoint key range. During duplicate checks a
+compactor reads up to four sibling pages or four directories just above
+the leaves concurrently. It finishes a batch of reads before descending
+and processes results in key order. This bounds concurrent GETs even on
+deep trees and gives the lowest ranges priority for reuse.
+Fetching a page for one possible duplicate still leaves the filter
+available to rule out other keys. Only possible matches require a
+full digest decode and exact page search.
+
+Small runs merge by size. At 65,536 keys a base with at most 16 leaves
+can merge all runs in one pass. For deeper trees the compactor sorts
+the buffered and new receipts together by key digest. It updates the
+lowest range in the tree and writes the remaining seven ranges as
+full runs of 8,192 keys each. Any excess over the threshold goes into
+the first range. Under uniform hashing this divides the tree work
+across eight steps. Skew and leaf splits can change the cost per step.
+
+The pending ranges come first in the run list. Each run's `pending`
+flag records which runs still need to move into the base. Readers
+search them like any other run. Each subsequent compaction group
+consumes one pending range before adding up to 8,192 new receipts.
+This keeps the total below 65,536 even under continuous input. An
+idle compaction advances one range, leaving ordinary runs alone.
+
+When a duplicate check reads a page or directory the merge might
+rewrite, the compactor can retain its verified bytes by digest.
+At the start of a merge it keeps the lowest tree ranges first because
+the boundary depends on how many keys are duplicates. On later steps
+it knows the pending keys and keeps only tree paths that overlap them.
+It consumes each saved object once and releases any unused bytes when
+the proposal finishes. Outside those paths the compactor can use
+a verified, decoded directory from the writer's existing cache. The
+child digest identifies the directory across generations. Every visit
+still checks the level and upper bound against the current parent.
+Compaction loads the root and candidate pages from storage. Cleanup
+walks the live tree independently of the cache.
+
+Each manifest update publishes the changed tree and remaining runs
+together. A new compactor resumes from that root. Cleanup walks both
+the tree and the runs before reclaiming unreachable objects. See the
+[measured cost of a full cycle](../benchmarks/results.md#distributed-receipt-updates).
+
+The [archive reader](../src/writer/once/archive/packed.rs) verifies an
+object's digest before decoding its format. All pages start with `S3WP`, version
+byte 1 and a 16-byte nonce. Each sorted 73-byte row holds two 32-byte
+digests, a tag for a single record (0) or an atomic batch (1), and an
+eight-byte big-endian offset. The writer caches the verified bytes and
+binary-searches them on a retry. When rewriting a packed base page,
+the compactor encodes the incoming entries and copies spans of sorted
+historical rows directly. Equal keys must match on payload, batch tag
+and position before any replacement page is written. The compactor
+balances the merged rows across pages and builds filters from the
+binary key digests. Combining runs still uses an ordered map.
+
+Each directory object starts with `S3WD`, version byte 3 and a fresh
+16-byte nonce. A nonce keeps two writers from assigning identical names
+to proposals that can be retired independently. The body contains a
+base directory, a one-byte run count and the runs. Only the root can
+contain runs. Each run stores a two-byte receipt count, a one-byte
+pending flag and a leaf directory. Integers use big-endian byte order.
+
+A directory stores its level and child count in one byte each. Every
+link contains a 32-byte inclusive upper bound and a 32-byte child digest.
+At level zero each link also has a filter tag (0 for Bloom or 1 for XOR),
+a two-byte length and the filter bytes. Decoding checks levels, counts,
+key order, filters, pending ranges and the end of the object.
+
+Each cold lookup reads the root. A full 4,096-key run page can use an
+[XOR filter](../src/writer/once/archive/xor8.rs). The XOR filter
+contains three consecutive arrays of 1,707 bytes each. Three big-endian
+32-bit words starting at bytes 4, 8 and 12 of the key digest select one
+byte per array, modulo 1,707. Their XOR must equal digest byte 16 for a
+possible match. The decoder checks the filter length before lookup.
+Every positive still requires an exact key and payload check.
+
+The builder removes keys that have a slot to themselves and assigns
+the slot values in reverse removal order. If any keys remain, it writes
+an 11-bit Bloom filter for the whole page. Partial packed runs
+and shallow base pages also use 11 bits per key. Deeper base pages use
+14 bits per key to reduce page reads during duplicate checks. Both Bloom
+sizes use seven probes computed from the stored bitmap length. A split
+can move an existing filter below the root without rebuilding it.
+
+A lookup needs only one filter from a directory above the leaves.
+Below the root, the compactor groups up to eight leaf links together
+to limit the bytes fetched for that filter. A shallow root can hold 16 leaf links. Routing directories have no
+filters and can hold up to 64 links to keep the tree shallow. See the
+[cold lookup and merge
+measurements](../benchmarks/results.md#cold-receipt-lookups).
 
 An unresolved claim may still need the original fragment. If collection
 retires it first, `IdempotencyExpired` leaves the outcome uncertain.
@@ -137,12 +276,16 @@ retire fragments 1 through 8. It keeps all of fragment 9, including
 positions 81 through 85, because the consumer still needs its last five
 records.
 
-1. Compute the removable prefix, write any replacement snapshots and
-   save the deletion plan in `gc/GARBAGE`.
-2. Reserve the proposed boundary in `cursor/REGISTRY` and conditionally
-   update the manifest to advance the retained range.
-3. Verify that the published boundary covers the plan, delete retired
-   objects and clear the plan only if its ETag still matches.
+1. Read `gc/GARBAGE`. When the slot is empty, refresh the manifest,
+   compute the removable prefix and write any replacement snapshots.
+   Save the plan conditionally against the observed slot. Each clear
+   includes a fresh generation so a delayed planner cannot reuse an old
+   ETag after another collection.
+2. Check the prepared plan's prefix, ETag, digest and retained boundary.
+   Reserve the boundary in `cursor/REGISTRY` and conditionally publish
+   the new retained range and plan digest in the manifest.
+3. Verify the published boundary and digest against the deletion list,
+   delete retired objects and clear the plan only if its ETag still matches.
 
 Reader registration, rollback and GC use conditional writes to the
 [same registry](../src/cursors.rs). If the reader wins, the collector
@@ -186,9 +329,9 @@ each prefix separately. There is no ordering across prefixes.
 For retry-heavy workloads, measure requests per committed record as well as
 latency. A warm, uncontended `Latency` writer typically uses two PUTs for
 an ordinary fragment. A fresh key adds two receipt PUTs and a conditional
-manifest GET. An atomic batch shares one receipt. Independent keys need
-their own receipts even when they share a fragment. See the [request
-budgets](../benchmarks/results.md#idempotent-writes) for the assumptions.
+manifest GET. An atomic batch shares one receipt. A batch of independent
+keys needs two receipt PUTs per page it touches in the uncontended case.
+See the [shared page measurements](../benchmarks/results.md#shared-receipt-pages).
 
 For competing writers, compare per-writer gaps alongside aggregate
 throughput. The [contention measurements](../benchmarks/results.md#writer-handoff)

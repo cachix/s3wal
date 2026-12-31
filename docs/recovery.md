@@ -41,7 +41,7 @@ upload identity and a nonempty half-open record range `[start, end)`.
 | --- | --- |
 | `M = (first, next, low, high, root)` | Logical manifest view. Retained fragment numbers are `[first, next)`, retained positions are `[low, high)`, and `root` selects the receipt archive. |
 | `F[s]` | Current object at fragment number `s`, possibly absent. |
-| `R[k]` | Individual receipt for key `k`. Absent, pending with a proposed slot and upload identity, or complete with a position. |
+| `R[k]` | Logical receipt row for key `k`. Absent, pending with a proposed slot and upload identity, or complete with a position. |
 | `A[k]` | Completed key, payload digest and position reachable through `root`, if present. |
 | `G` | Saved collection plan and its ETag, if present. |
 
@@ -127,34 +127,43 @@ digest. There are three separate decisions.
    Only a still-retained, verified fragment can supply new evidence.
    A match authorizes completion. Only a different published winner
    authorizes moving the claim to a later slot. Both changes require
-   the pending receipt's ETag.
+   the exact pending row and its page's current ETag.
 3. **Preserve the result.** A writer with publication evidence can
    finish the receipt even after retirement. A retry lacking that
    evidence checks for a concurrent receipt change before reporting
    `IdempotencyExpired`. Expiry leaves the claim unresolved.
 
 **Why moving a claim is safe.** The previous slot already has a different
-published winner. No delayed request can displace it in `H`. The receipt
-ETag lets only one competing move or completion succeed.
+published winner. No delayed request can displace it in `H`. Two writers
+can read the same claim, but only one can replace the same page version.
+After a conflict the loser reloads the page. It can reapply its change
+only if the original row still matches, including the upload identities
+and member index. Unrelated row changes cannot authorize a move.
+
+A full page must be sealed before a new key can descend. A sealed page
+never admits a new row and its routing marker survives retirement.
+Together these rules keep a live claim on one path. The bounded models
+use logical rows. The [storage tests](../tests/s3/receipt_gc.rs) also
+exercise conflicts between different keys sharing a page.
 
 [Compaction](../src/writer/once/archive.rs) publishes a new immutable
-archive through a manifest ETag update before deleting individual
-receipts. Future generations preserve existing answers. Cleanup excludes
-reachable pages and publishes a fresh root before deleting candidates.
+archive through a manifest ETag update before removing the archived
+rows by conditional page update. Future generations preserve existing
+answers. Cleanup excludes reachable pages and publishes a fresh root
+before deleting candidates.
 An uncertain root update cannot authorize cleanup.
 
 ### Independently keyed batches
 
 For `append_keyed`, publishing a fragment makes all its records visible
-together. The [writer](../src/writer/once/batch.rs) updates receipts one
-key at a time or in parallel. Each conditional update can succeed or fail
-independently. A crash can leave a different subset of keys pending at
-each stage.
+together. The [writer](../src/writer/once/batch.rs) groups receipt updates
+by page. Each conditional PUT can cover multiple independent rows. A crash
+can leave a different subset of keys pending at each stage.
 
 | Stage | What a retry must respect |
 | --- | --- |
 | Claim | A pending member has an individual upload ID and a group upload ID with an index. A solo retry competes at the same slot. |
-| Correct indices | Removing already completed keys shifts later indices. Persist each correction before uploading. A retry holding a provisional index must still pass its receipt ETag check. |
+| Correct indices | Removing already completed keys shifts later indices. Persist each correction before uploading. A retry holding a provisional index must still match the original row under a page ETag check. |
 | Move | Verify that neither the group nor any individual member won the old slot. Each member must accept its new group identity and index. A failed update prevents the group upload. |
 | Complete | Resolve each key to its own record. A completed key can move into the archive while another key in the same fragment still needs publication evidence. |
 
@@ -239,7 +248,7 @@ Three more negative controls change only the batch model.
 | --- | --- | --- |
 | Individual upload IDs | A member wins alone and is published again after a group move. | `displaced_batch_never_moves_a_member_that_won_alone` |
 | Every member update succeeded | A group publishes with only one matching receipt. The other member retries at a new position. | `partial_move_with_a_free_slot_requires_individual_recovery` |
-| Receipt ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |
+| Exact claim and page ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |
 
 The batch model treats archival as a single transition and assumes
 conditional creation and manifest publication. It omits archive page
