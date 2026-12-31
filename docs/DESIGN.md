@@ -154,8 +154,11 @@ the manifest before removing them from claim pages. A pending row stays
 live unless its key is already archived. Conditional updates preserve
 neighboring rows, including claims added after the scan. A crash can
 leave published rows in both locations. A later compaction can retire
-them. Writers check the archive generation after claiming a key, so a
-delayed claim cannot supersede an archived answer. Only obsolete immutable
+them. A fresh manifest read before claiming lets the writer resolve
+archived keys before changing any pages. Batches with more than 16
+remaining candidates always take this read. Compaction can still race
+the claims, so writers check the archive generation again after claiming
+and retire redundant rows together by page. Only obsolete immutable
 archive objects use bulk deletion.
 
 The index starts as a copy-on-write B+ tree. With hashed keys, a single

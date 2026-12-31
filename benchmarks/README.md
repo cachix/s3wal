@@ -157,6 +157,27 @@ measuring the footprint, closing and reopening. The test checks every
 returned position and retries the first, middle and last keys independently
 after reopening.
 
+### Stale writer retries
+
+Run the [archived batch retry test](../tests/s3/costs.rs) on a fresh
+disk-backed bucket to reproduce the [retry measurements](results.md#stale-writer-retries).
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --nocapture --test-threads=1 --exact costs::archived_batch_retry_cost_scales_with_claim_pages \
+  costs::fresh_batch_manifest_requests
+```
+
+One client opens before a peer appends and compacts 128 synthetic
+one-byte records. Another opens after compaction. Both retry the same
+batch. The first workload uses decimal keys 0 through 127. The second
+takes the first 128 decimal keys whose SHA-256 digests start with six
+zero bits, placing all claims on one page. The timer covers only
+`append_keyed`. The counters cover logical claim page requests, including
+failed conditional PUTs, and their submitted body bytes. The comparison
+also counts manifest GETs and times new batches of 16 and 128 keys
+on separate empty logs. See the [paired results](results.md#checking-the-archive-before-claiming).
+
 ## Cold receipt lookups
 
 ```sh

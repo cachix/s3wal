@@ -46,6 +46,60 @@ Host load varied substantially between runs. The elapsed times in the
 CSV are observations from this machine and cannot establish a latency
 improvement.
 
+### Stale writer retries
+
+In the first comparison, a client opened before another writer archived
+a batch discovered the archive only after claiming the keys again.
+It originally removed one row at a time, repeatedly sending a stale page ETag,
+reloading the page and rewriting the remaining rows. Grouping archive
+hits by page lets the writer retire them together. A fully archived
+retry returns the positions from that lookup.
+
+| 128 keys | Claim PUTs before / after | Claim GETs before / after | PUT body bytes before / after | Median retry ms before / after |
+| --- | ---: | ---: | ---: | ---: |
+| 59 pages | 315 / 177 | 128 / 59 | 207,260 / 103,270 | 1,197.6 / 322.5 |
+| 1 page | 257 / 3 | 128 / 1 | 9,429,577 / 97,916 | 1,632.6 / 24.8 |
+
+The [five trials per version](receipt-stale-retry.csv) used the same
+[synthetic workload](README.md#stale-writer-retries) on disk-backed
+loopback RustFS 1.0.6 with two CPUs available to the server and test,
+an unoptimized build and no injected delay. The baseline was `5797e5c`
+with the measurement code added. Each trial used fresh prefixes. Counts
+include failed conditional operations and exclude archive and manifest
+requests. PUT bytes and elapsed time are medians. A client opened after
+compaction issued zero claim page requests in both versions. All retries
+returned the original positions. Timings depend on local load.
+
+#### Checking the archive before claiming
+
+The second comparison kept per-page cleanup in both builds. With more
+than 16 distinct keys left to claim, the new build reads the manifest
+before the first claim. If the archive changed, it resolves those keys
+against the new archive. This avoided every claim page request on the
+128-key retries. It costs one extra GET for new batches above that
+threshold on an active single writer.
+
+| Workload | Claim requests before / after | Manifest GETs before / after | Median ms before / after |
+| --- | ---: | ---: | ---: |
+| Stale retry, 59 pages | 236 / 0 | 1 / 1 | 578.05 / 4.58 |
+| Stale retry, 1 page | 4 / 0 | 1 / 1 | 44.85 / 4.40 |
+| Fresh retry, 59 pages | 0 / 0 | 0 / 0 | 2.70 / 2.91 |
+| Fresh retry, 1 page | 0 / 0 | 0 / 0 | 2.94 / 3.12 |
+| Append 16 new keys | Unmeasured | 1 / 1 | 161.71 / 154.73 |
+| Append 128 new keys | Unmeasured | 1 / 2 | 545.41 / 538.41 |
+
+The [five paired trials](receipt-precheck.csv) alternated build order
+on one disk-backed loopback RustFS 1.0.6 server with fresh prefixes.
+The [workload](README.md#stale-writer-retries) used the same synthetic
+records, two CPUs, unoptimized builds and no added delay. Archive reads
+are outside the request counts. The new append timings varied widely,
+so compare the request counts for those rows. Host load also changed
+between experiments. Compare timings within each table.
+
+Small active batches can still claim against a cached manifest.
+Compaction can also complete between the first read and a claim.
+The post-claim check and per-page cleanup handle both cases.
+
 ### Compaction after two large bursts
 
 The [end-to-end test](README.md#end-to-end-receipt-compaction) first

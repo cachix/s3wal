@@ -276,7 +276,8 @@ attempting to recreate that fragment.
 After a second of inactivity it reads a fresh manifest before claiming
 a key. Choose `MultiWriter` for independent writers sharing a log. This
 profile always refreshes the manifest before a claim, at the cost of one
-additional GET.
+additional GET. Whenever that read reveals a newer archive, the writer
+checks it before writing any claim for the key.
 
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
@@ -404,7 +405,11 @@ On an active, uncontended `Latency` writer, one batch key takes four PUTs
 and one conditional GET. For fresh independent keys touching `p` pages,
 the writer claims and completes each page once. Including the fragment
 and manifest, the total is `2p + 2` PUTs and one conditional manifest GET
-when pages are new or cached and no rollover is needed. Cold pages,
+when pages are new or cached and no rollover is needed. With more than
+16 distinct keys still to claim, the writer also reads the manifest
+before the first claim. This lets a stale writer [resolve archived keys
+without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
+`MultiWriter` and idle writers reuse their existing pre-claim read. Cold pages,
 conflicts, index corrections and overflow can add requests. A batch of
 2,048 independent keys touched 64 pages in the
 [local RustFS test](../benchmarks/results.md#shared-receipt-pages).
@@ -442,6 +447,9 @@ It scans up to 8,192 rows per group. A manifest ETag update publishes
 the changed archive before the compactor removes those rows from claim
 pages. The writer checks for a newer archive after creating a claim
 and before uploading. A delayed claim cannot reuse an archived key.
+When a batch finds archived keys at this check, the writer groups their
+removal by claim page and preserves pending neighbors. If cleanup is
+interrupted, a later compaction can finish it.
 
 Each primary page holds up to 128 rows. A full page seals on overflow
 and subsequent new keys use child pages. Empty pages remain in the
