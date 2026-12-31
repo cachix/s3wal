@@ -73,6 +73,830 @@ ran first. Concurrent host activity varied, so use the counts for the
 comparison. Each trial checked all 2,048 new positions and retried keys
 after reopening.
 
+## Shared pages under contention
+
+The [three-key workload](README.md#shared-pages-under-contention)
+completed **501 batches per version** inside the timed windows. Requests
+per distinct key fell from 14.47 to 13.42 (7.2%). Downloaded receipt
+bytes per batch fell from 2,584 to 1,747 (32.4%). The results support
+lower request and transfer costs. Throughput varied by writer count.
+
+| Writers | Batches before / after | Longest gap in ms before / after | HTTP per key before / after | Receipt bytes per batch before / after |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 160 / 170 | 3,813 / 3,677 | 12.85 / 11.99 | 1,753 / 1,236 |
+| 16 | 181 / 166 | 4,831 / 5,293 | 14.01 / 13.37 | 2,405 / 1,771 |
+| 32 | 160 / 165 | 9,568 / 8,982 | 16.23 / 14.67 | 3,412 / 2,140 |
+
+This first experiment combined two changes. The baseline checked a
+single predecessor every 2 ms plus the duration of a HEAD. The
+experimental writer kept the first wait and backed off on repeated
+successful HEADs. The [separate measurements below](#separating-conditional-reads-and-ticket-polling)
+led us to restore the fixed delay.
+
+Ticket HEADs fell from 3,700 to 2,725. Conditional GETs also let the
+writer reuse an unchanged claim page after checking its ETag. Of 2,615
+page GETs, 701 returned 304. Page PUTs returning 412 fell from 470 of
+3,228 to 417 of 3,192. These include create attempts on occupied pages.
+The experiment cannot isolate the throughput effect of each change.
+
+Both versions ran twice in the order before, after, after, before.
+Each trial started a fresh loopback RustFS 1.0.6 bucket on tmpfs and
+used a separate log for 8, 16 and 32 writers in sequence. Each group
+ran for 20 seconds with 5 ms of simulated round-trip latency. One
+shared key and two private keys per batch were followed by an individual
+retry. These were unoptimized builds on a heavily loaded host. Other
+processes consumed about 96% of the 16 logical CPUs during each trial,
+including setup and verification. Use these as stress observations.
+At 16 writers the updated version completed fewer batches in both pairs.
+
+The [trial totals](receipt-contention.csv) include opening and
+verification only in the outside CPU estimate. Request and byte ratios
+use pooled counts through the drain, with 612 acknowledged batches per
+version. The [per-writer results](receipt-contention-writers.csv)
+include both edges of the window in each longest gap. Every group
+passed replay, collection and retry checks. The disk-backed diagnostic
+was excluded from this table. Its initial 32-writer run reached the
+210-second watchdog during verification under heavy load. A separate
+32-writer run with the updated code passed verification but completed
+only two batches in 30 seconds. Draining the 32 outstanding batches
+took another 91.9 seconds. There were 207 rejected page PUTs in 575
+attempts. The disk runs show that writers can stall under heavy load.
+They do not establish a performance difference between versions.
+
+### Separating conditional reads and ticket polling
+
+We repeated the 16-writer measurement with all four combinations of
+the two changes. Conditional reads reduced downloaded receipt bytes
+per batch by **23.7%** across both polling schedules. Backoff reduced
+ticket HEADs per batch by 23.4% and total HTTP requests per key by 2.5%.
+The writers using backoff completed fewer batches in all eight
+within-round comparisons with the same read policy.
+
+| Page reads | HEAD delay | Timed batches | Worst gap in ms | HTTP per key | HEADs per batch | Receipt bytes per batch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full | Fixed | 404 | 4,808 | 13.77 | 5.79 | 2,418 |
+| Conditional | Fixed | 427 | 5,875 | 13.53 | 5.73 | 1,853 |
+| Full | Backoff | 370 | 5,615 | 13.18 | 4.35 | 2,384 |
+| Conditional | Backoff | 322 | 7,716 | 13.46 | 4.47 | 1,804 |
+
+The [16 trials](receipt-factors.csv) used the same three-key workload,
+20-second windows and 5 ms simulated RTT as above. Each started a new
+RustFS 1.0.6 bucket on tmpfs. The four builds used the same test harness
+and original two-second ticket expiry. The fixed delay was 2 ms.
+Backoff doubled the wait after each positive HEAD up to twice the
+estimated latency or 32 ms, whichever was smaller.
+
+In CSV order the four rounds were `base reads both poll`,
+`poll both reads base`, `reads poll base both` and `both base poll reads`.
+Each build occupied every position once. All runs passed the audits
+without caller retries. Ratios pool counts through drain. The host was
+busy throughout, with estimated outside CPU usage of 93.4% to 97.5%.
+Even small differences in CPU availability can affect these timings.
+
+We also ran [eight concurrent pairs](receipt-polling.csv). Two test
+processes started together against one fresh loopback RustFS server
+on tmpfs per pair. They opened independent logs and timed their own
+20-second windows. Both used conditional GETs. Process launch order
+was balanced at each writer count. Each side ran the stated number
+of writers, so the 32-writer comparison had 64 writers in total.
+Both competed with other jobs using 90.3% to 94.0% of CPU capacity.
+
+| Writers per log | Pairs | Timed batches fixed / backoff | Worst gap in ms fixed / backoff | HTTP per key fixed / backoff |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 2 | 222 / 215 | 2,224 / 2,108 | 12.56 / 11.66 |
+| 16 | 4 | 416 / 393 | 4,838 / 5,506 | 13.81 / 13.12 |
+| 32 | 2 | 197 / 186 | 7,703 / 8,181 | 15.55 / 15.13 |
+
+Fixed polling completed more batches in every pair. At 16 writers
+the difference was 5.9% more batches and 5.3% more requests per key
+with fixed polling. All runs passed verification without caller
+retries. We kept conditional reads and restored a fixed 2 ms wait
+for the immediate successor. Writers farther back still use the
+queue depth and estimated turn time to space out LIST requests.
+The host remained busy throughout. The effect on an idle host remains
+unmeasured.
+
+## Ticket expiry
+
+With one deliberately abandoned ticket, the original writers sent
+**29 and 28 delete requests** for that ticket. Giving the immediate
+successor priority reduced this to **one request in each run**. Real
+disk stalls persisted without the injected fault.
+
+The [disk runs](ticket-expiry.csv) used fresh loopback RustFS
+1.0.6 buckets and 32 independent writers. Each HTTP attempt had 5 ms
+of added RTT. The [fault test](../docs/testing.md#soak-independent-writers)
+ran for 10 seconds and delayed each delete of one planted ticket by
+500 ms. Ordinary runs had no planted ticket and lasted 30 seconds.
+In the first eight runs we repeated each pair in reverse order. Both
+builds used conditional page reads and HEAD backoff. The CSV calls the
+original rule `traced` and the revised rule `priority`.
+
+| Workload | Expiry rule | Timed batches | Expiry attempts | Queue budget exhausted | Drain in seconds | HTTP per key |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Abandoned ticket | Original | 0, 9 | 86, 54 | 1, 0 | 129.9, 48.4 | 70.53 |
+| Abandoned ticket | Successor first | 7, 5 | 12, 28 | 2, 0 | 74.8, 40.9 | 38.02 |
+| Ordinary | Original | 16, 21 | 46, 49 | 0, 0 | 54.0, 59.0 | 39.35 |
+| Ordinary | Successor first | 11, 12 | 46, 7 | 2, 0 | 49.3, 41.9 | 44.20 |
+
+Pairs show the first and second runs. Expiry attempts cover all
+tickets. HTTP per key pools both runs through drain. The original
+rule let every waiter remove a head observed for two seconds, including
+time spent on the confirming LIST. The new rule uses the start of
+that LIST. The immediate successor waits two seconds and other writers
+wait four. If the successor is also gone, the next writer can still
+clear both tickets. The longer fallback can delay recovery.
+
+In ordinary traffic the writers spent 93% and 89% of combined batch
+time in admission under the original and revised rules respectively.
+The slowest HTTP attempts took 3.6 to 6.5 seconds before counting
+the added latency. Both versions left some writers without a completion
+inside every 30-second window. With priority, fewer batches finished
+inside the window in both pairs, and the drain was shorter. Including
+drain, the two rates were 0.584 and 0.575 batches per second.
+
+The longest fault run also shows a different failure mode. Writers
+spent only 24% of batch time in admission, retried 13 batches at the
+caller and saw 727 rejected page updates after excluding 52 rejected
+creates. Reducing duplicate cleanup alone cannot prevent conflicts
+between writers that outlive their tickets.
+
+The last two rows (`fixed`) check the combined writer with successor
+priority, conditional reads and fixed HEAD polling. Every writer made
+progress in the ordinary run, with 41 batches in 30 seconds, no ticket
+expirations and 26.3 seconds to drain. The worst gap was 23.5 seconds,
+above the 10-second target. The fault run sent one delete for the
+planted ticket and drained in 17.4 seconds. The slowest HTTP attempts
+in these runs were 2.2 and 2.5 seconds. The changed conditions prevent
+attributing the shorter drains to the polling change.
+
+These are stress measurements with unoptimized builds. Other processes
+used an estimated 94.7% to 97.6% of CPU capacity across the disk runs.
+In these CSV files `outside_cpu_pct` covers the full trial including
+setup and audit.
+`io_some_pct` is the percentage of that time when at least one task
+on the host was waiting for I/O, from Linux pressure counters. The
+runs do not isolate device latency from client and server scheduling.
+Every run passed replay, collection and receipt verification.
+
+## Stalled ticket reads
+
+When we delayed one ticket HEAD by eight seconds on tmpfs, the longest
+admission wait across 32 writers fell from **8.06 to 5.05 seconds**.
+Both original runs waited out the delay. Both revised runs cancelled
+it and rechecked the queue without trying to remove a ticket.
+
+The [experiment](README.md#shared-pages-under-contention) used the same
+unoptimized test harness and a fresh loopback RustFS 1.0.6 bucket for
+each [trial](admission-deadline.csv). Writers sent synthetic three-key
+batches for 25 seconds with 5 ms of added RTT per HTTP attempt. The
+fault runs stalled the first admission HEAD across all writers before
+dispatch. We reversed the order for the second pair of each workload
+and ran one additional pair with a stalled read on disk.
+
+| Workload | HEAD deadline | Longest admission in ms | Longest gap in ms | Timed batches | Expiry attempts |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Stalled read on tmpfs | Before dispatch only | 8,064 / 8,055 | 8,402 / 8,359 | 293 / 305 | 1 / 1 |
+| Stalled read on tmpfs | Also in flight | 4,895 / 5,045 | 5,215 / 5,209 | 308 / 303 | 0 / 0 |
+| Ordinary disk | Before dispatch only | 6,151 / 8,563 | 6,885 / 9,566 | 180 / 118 | 0 / 1 |
+| Ordinary disk | Also in flight | 8,589 / 6,598 | 9,564 / 7,941 | 111 / 156 | 0 / 0 |
+| Stalled read on disk | Before dispatch only | 11,391 | 12,128 | 72 | 1 |
+| Stalled read on disk | Also in flight | 13,235 | 14,323 | 69 | 0 |
+
+Slashes separate runs in trial order. Gaps count only the timed
+window. Admission includes queueing behind other writers and covers the
+drain. The two-second deadline starts when a LIST first returns the
+predecessor. It bounds HEAD polling of that ticket. Other tickets and
+the confirming LIST can still extend the wait.
+
+Ordinary disk traffic showed no consistent improvement. The revised
+writer completed 267 timed batches versus 298 for the original. It
+finished fewer batches in the first pair and more in the second.
+Both builds ran on CPUs 0 through 3 with the server, covering two
+physical cores. Estimated outside CPU use during the ordinary trials
+was 6.7% to 7.9% for the original and 15.9% to 17.5% for the revised
+writer. It ranged from 11.7% to 16.3% on tmpfs.
+
+In the additional disk pair, the revised writer cancelled the delay
+but the longest admission wait grew by 1.84 seconds. Both runs missed
+the 10-second gap target. Outside CPU use was 39.7% and 24.2% respectively.
+These trials cannot establish a throughput gain or isolate the cost of
+the timer. All ten runs passed replay, collection and receipt checks
+without caller retries.
+
+## Writer request timings
+
+**Ticket deletion overlapped 58% to 71% of the longest admission
+waits** in four ordinary disk runs with the revised writer and default
+client. Ticket HEADs overlapped 56% to 63%, receipt page updates
+15% to 27%, ticket LISTs 9% to 25% and ticket creation 2% to 8%.
+The waiting task's own completed requests covered at most 4.8% of its
+longest wait. Most of the observed HTTP activity came from other tasks.
+
+The [request profile](README.md#writer-request-timings) measures each
+HTTP attempt from dispatch to response headers or a transport error.
+It excludes injected delays and body reads. Each
+[trial](writer-trials.csv) used 32 independent writers, a fresh local
+RustFS 1.0.6 bucket, synthetic three-key batches, a 25-second window
+and 5 ms of added RTT. The unoptimized client and the RustFS release
+build shared CPUs 0 through 3. We measured outside CPU and host I/O
+pressure through setup, drain and verification.
+
+The [operation rows](writer-operations.csv) cover the writers through
+drain. For each trial, `wait_us` gives the time during the longest
+admission wait when at least one request of that kind was in flight.
+`own_us` covers the waiting task's requests alone. An overlapping
+request can belong to a peer that is making progress. These intervals
+can overlap across operation types and do not establish causality.
+
+For ordinary disk traffic we ran the original writer, the revised
+writer and the revised writer with single-key DELETE, then repeated
+them in reverse order. Both writers use the same test harness. Only
+the revised writer applies the two-second deadline to a pending HEAD.
+The delete control changes the S3 client for the whole run. During
+the measured interval every delete targeted an admission ticket.
+We ran the same sequence again when CPU demand fell.
+
+Slashes separate the two runs in trial order. The four operation
+columns give p95 in milliseconds. Timed batches count acknowledgements
+in each 25-second window. Batches/s pools both runs through drain.
+
+| Disk trials | Writer | Delete API | Timed batches | Batches/s | Ticket PUT | Ticket delete | Page update | Ticket LIST |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| normal1 / 6 | Original | DeleteObjects | 24 / 29 | 1.20 | 208.9 / 92.7 | 1,555.3 / 961.8 | 258.4 / 1,650.3 | 53.1 / 29.3 |
+| normal2 / 5 | Revised | DeleteObjects | 46 / 24 | 1.41 | 1,267.5 / 324.7 | 787.4 / 1,530.5 | 79.3 / 272.0 | 22.9 / 38.4 |
+| normal3 / 4 | Revised | DELETE | 34 / 19 | 1.26 | 1,558.0 / 177.1 | 1,584.3 / 2,486.8 | 176.6 / 180.0 | 26.3 / 26.8 |
+| repeat1 / 6 | Original | DeleteObjects | 133 / 81 | 4.02 | 40.9 / 84.0 | 306.3 / 309.5 | 43.3 / 93.8 | 5.3 / 3.6 |
+| repeat2 / 5 | Revised | DeleteObjects | 78 / 99 | 3.46 | 83.2 / 75.5 | 396.3 / 336.2 | 96.5 / 94.8 | 3.7 / 4.3 |
+| repeat3 / 4 | Revised | DELETE | 94 / 61 | 3.01 | 74.8 / 120.3 | 297.2 / 453.6 | 108.1 / 110.5 | 4.6 / 4.9 |
+
+With the revised writer, DeleteObjects delivered more batches per
+second through drain in both series. Single-key DELETE still overlapped
+58% to 74% of the longest waits. We kept the default client settings.
+With DeleteObjects the revised writer finished more batches per
+second in the first series and fewer in the repeat.
+
+Outside CPU use ranged from 72.0% to 85.2% in the first series and
+3.6% to 14.9% in the repeat. During the repeat at least one task on
+the host was waiting for I/O 44.4% to 59.3% of the time. This limits
+what we can attribute to the writer or to RustFS alone.
+
+We also repeated the eight-second HEAD stall using DeleteObjects.
+The table gives the original writer first in each pair. The trial
+numbers in the CSV preserve execution order.
+
+| Trials | Storage | Longest admission in s | Ticket delete p95 in ms | Outside CPU |
+| --- | --- | ---: | ---: | ---: |
+| memory1 / 2 | tmpfs | 11.48 / 9.30 | 72.8 / 48.6 | 85.5% / 86.0% |
+| stalled2 / 1 | Disk | 11.49 / 22.72 | 393.1 / 904.9 | 17.6% / 59.3% |
+| read1 / 2 | Disk | 13.82 / 8.48 | 394.3 / 127.8 | 4.4% / 5.4% |
+| ram2 / 1 | tmpfs | 8.04 / 4.86 | 4.5 / 3.9 | 5.0% / 3.6% |
+
+The revised writer cancelled the injected stall in every pair. On
+disk the maximum admission wait went up in one pair and down in the
+other. Ticket delete p95 moved in the same direction both times.
+All 20 trials passed replay, collection and receipt checks without
+caller retries. Of 115,450 HTTP attempts, 32 were cancelled before
+the transport returned. Those attempts have no duration sample.
+
+## Ticket deletion on RustFS
+
+The slowest sync in both disk trials was the first `fsync` of the
+transaction directory, just after RustFS published its commit marker.
+Summed over all tickets it took 3.66 s with DeleteObjects and 2.99 s
+with DELETE. The same step took under 1.4 ms **in total** in each
+tmpfs run.
+
+The [four traces](ticket-sync.csv) used fresh local RustFS 1.0.6
+buckets on Linux, the unoptimized client, CPUs 0 through 3 and
+eight independent writers. Each ran synthetic three-key batches for
+eight seconds plus drain with 5 ms of added RTT. The timings are
+experimental. There is no recorded arrival schedule. The launcher
+[traced syncs, renames and unlinks](README.md#ticket-deletion-on-rustfs)
+across RustFS threads. Tracing adds overhead. Outside CPU use varied
+from 16.6% to 65.5% and host I/O pressure from 37.4% to 45.2%.
+
+| Storage | API | Tickets | Delete attempts | Sum of HTTP times | Sum of all syncs | First directory sync p50 / max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Btrfs | DeleteObjects | 16 | 17 | 6.856 s | 4.779 s | 43.4 / 1,227.6 ms |
+| tmpfs | DELETE | 58 | 58 | 0.925 s | 0.015 s | 0.017 / 0.075 ms |
+| tmpfs | DeleteObjects | 78 | 78 | 1.091 s | 0.011 s | 0.015 / 0.041 ms |
+| Btrfs | DELETE | 19 | 20 | 4.386 s | 3.867 s | 46.3 / 1,689.5 ms |
+
+The analyzer verified seven syncs per deleted ticket across 171
+transactions. Both APIs synced the prepared journal, staging directory
+and object directory. DeleteObjects also synced the backup before
+the journal. DELETE synced the object directory a second time after
+removing metadata. In every case RustFS moved or unlinked `xl.meta`
+before publishing the marker. Both APIs synced the marker, published it and
+synced the transaction directory twice, once on each side of removing
+the prepared journal.
+
+Each disk run recorded one expired head. An owner and a waiter can try
+to remove the same ticket. The trace counts one transaction per ticket
+and includes both attempts in HTTP time. The first transaction directory
+sync accounted for 53% and 68% of summed HTTP time on disk, under 0.2%
+on tmpfs. The sums can include concurrent work. They do not measure
+how long a successor was blocked or when the ticket became invisible.
+
+## Releasing a writer ticket
+
+**Keep the current handoff for now.** The current writer had the best
+throughput and request cost on disk under heavy CPU load. In the
+[repeat under lighter CPU load](#ticket-handoff-under-lighter-cpu-load)
+the release marker delivered 10.5% more batches per second than the
+current writer. It also cost more requests per key, had a longer worst
+gap and left a cleanup problem after a crash. A [follow-up
+experiment](#recovering-and-batching-ticket-releases) tests recovery
+and deferred deletion without changing the library.
+
+The current writer starts ticket deletion alongside receipt completion
+once the manifest is durable. We tested two changes to this handoff.
+Both retained the conditional fragment create, manifest update and
+receipt checks. Admission tickets only regulate contention.
+
+- **Background delete** lets an append return once its receipt is
+  complete. The writer waits for the task before taking another ticket
+  or finishing a flush, shutdown or close. At most one delete is pending
+  per writer.
+- **Release marker** also conditionally replaces the empty ticket with
+  one byte using its creation ETag before starting the background delete.
+  Waiters skip nonempty tickets in LIST and check the queue again when
+  HEAD sees a released ticket. If the update fails, deletion and expiry
+  still work.
+
+We tested each writer twice per condition, reversing the order on the
+second pass. Each trial used eight independent clients on CPUs 0 through
+3 with a fresh RustFS 1.0.6 bucket. Writers submitted synthetic three-key
+batches as fast as they could, retried one member after each successful
+batch and stopped submitting at a common deadline. We added 5 ms of RTT
+and profiled HTTP attempts without syscall tracing. These are synthetic
+timings. The tmpfs trials ran for 10 seconds and the disk trials for
+15 seconds before drain.
+
+The [slow delete control](README.md#ticket-deletion-on-rustfs) adds
+200 ms before dispatching each DeleteObjects request on tmpfs. This
+keeps the previous ticket visible throughout the delay unless the
+writer has already marked it released. It isolates slow removal from
+other storage operations. A real filesystem sync can also slow down
+PUTs and may finish after waiters have seen a ticket disappear.
+
+Slashes separate the two timed windows for each writer in run order.
+The rates include batches finished during drain and divide by the
+combined elapsed time through writer close. HTTP attempts per unique
+key include polling and retries through drain. The slow delete control
+excludes its artificial sleep from HTTP latency samples.
+
+| Storage | Writer | Timed batches | Batches/s | HTTP/key |
+| --- | --- | ---: | ---: | ---: |
+| tmpfs, delayed deletes | Current | 32 / 28 | 3.04 | 17.12 |
+| tmpfs, delayed deletes | Background delete | 27 / 33 | 2.96 | 17.12 |
+| tmpfs, delayed deletes | Release marker | 53 / 65 | 5.87 | 12.89 |
+| tmpfs | Current | 61 / 63 | 6.29 | 12.66 |
+| tmpfs | Background delete | 63 / 67 | 6.57 | 12.54 |
+| tmpfs | Release marker | 60 / 57 | 5.95 | 13.11 |
+| Btrfs | Current | 10 / 11 | 0.73 | 38.43 |
+| Btrfs | Background delete | 8 / 7 | 0.49 | 54.71 |
+| Btrfs | Release marker | 8 / 8 | 0.54 | 49.76 |
+
+With delayed deletes, marking the ticket reduced polling enough to
+offset the extra PUT. A background delete alone can acknowledge a
+batch sooner but leaves its immediate successor waiting for the
+original ticket. With ordinary tmpfs traffic, marking the ticket
+added both time and requests per key in this sample.
+
+On disk, the current writer drained in 10.0 and 10.9 seconds,
+background deletion in 18.0 and 14.9 seconds, and marking in 18.0
+and 11.0 seconds. With background deletion, two writers in the first
+run and one in the second finished no batches inside the window.
+Both other designs completed at least one per writer in both runs.
+Ticket delete p95 ranged from 2.7 to 5.0 seconds on disk. A request
+can outlast the two-second expiry threshold. Several waiters may
+then attempt to clear the head.
+
+All [18 trials](ticket-handoff.csv) passed the empty queue check,
+replay, garbage collection and receipt audit without caller retries.
+The CSV uses `sync`, `direct` and `signal` for current, background
+delete and release marker respectively. Outside CPU use ranged from
+81.1% to 90.4% and host I/O pressure from 27.0% to 39.2%. Every
+trial exceeded the [comparison tool](compare.py)'s 10% outside CPU
+limit for a quiet run. Treat these rates as observations under load.
+
+In separate RustFS checks we paused both prototypes before sending
+the delete. The append returned and a flush waited, even after two
+earlier flushes were cancelled. The ticket was still empty for
+background deletion and one byte for the marker. Both recovered an
+abandoned empty ticket. A crash between publishing a marker and
+deleting it would leave an object that waiters skip and never expire.
+Enough such objects could hide live tickets behind the 128-entry
+listing limit. Shipping that design would require a cleanup rule.
+
+### Ticket handoff under lighter CPU load
+
+We reused the three unoptimized test binaries on the same local
+Btrfs volume with RustFS 1.0.6. Each [trial](ticket-handoff-repeat.csv)
+used a fresh bucket, eight independent writers and a 15-second
+window. The synthetic batches and 5 ms added RTT were unchanged.
+We used the default DeleteObjects API without injected delete delays
+or syscall tracing. The [reproduction instructions](README.md#ticket-deletion-on-rustfs)
+give the command for the current writer.
+
+The first six trials repeat the original disk order. We then ran the
+four remaining permutations. Each writer design appears twice in each
+position across the six groups of three. Timed batches count only
+acknowledgements inside the window. Batches/s pools all batches and
+elapsed time through drain. The range gives the lowest and highest
+individual rate. The longest gap includes both edges of the window
+and covers every writer in all six trials of that design.
+
+| Writer | Timed batches | Batches/s | Range in batches/s | HTTP/key | Longest gap in ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Current | 876 | 9.69 | 8.09 to 11.25 | 13.17 | 1,628 |
+| Background delete | 835 | 9.18 | 6.34 to 11.87 | 13.49 | 2,791 |
+| Release marker | 969 | 10.70 | 5.74 to 12.50 | 13.44 | 2,608 |
+
+The marker led the first four groups. The current writer led the last
+two. In the last group the marker fell to 5.74 batches/s against 8.62
+for the current writer. Background deletion alone never led a group.
+The marker reduced ticket HEADs and LISTs from 5.76 to 5.58 per unique
+key, but ticket PUTs rose from 0.45 to 0.93. Overall it used 2.1% more
+HTTP attempts per key.
+
+All 18 trials passed the empty queue check, replay, garbage collection
+and receipt audit. Across 2,818 batches through drain there were no
+caller retries, expired tickets or admission timeouts. Every writer
+completed at least 10 batches in each timed window.
+
+The `before_` fields cover three seconds immediately before each launch.
+CPUs 0 to 3 were 0.2% to 6.1% busy in those samples. During the runs
+estimated outside CPU use peaked at 5.9%, below the comparison tool's
+10% threshold. Host I/O pressure still ranged from 36.2% to 71.2%
+and ticket delete p95 from 25 to 262 ms. These short runs cannot
+isolate the effect of CPU load from changes in storage latency.
+
+The CSV includes elapsed time from launcher start through verification,
+busy CPU seconds across CPUs 0 to 3 (`pair_cpu_s`) and CPU seconds used
+by the child processes. The outside CPU estimate floors the difference
+at zero before dividing by available CPU time. The two counters can
+disagree slightly, so zero does not establish an idle host.
+
+### Recovering and batching ticket releases
+
+**The next writer can proceed without a delete request for every
+ticket.** Batching used 35 delete requests for 535 tickets. Keep
+the current default while testing whether this helps over longer
+runs. Four trials exceeded the outside CPU limit.
+
+We tested this with a [store adapter](../tests/s3/continuous/soak/markers.rs)
+used only by the keyed writer soak. The default writer still deletes
+its own ticket alongside receipt completion. All four policies use
+the same fragment, receipt and manifest checks.
+
+The three experimental policies conditionally write a one-byte
+marker to the unique ticket name. HEAD treats a marked predecessor
+as gone, which still triggers a final LIST. LIST filters markers
+**before** applying the 128-entry limit. An unfiltered sweep on
+restart and after all writers close removes released tickets in
+groups of up to 128. It leaves empty tickets for ordinary expiry
+and skips unrelated paths.
+
+- **Marker** starts one background delete on each release.
+- **Batch of 16** takes earlier markers from the last queue listing.
+  Complete groups may already have a delete in flight. The writer
+  skips those groups and adopts the trailing partial group. When
+  adding its own marker completes a group, it starts one bulk delete.
+  The sweep handles leftovers, including interrupted groups.
+- **Drain only** leaves all markers for the final sweep. This tests
+  the cost of removing normal deletes from the timed append loop.
+  The number of objects to list grows until the sweep runs.
+
+In the [process crash test](../docs/testing.md#ticket-release-experiments),
+the child exited after RustFS accepted the marker PUT and before the
+writer scheduled cleanup. A fresh client collected one marker and
+found none on a second pass. Retrying the keys returned offsets 1,
+2 and 3. Replay contained each record exactly once. A separate in-memory
+test placed 159 markers ahead of a live ticket and verified the
+waiter still saw that predecessor.
+
+The [disk comparison](README.md#ticket-cleanup-comparison) used one
+unoptimized binary, RustFS 1.0.6 on Btrfs, eight independent writers,
+synthetic three-key batches and 5 ms of added RTT. Each of the
+[16 trials](ticket-recovery.csv) used a fresh bucket on CPUs 0 to 3
+at nice level 10. Each policy ran once in each position across four
+groups. Writers submitted for 15 seconds. Rates and HTTP counts
+include drain, outstanding cleanup and the final sweep. The startup
+sweep on a fresh prefix ran before timing.
+
+The table counts delete HTTP attempts and markers removed by the
+last sweep. The batch rate pools all completed batches through drain.
+Drain time is the median across the four runs. The longest gap is
+the largest interval without an acknowledgement for any writer in
+any timed window, including both edges.
+
+| Policy | Tickets | Deletes | Markers swept | Batches/s | HTTP/key | Median drain in s | Longest gap in ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 474 | 474 | 0 | 7.53 | 14.02 | 1.03 | 2,109 |
+| Marker | 543 | 543 | 0 | 8.57 | 13.88 | 1.01 | 1,675 |
+| Batch of 16 | 535 | 35 | 23 | 8.47 | 13.39 | 1.00 | 1,867 |
+| Drain only | 604 | 8 | 604 | 8.37 | 12.41 | 3.53 | 1,590 |
+
+Batching cut delete requests per ticket by 93.5% relative to the
+current writer. Including ticket PUTs and deletes, it used 2.07
+requests per ticket against 2.00 for the current writer and 3.00 for
+immediate marker cleanup. Fewer HEADs and LISTs helped bring total
+HTTP attempts per unique key down from 14.02 to 13.39 in these runs.
+The drain-only control used the fewest requests per key but took
+over three times as long to drain as the current writer.
+
+All 2,191 batches passed replay, garbage collection and receipt
+checks. The raw queue was empty after every trial. No writer retried
+a batch, expired a ticket or exhausted its wait budget. Estimated
+outside CPU use ranged from 0.4% to 14.2% and host I/O pressure from
+25.5% to 42.0%. The [comparison tool](compare.py) treats any trial
+over 10% outside CPU as inconclusive. The observed rates do not
+establish a throughput winner.
+
+Batching changes when objects are deleted and how many requests
+carry the deletes. Each ticket still needs a create and eventual
+removal. Marking adds a conditional PUT per ticket. Deferring all
+normal deletes to drain removes those requests from the append loop,
+but a continuously running writer would accumulate markers and
+repeatedly list them. The 16-ticket batch limit applies to individual
+background deletes. A crash can leave a larger backlog.
+
+Reusing a fixed key per writer would also change queue semantics.
+The current timestamp and UUID in each name establish the order for
+that turn. Reusing the name preserves an old rank, and a delayed
+delete for one turn could remove its successor. A reusable slot
+would need a fresh ordering value and a way to fence cleanup by
+generation.
+
+### Releasing tickets through the manifest
+
+**The manifest experiment saved one PUT per ticket compared with
+the marker.** All 317 admissions used a single ticket PUT each. The
+[soak experiment](../docs/testing.md#ticket-release-experiments)
+adds the owner's unique ticket ID to S3 user metadata on the existing
+request. The manifest body and the production writer are unchanged.
+The owner still deletes its ticket in the background. The immediate
+successor checks the manifest with HEAD because a queue LIST does
+not return user metadata. A match lets it ignore that one ticket in
+the final LIST. It must still yield to any other predecessor.
+
+A failed conditional write published no release ID. In a
+separate crash test the child exited immediately after RustFS accepted
+the update. The parent collected the empty ticket once, retried all
+three keys at their original offsets and replayed each record once.
+A newer manifest can erase the hint before another writer sees it.
+The tests verify that a fresh client then leaves the empty ticket
+alone, while a client that already observed the release still checks
+for late arrivals. In a separate four-second soak with
+`S3WAL_SOAK_STALE_DELETE_MS=0`, a waiter expired one planted empty
+ticket without a matching hint. All 41 batches passed verification.
+
+The [nine disk trials](ticket-manifest.csv) rotated the three modes
+through each position, using the [same test binary](README.md#ticket-cleanup-comparison)
+and a fresh local RustFS 1.0.6 bucket on Btrfs each time. Eight writers
+submitted synthetic three-key batches with one shared key per round,
+immediately starting the next round after retrying a member. The
+15-second submission window and 5 ms added RTT are test assumptions.
+The [recorded WAL tail](#latency-on-the-recorded-tail) has no arrival
+times. Rates pool batches and elapsed time through drain. HTTP counts
+include outstanding deletes and the final sweep.
+
+| Mode | Tickets | Ticket PUTs | Ticket HEADs | Manifest HEADs | Batches/s | HTTP/key | Median drain in ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 248 | 248 | 3,089 | 0 | 5.02 | 16.69 | 1,861 |
+| Marker | 293 | 586 | 3,059 | 0 | 6.17 | 15.84 | 1,095 |
+| Manifest | 317 | 317 | 1,064 | 1,373 | 6.59 | 13.99 | 1,276 |
+
+Each mode issued one delete per ticket. The manifest mode issued
+326 manifest PUTs for 322 batches, including four precondition
+failures. The 317 successful updates carrying release IDs were
+part of those writes.
+
+Of 1,370 manifest probes, 306 matched the predecessor (22.3%).
+The remaining 1,064 checks each issued a second HEAD on the ticket.
+The three closing sweeps account for the other three manifest HEADs.
+An exact match avoids checking the ticket, so the counts cannot
+establish how often the match beat physical deletion.
+
+All 872 batches passed replay, garbage collection and receipt checks.
+Every queue drained without ticket expiry, admission timeout or
+caller retry. Seven trials exceeded the [comparison tool's](compare.py)
+10% outside CPU threshold, including all three manifest runs. Host I/O
+pressure ranged from 26.4% to 38.4%. **Keep the current writer.**
+The PUT saving is measurable, but these runs cannot establish a
+speedup. The [next comparison](#isolating-the-manifest-hint) holds
+background deletion and the polling interval constant.
+
+### Isolating the manifest hint
+
+**Paced hints improved throughput over background deletion alone in
+all three groups.** Pooled throughput rose 21.2% and HTTP requests per
+unique key fell 11.4%. Compared with checking the ticket after every
+miss, pacing cut total HEADs per ticket by 14.0%.
+
+The [polling experiment](README.md#ticket-cleanup-comparison) keeps
+one background delete per ticket in all three modes. Each writer
+waits for its previous delete before creating another ticket and
+again at shutdown. Only the test clients change.
+
+| Mode | What the immediate successor does while waiting |
+| --- | --- |
+| Background | Check the physical ticket every poll. |
+| Manifest | Check the manifest. Immediately check the ticket on each miss. |
+| Paced | Check the manifest for up to three polls, then check the ticket on the fourth. |
+
+**Background and paced** use the same 2 ms pause between HEADs. This
+comparison isolates the effect of using the hint with background
+deletion already enabled. **Manifest and paced** both publish the same
+hint. Comparing them shows how spreading the checks across polls affects
+request volume. Pacing trades fewer ticket checks for potentially later
+detection of a delete when a newer manifest has replaced the hint.
+An error reading the manifest still triggers an immediate ticket check.
+
+The [nine runs](ticket-probes.csv) used fresh local RustFS 1.0.6
+buckets on Btrfs, one unoptimized binary, nice level 10 and CPUs 0 to 3.
+Each mode ran once in each position across three groups. Eight writers
+submitted synthetic three-key batches for 15 seconds with 5 ms of added
+RTT. These timings are assumptions. Rates pool batches and elapsed time
+through drain, including the final sweep. HEADs per ticket include both
+ticket and manifest requests, including one closing manifest HEAD per
+run in the two hint modes.
+
+| Mode | Tickets | Ticket HEADs | Manifest HEADs | HEADs/ticket | Batches/s | HTTP/key | Longest gap in ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Background | 513 | 3,218 | 0 | 6.27 | 11.04 | 12.89 | 1,888 |
+| Manifest | 602 | 1,000 | 1,586 | 4.30 | 13.02 | 11.74 | 1,301 |
+| Paced | 615 | 330 | 1,941 | 3.69 | 13.38 | 11.42 | 1,406 |
+
+The paced successor found 593 matches in 1,938 manifest checks.
+The first queue LIST after a match still contained the released
+ticket in **443 of 593 cases (74.7%)**. These observations show that
+the hint was available before deletion. The other tickets could have
+disappeared before the match or between the match and LIST. A match
+does not guarantee immediate admission if another predecessor appears.
+
+The 1,345 misses led to 330 physical ticket HEADs. A match partway
+through a group of three ends the group early. Physical ticket HEADs
+per ticket fell 67.7% relative to immediate fallback. More manifest
+HEADs offset some of that saving.
+
+All 1,750 batches passed replay, garbage collection and receipt checks.
+Every queue drained without ticket expiry, admission timeout or
+caller retry. Estimated outside CPU use peaked at 0.3%. Host I/O
+pressure varied from 47.1% to 69.4%. Pacing beat immediate fallback
+on throughput in two groups and trailed it in one. The pooled 2.7%
+difference is too small to pick a throughput winner from these
+short runs. The [longer runs at higher RTT](#ticket-polling-at-30-ms)
+test how much of the request saving carries over.
+
+A separate four-second run planted an abandoned ticket with no
+release hint. The original deadline cancelled a pending manifest HEAD.
+The writer expired the ticket once and all 54 batches passed verification.
+
+### Ticket polling at 30 ms
+
+**Immediate fallback had the highest throughput on both passes.
+Pacing used the fewest requests per key.** The two policies traded
+places on throughput compared with the pooled [5 ms runs](#isolating-the-manifest-hint).
+
+The [longer comparison](README.md#ticket-cleanup-comparison) used
+eight independent writers for 60 seconds per run with 30 ms of
+added RTT. Both the delay and the submission window are synthetic.
+Each writer immediately retried one member of its three-key batch
+before submitting the next batch. Each of the [six runs](ticket-rtt.csv)
+used a fresh local RustFS 1.0.6 bucket on Btrfs, the same unoptimized
+test binary, CPUs 0 to 3 and nice level 10.
+
+The first pass tested background deletion, immediate fallback and
+paced fallback, in that order. The second pass reversed the order.
+All three modes use background deletion. Only the two fallback
+modes attach a ticket ID to manifest updates. The immediate policy
+checks the ticket after each missed hint. The paced policy checks
+it after three misses, with a 2 ms pause between HEADs. In both
+cases a read error triggers an immediate ticket check.
+
+Rates pool batches and elapsed time through drain. HTTP totals
+include pending deletes and the final sweep. HEADs per ticket
+count both manifest and ticket requests. The longest gap includes
+both edges of the submission window for every writer.
+
+| Mode | Batches | HEADs/ticket | Batches/s | HTTP/key | Longest gap in ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Background | 347 | 6.91 | 2.78 | 12.98 | 4,731 |
+| Immediate fallback | 415 | 5.10 | 3.28 | 11.89 | 4,845 |
+| Paced fallback | 377 | 4.27 | 2.98 | 11.68 | 4,948 |
+
+Immediate fallback checked the physical ticket on all 835 misses.
+Pacing checked it 247 times for 981 misses. Pacing reduced combined
+HEADs per ticket by 16.2% but handled 9.2% fewer batches per second
+than immediate fallback. Total requests per key fell only 1.8%.
+At 30 ms, waiting for two more manifest checks before looking for a
+physical delete can add two round trips plus the polling pauses.
+
+The second immediate-fallback run recorded an expiry without an
+injected fault. Its 191 tickets accounted for 192 delete requests.
+No writer exhausted the admission budget. The aggregate counters
+cannot identify what held up that ticket. The [traced repeats](#tracing-ticket-expiry)
+separate expiry during publication from expiry during cleanup.
+
+All 1,139 batches passed replay, garbage collection and receipt
+checks. Every raw queue drained. Estimated outside CPU use ranged
+from 2.6% to 9.2%, below the comparison threshold. Host I/O pressure
+varied from 34.0% to 52.8%. With two trials per mode on one local
+server at a time, these results support testing immediate fallback
+further before changing the production writer.
+
+#### Overwritten hints and delayed deletion
+
+The [controlled tests](../tests/s3/continuous/soak/markers/races.rs)
+held the original publisher's cleanup while a different writer
+committed. They passed in memory and on local RustFS.
+
+- When an ordinary writer cleared the hint, the waiter found the
+  original ticket on disk and waited for the delayed delete.
+- When a queued writer replaced the hint with its own ID, the next
+  waiter expired the original ticket. The original publisher's late
+  delete left the successor's ticket and manifest hint intact.
+
+Both tests found an empty queue after cleanup. A fresh writer retried
+the last three keys at offsets 7, 8 and 9. Replay returned all nine
+records once in order.
+
+A separate [15-second fault run](README.md#ticket-cleanup-comparison)
+combined paced polling at 30 ms with one planted ticket and a 200 ms
+delay before every delete. It cleared the planted ticket once and
+issued 40 deletes for 39 new tickets plus the planted one. All 48
+batches passed verification without an admission timeout. This run
+is excluded from the comparison above.
+
+### Tracing ticket expiry
+
+**The expiry in `rtt5` remains unexplained.** Two 60-second repeats
+and thirteen 12-second startup runs at the same 30 ms added RTT
+recorded no expiry across 937 new tickets and 972 verified batches.
+The original run has no per-ticket timeline.
+
+The [diagnostic runs](ticket-expiry-trace.csv) used the
+[immediate fallback recipe](README.md#tracing-ticket-expiry) with
+fresh local RustFS 1.0.6 buckets on Btrfs. All submission windows and
+RTTs were synthetic. The trace records client observations and adds
+no requests. Host load varied, with estimated outside CPU use reaching
+28.4% in the extra stress runs. Use these runs to inspect event order.
+
+| Trials | Writers | Seconds per trial | Added RTT in ms | New tickets | Batches | Expiry attempts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Two repeats | 8 | 60 | 30 | 390 | 394 | 0 |
+| Thirteen startups | 8 | 12 | 30 | 547 | 578 | 0 |
+| One each at 16 and 32 writers | 16, 32 | 12 | 30 | 115 | 119 | 0 |
+| Higher latency | 8 | 15 | 120 | 22 | 24 | 0 |
+| Higher latency | 8 | 15 | 300 | 11 | 13 | 6 |
+| Planted abandoned ticket | 8 | 5 | 30 | 12 | 20 | 1 |
+
+The [queue](../src/writer/once/turn.rs) lets the immediate successor
+expire a head observed for two seconds. Other waiters need four seconds.
+The waiter checks the age at the start of a confirming LIST. Its clock
+can start before the owner sees itself at the front.
+
+In `start5`, writer 1 saw ticket 1 as its only predecessor. Writer 4
+released it 1,777 ms later. It lost five conditional fragment creates
+before the sixth succeeded. From the owner's first LIST through publication,
+each recorded store operation took under 53 ms. The [batch retry loop](../src/writer/once/batch.rs)
+can keep the same ticket through multiple rounds of backoff, checking
+the winning fragment and updating claims. The waiter saw the matching
+hint 10 ms after release. Cleanup finished 152 ms after release.
+
+At 300 ms, all six expiry attempts came from immediate successors.
+The [event timelines](ticket-expiry-events.csv) show two different races.
+
+- Five owners had acknowledged publication and released their tickets
+  72 to 327 ms before expiry. Their background deletes had yet to
+  return. The waiters had missed the hints on their last completed probes.
+- For ticket 2, the waiter saw the head 817 ms before the owner saw
+  itself at the front. The waiter attempted expiry while the fragment
+  PUT was in flight. Its response arrived 70 ms later and the owner
+  acknowledged publication 768 ms after expiry.
+
+The planted ticket had no recorded owner. A waiter attempted expiry
+2,035 ms after first seeing it. In a separate [controlled test](../tests/s3/continuous/soak/markers/trace.rs)
+on both in-memory storage and RustFS, a paused writer lost its ticket.
+Its successor took offset 5 and the resumed writer obtained offset 6.
+Retries returned the same positions and replay returned all six records
+once. All 20 diagnostic runs drained and passed replay, garbage collection
+and receipt checks without an admission timeout or caller retry.
+
+In the run CSV, `observed_tickets` counts new tickets seen as the sole
+predecessor before release. `observed_us` is the longest interval from
+the first such LIST result to owner release. The ticket, owner, waiter,
+failed fragment PUTs before release and time from release to cleanup
+refer to that interval's ticket. Visibility can change between LISTs,
+so this interval only approximates the waiter's timer. In the event CSV,
+`focus` groups each expired ticket and the longest example from `start5`
+with its direct waiters' LISTs. An observation can appear in two groups.
+See the [trace field definitions](../docs/testing.md#ticket-release-experiments).
+
 ## Writer handoff
 
 The tags `bench/writer-before-handoff` and `bench/writer-handoff` preserve

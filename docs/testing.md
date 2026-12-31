@@ -16,14 +16,17 @@ and the packaged crate, including all crash tests on RustFS 1.0.6.
 
 ```sh
 cargo test --locked --test storage_format
-cargo test --locked --lib frozen_v2
+cargo test --locked --lib frozen_v5
 ```
 
-The integration tests restore a [frozen v2 log](../tests/fixtures/README.md)
+The integration tests restore a [frozen v5 log](../tests/fixtures/README.md)
 and exercise replay, retry recovery, appends, collection and reopening.
-They also corrupt copies of individual objects to test rejection. The unit
-tests compare the writer's fragment bytes and JSON manifest fields with
-the same capture.
+They also restore a [packed receipt archive](../tests/fixtures/README.md#frozen-receipt-archives)
+after collection and retry single records and an atomic batch before
+and after another compaction.
+The tests compare the encoded fragment and both binary roots byte for
+byte with the captures. They also corrupt copies of the objects. Some
+cases recompute the CRC32 to exercise the layout checks after decoding.
 
 ## Check the recovery model
 
@@ -202,11 +205,32 @@ and recovery outside the three phases.
 
 ```sh
 cargo test --locked --test simulation -- compaction sweep
-cargo test --locked --lib sweep_keeps_shared_descendants
+cargo test --locked --lib writer::once::archive
+cargo test --locked --test s3 receipt_retirement
+bash benchmarks/rustfs.sh cargo test --locked --test s3 shared_receipt_pages
 bash benchmarks/rustfs.sh cargo test --locked --test s3 receipt_compactor_crash -- --ignored
 bash benchmarks/rustfs.sh cargo test --locked --test s3 two_compactors
 cargo test --locked --test metrics
 ```
+
+The retirement tests pause concurrent updates, cancel compaction and
+inject a failure after a partial update. They verify the original
+positions on retry. The request count test retires two groups of 513
+keys with conditional page writes. Only the second compaction deletes
+obsolete archive objects. The [shared page benchmark](../benchmarks/README.md#shared-receipt-pages)
+reports request counts and storage before and after compaction.
+
+The archive tests abandon a range merge before publication, rotate the
+root during cleanup and finish the merge with idle compaction calls.
+They also check conflicting retries and new groups arriving during a
+merge. Packed page tests compare every split with an ordered map,
+including batch tags and overlapping entries. Directory tests reject
+invalid routing links and filter tags, count GETs after a branch changes
+and check that a corrupt candidate page still fails verification.
+The [million-key benchmark](../benchmarks/README.md#distributed-receipt-updates)
+measures peak and total I/O through the last pending range. Use the
+[Linux profile](../benchmarks/README.md#compaction-cpu-and-allocations)
+to separate CPU time and allocation volume from storage latency.
 
 The simulations delay a conditional claim across two generations and
 collection, then race two manifest updates. They exercise both publication
@@ -246,17 +270,198 @@ start another batch until the common deadline.
   including late finishes. `retries` counts caller retries on contention.
 - `http` covers writes, reads, retries and writer shutdown through the
   drain. `soak_requests` splits this total into GET, LIST, deletes and
-  other requests (including PUT and HEAD). The test removes the
-  simulated delay before replaying the log,
-  collecting it and verifying every receipt from a fresh writer.
+  other requests (including PUT and HEAD).
+- `soak_pages` counts claim page GETs and PUTs within that total.
+  `unchanged` counts GETs returning 304. `bytes` sums reported
+  Content-Length values for page GETs returning 200. `conflicts` counts
+  page PUTs returning 412, including attempts to create existing pages.
+  `ticket_heads` counts HEAD requests on admission tickets. The HTTP
+  profile reports manifest HEAD requests separately as `manifest_head`.
+- `soak_latency` reports the sum and maximum of HTTP execution times
+  in microseconds, from dispatch through the response headers or error.
+  These exclude injected delays. `create_conflicts` counts the subset
+  of rejected page PUTs that sent If-None-Match.
+- `soak_admission` counts admission attempts and reports their combined
+  and longest durations. `ticket_timeouts` counts attempts to clear an
+  unchanged head. Multiple writers can observe the same ticket.
+  `admission_timeouts` counts writers that exhausted their queue budget.
+  `append_ms` sums batch latency, including caller retries. Times include
+  the drain and overlap across writers.
+
+The test removes the simulated delay before replaying the log,
+collecting it and verifying every receipt from a fresh writer.
 
 The watchdog allows another three minutes per group for setup, draining
 and verification. Inspect the distribution even if all checks pass.
+
+Set `S3WAL_SOAK_PROFILE=1` to [profile HTTP operations](../benchmarks/README.md#writer-request-timings)
+on an S3 endpoint. The test stores one timing sample per completed
+attempt in memory and prints a `soak_operation` line per operation after
+the writers drain. Use short runs for profiling. The test checks the
+attempt count, sum and maximum against the ordinary counters.
+
+- `attempts` includes retries. `cancelled` counts attempts dropped before
+  the HTTP client returned, including cancellation during a pre-dispatch
+  delay. These attempts contribute no duration sample. `conflicts` counts
+  HTTP 412 responses and `errors` counts transport failures.
+- `total_us`, `p50_us`, `p95_us`, `p99_us` and `max_us` use the same
+  timing boundaries as `soak_latency`. Percentiles use nearest ranks
+  among completed attempts and read zero when none completed.
+- `wait_us` measures how much of the longest admission wait had at least
+  one request of this kind in flight across all writers. `own_us` limits
+  that measurement to the waiting writer's task. Both measurements
+  clip each completed request to the wait and count overlapping time
+  once per kind. Different kinds can overlap. The wait ends when
+  tracing observes the admission timer and includes simulated latency
+  and polling sleeps that the HTTP timings exclude.
+
+Set `S3WAL_SOAK_SINGLE_DELETE=1` to disable bulk deletion for the soak's
+S3 clients. The default client can send DeleteObjects for one ticket
+(`ticket_delete_objects`). The control sends DELETE (`ticket_delete`).
+The setting applies to verification too, outside the measurements.
+
+To stall the first admission HEAD in each group, set
+`S3WAL_SOAK_HEAD_DELAY_MS` to the delay in milliseconds. The
+[stalled read experiment](../benchmarks/results.md#stalled-ticket-reads)
+uses 8,000 ms. The transport counts the attempt before sleeping.
+`soak_head` reports `finished=0` if the writer cancelled the delay
+before dispatch and `finished=1` if the sleep ran to completion.
+The test fails if no ticket HEAD occurs. All ticket delay options
+require an S3 endpoint.
+
+Set `S3WAL_SOAK_TICKET_DELETE_MS` to delay every admission ticket
+deletion before HTTP dispatch. This affects both delete APIs, including
+expiry and retries. It delays visibility to other writers. The sleep
+counts toward elapsed time and stays outside HTTP timing samples.
+`soak_ticket_delete` reports the delay and number of attempts. Zero
+counts without adding delay. The test requires at least one such
+attempt when this option is set. Every soak checks that the admission
+queue is empty after all writers close, before collecting the log.
+
+To simulate a writer that abandoned its ticket, set
+`S3WAL_SOAK_STALE_DELETE_MS`. This inserts one older ticket before the
+writers start and delays each attempt to delete it by the given number
+of milliseconds. Zero seeds the ticket without adding a delay. The
+`stale_deletes` field counts HTTP attempts against that ticket, including
+DeleteObjects requests. The run fails if no writer tries to remove it.
+
+```sh
+S3WAL_SOAK_WRITERS=32 S3WAL_SOAK_SECONDS=10 S3WAL_BENCH_RTT_MS=5 \
+  S3WAL_SOAK_STALE_DELETE_MS=500 bash benchmarks/rustfs.sh \
+  cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak
+```
 
 For an overnight run, `bash benchmarks/soak.sh` repeats full audited rounds
 for at least eight hours, using a fresh local RustFS server each round.
 Pass a duration in seconds to shorten the run. The script always completes
 the last round and stops on the first failure.
+
+### Ticket release experiments
+
+The keyed writer soak accepts `S3WAL_SOAK_RELEASE`. This variable only
+affects the test clients. Omitting it or choosing `current` runs the
+ordinary writer. The [test store](../tests/s3/continuous/soak/markers.rs)
+supports three modes that replace each empty admission ticket with a
+one-byte release marker using the ETag returned by creation. A missing
+ETag or failed marker update falls back to ordinary deletion. Expiring
+a different writer's ticket always uses the ordinary delete path.
+
+| Mode | Cleanup after a successful marker PUT |
+| --- | --- |
+| `marker` | Start a background delete for this ticket. |
+| `batch` | Adopt the trailing partial group of earlier markers from the last LIST. If this ticket completes a group of 16, start a bulk delete. |
+| `drain` | Leave all markers for the final sweep. Use only in a bounded test. |
+
+The [polling comparison](../benchmarks/results.md#isolating-the-manifest-hint)
+uses three modes that leave tickets empty. All three schedule a background
+delete when the owner releases its ticket, including on turns without a
+manifest update.
+
+| Mode | How the immediate successor checks its predecessor |
+| --- | --- |
+| `background` | Check the ticket itself. Writers neither publish nor read release hints. |
+| `manifest` | Check the manifest first. After each miss, immediately check the ticket. |
+| `paced` | Check the manifest up to three times, then check the ticket. Pause 2 ms between HEADs, matching the ordinary successor. |
+
+Both hint modes attach the owner's 48-digit hex ticket ID to conditional
+manifest updates as `x-amz-meta-s3wal-release`. The first successful update
+can end its queue priority, even when publishing recovery work. An exact
+match lets a peer skip only that ticket in its final queue LIST. All
+fragment, receipt and manifest conditions still apply.
+
+An unreadable manifest triggers an immediate ticket check. A missing
+or replaced ID counts as a miss. Pacing can delay discovery of a physical
+delete when the hint is gone. All probes share the original two-second
+deadline for that predecessor. The restart sweep can collect only the
+empty ticket named by the latest hint. Other stranded empty tickets
+follow ordinary expiry.
+
+Each `soak_hint` line counts one writer's successful updates carrying
+an ID (`published`), manifest lookups while waiting (`probes`) and exact
+matches (`hits`). The `visible` count records matches where the first
+subsequent LIST still returned that ticket before filtering. This gives
+a lower bound on releases observed before deletion without adding a HEAD.
+The sweep's HEAD contributes to the HTTP profile outside the writer counters.
+
+Set `S3WAL_SOAK_TICKET_TRACE=1` with `background`, `manifest` or `paced`
+to [investigate an expiry](../benchmarks/README.md#tracing-ticket-expiry).
+The test holds a timeline in memory and prints it after drain. Use short
+runs. It records existing store operations without issuing extra requests.
+
+- `soak_expiry` names the ticket, waiter and owner when the waiter
+  attempts deletion. The owner's last known phase is `queued`, `at_front`,
+  `published`, `released` or `deleted`. A planted ticket has no owner
+  and appears as `untracked`. `front_ms` measures time since the owner's
+  LIST first showed it at the front. The expiry deadline runs on the
+  waiter's observations, which can start earlier.
+- `soak_ticket` gives each ticket a number in key order for this run.
+  `writer` identifies the client observing the event. A LIST row uses
+  the writer's ticket, the first visible ticket (`head`) and the count
+  of predecessors (`ahead`). Hint observations and expiry attempts
+  use the predecessor's ticket. Other operations use the owner's ticket.
+- `at_us` is relative to the common start. For completed store operations
+  `elapsed_us` includes the injected RTT. `ok=0` includes expected outcomes
+  such as missing keys and conditional write conflicts. Events with zero
+  duration mark observations. For example, `expire` records the attempt
+  and `ok=1` says nothing about the outcome of that delete. The owner's
+  `delete` event records completion of background cleanup.
+  Cancelled operations can lack a completion.
+  A successful manifest PUT marks when the owner received the response.
+  Another client can observe the change earlier.
+
+Each writer waits for its previous cleanup before creating another
+ticket and at shutdown. The experiment sweeps released tickets before
+opening the writers and again after they all close. The final sweep,
+its HTTP requests and outstanding deletes count toward the measured
+time through drain. `soak_release` reports the mode and how many tickets
+the final sweep removed. The empty queue assertion uses the underlying
+store so any leftover ticket fails the test.
+
+Run the [recovery checks](../benchmarks/results.md#recovering-and-batching-ticket-releases)
+including a child process that exits after the conditional marker PUT
+or the manifest update and before cleanup. For each case the parent starts
+a fresh client, runs the sweep twice, retries the keys and verifies replay.
+
+The same command runs two [delayed deletion tests](../tests/s3/continuous/soak/markers/races.rs).
+Both pause a publisher's background delete while another writer commits.
+They let the next writer miss three manifest probes and check the physical
+ticket before continuing.
+
+- An ordinary writer clears the hint. The test resumes deletion after
+  the waiter confirms the ticket still exists.
+- A queued writer replaces the hint with its own ID. The test holds the
+  original delete until the waiter expires the old ticket and publishes.
+  The duplicate delete must leave the new ticket intact.
+
+Both cases check the underlying queue, retry the last three keys through
+a fresh writer and verify the full replay. The 15-second timeout is a
+test watchdog. The writer uses its ordinary two-second expiry deadline.
+
+```sh
+bash benchmarks/rustfs.sh cargo test --locked --features test-support --test s3 \
+  -- --include-ignored --test-threads=1 continuous::soak::markers
+```
 
 ### Add sustained resource pressure
 
@@ -398,7 +603,7 @@ RustFS server. Each writer first records an acknowledged position. They
 then race overlapping keyed batches. The parent kills one writer and
 stops RustFS while a second writer is paused. The seed selects the
 batches, profiles and two different stopping points among receipt
-creation, receipt update, fragment upload and manifest publication.
+claim, conditional page update, fragment upload and manifest publication.
 The test holds a successful PUT response at each stopping point. When a
 peer publishes all of a writer's fragments, that writer can finish without
 winning a manifest PUT. In that case the publication stop happens just
@@ -436,7 +641,7 @@ the four compaction stages, for 12 cases.
 | Job | Stop after RustFS accepts |
 | --- | --- |
 | Collection | Saving the plan, publishing the retention boundary or deleting retired fragments |
-| Compaction | Storing the archive page and root, publishing the root, deleting the previous generation or deleting individual receipts |
+| Compaction | Storing the archive page and root, publishing the root, deleting the previous generation or retiring archived rows from a shared page |
 
 The compactor prepares its proposal first. When collection publishes a
 new boundary before compaction publishes its root, the test requires

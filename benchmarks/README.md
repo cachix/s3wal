@@ -9,6 +9,17 @@ or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
 | Workload | What it measures |
 | --- | --- |
 | [Shared receipt pages](results.md#shared-receipt-pages) | Requests, time and stored bytes for independent batches before and after compaction |
+| [Shared pages under contention](results.md#shared-pages-under-contention) | Conditional reads, page conflicts, ticket polls and progress for 8, 16 and 32 writers |
+| [Ticket expiry](results.md#ticket-expiry) | Admission time, abandoned tickets and repeated cleanup attempts on disk |
+| [Stalled ticket reads](results.md#stalled-ticket-reads) | Admission and writer progress when one ticket HEAD stalls |
+| [Writer request timings](results.md#writer-request-timings) | Ticket, receipt and publication requests during the longest admission wait |
+| [Ticket deletion on RustFS](results.md#ticket-deletion-on-rustfs) | Filesystem syncs for DeleteObjects and DELETE on disk and tmpfs |
+| [Releasing a writer ticket](results.md#releasing-a-writer-ticket) | Writer progress with synchronous deletion, background deletion and an explicit release marker |
+| [Recovering and batching ticket releases](results.md#recovering-and-batching-ticket-releases) | Crash recovery, bulk deletion and the cost of deferring cleanup until drain |
+| [Releasing tickets through the manifest](results.md#releasing-tickets-through-the-manifest) | Ticket PUTs saved, extra HEADs and writer progress with a release ID in manifest metadata |
+| [Isolating the manifest hint](results.md#isolating-the-manifest-hint) | Background deletion with and without release hints, paced polling and tickets still visible after a match |
+| [Ticket polling at 30 ms](results.md#ticket-polling-at-30-ms) | Longer contention runs and recovery when the release hint changes before cleanup |
+| [Tracing ticket expiry](results.md#tracing-ticket-expiry) | Correlate an expiring waiter's observations with the owner's queue position, publication and cleanup |
 | [Idempotent writes](results.md#idempotent-writes) | The cost of a new key and a retry compared with an ordinary append |
 | [Writer profiles](results.md#profile-benchmarks) | How scheduling affects latency and throughput |
 | [Sustained producers](results.md#sustained-producers) | Continuous appends on a shared writer |
@@ -169,6 +180,243 @@ Opening a log, refreshing the manifest and building the indexes are
 outside the measurements. GETs and bytes are totals over each row.
 `http_gets` includes transport retries. Omit the RustFS wrapper and RTT
 setting to measure the in-memory store.
+
+## Shared pages under contention
+
+The [writer soak](../docs/testing.md#soak-independent-writers) uses
+three-key batches with one shared key per round. Each writer retries
+one member, then starts the next batch without a pause. The input
+sequence and timing are synthetic.
+
+```sh
+cargo test --locked --features test-support --test s3 --no-run
+TMPDIR=/dev/shm S3WAL_SOAK_SECONDS=20 S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+  --test s3 -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak
+```
+
+Each group runs on a separate log. The writer window covers simultaneous
+appends with 5 ms added to every HTTP attempt. Count completed batches
+and per-writer gaps inside that window. Count requests and distinct keys
+through the last acknowledgement and shutdown. Opening, replay, collection
+and the final retry audit are outside those counters.
+
+Use the `soak_pages` line to distinguish HEAD requests for admission
+tickets from rejected page PUTs. A 412 can arise from a competing update
+or a create on an occupied page. A 304 validates the cached page without
+returning a body. The byte count covers successful page downloads only.
+
+For the [ticket expiry experiment](results.md#ticket-expiry), run the
+[stranded ticket test](../docs/testing.md#soak-independent-writers)
+with a disk-backed temporary directory. Compare `stale_deletes` for the
+one planted ticket with `ticket_timeouts` for all tickets. The former
+counts HTTP attempts, the latter counts decisions by writers. Client
+retries can make these differ even with a single stalled ticket.
+For a run with ordinary traffic, unset `S3WAL_SOAK_STALE_DELETE_MS`
+and set `S3WAL_SOAK_SECONDS=30`.
+
+To reproduce the [stalled ticket read](results.md#stalled-ticket-reads),
+delay just the first admission HEAD across the 32 writers. Check
+`soak_head` for cancellation and `soak_admission` for the longest wait.
+
+```sh
+TMPDIR=/dev/shm S3WAL_SOAK_HEAD_DELAY_MS=8000 S3WAL_SOAK_WRITERS=32 \
+  S3WAL_SOAK_SECONDS=25 S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+  --test s3 -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak
+```
+
+For the ordinary disk run, omit `S3WAL_SOAK_HEAD_DELAY_MS` and set
+`TMPDIR` to a disk-backed directory.
+
+## Writer request timings
+
+Run the [operation profile](results.md#writer-request-timings) on a
+quiet Linux host. Use a disk-backed temporary directory and two physical
+cores including their hardware threads. Build once before measuring.
+
+```sh
+cargo test --locked --features test-support --test s3 --no-run
+for single in 0 1 1 0; do
+  TMPDIR=/tmp S3WAL_SOAK_PROFILE=1 S3WAL_SOAK_SINGLE_DELETE=$single \
+    S3WAL_SOAK_SECONDS=25 S3WAL_SOAK_WRITERS=32 S3WAL_BENCH_RTT_MS=5 \
+    taskset --cpu-list 0-3 bash benchmarks/rustfs.sh \
+    cargo test --locked --features test-support --test s3 \
+    -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak || exit 1
+done
+```
+
+Adjust the CPU list and temporary directory for the machine. Compare
+the [timing fields](../docs/testing.md#soak-independent-writers)
+for `ticket_delete_objects` and `ticket_delete` alongside `page_update`,
+`ticket_put` and `ticket_list`. The two delete modes use the same
+writer and ticket rules. Each run starts a fresh server and bucket.
+
+### Ticket deletion on RustFS
+
+To reproduce the [filesystem trace](results.md#ticket-deletion-on-rustfs)
+use the local Linux RustFS 1.0.6 launcher with `strace` installed. Run
+one writer group per log. Each invocation needs a fresh trace directory.
+
+```sh
+cargo test --locked --features test-support --test s3 --no-run
+run=$(mktemp -d)
+TMPDIR=/tmp S3WAL_RUSTFS_SYNC_TRACE="$run/trace" S3WAL_RUSTFS_SYNC_PATHS=1 \
+  S3WAL_SOAK_PROFILE=1 S3WAL_SOAK_SINGLE_DELETE=0 S3WAL_SOAK_WRITERS=8 \
+  S3WAL_SOAK_SECONDS=8 S3WAL_BENCH_RTT_MS=5 \
+  taskset --cpu-list 0-3 bash benchmarks/rustfs.sh \
+  cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak \
+  >"$run/soak.log" 2>&1 && python3 -B benchmarks/ticket_sync.py "$run/soak.log" "$run/trace"
+```
+
+Set `S3WAL_SOAK_SINGLE_DELETE=1` for DELETE. To compare against
+memory-backed storage, set `TMPDIR=/dev/shm`. The analyzer expects
+one successful creation per ticket, no planted tickets and one
+complete recovery sequence per creation. Keep raw traces local.
+The CSV summary omits temporary paths and object names.
+
+For the [writer comparison](results.md#releasing-a-writer-ticket),
+omit the two trace settings and use the ordinary writer profile.
+Set `S3WAL_SOAK_TICKET_DELETE_MS=200` for the slow delete control.
+This injects a delay before dispatch, so the ticket remains visible
+during the extra wait. See the [soak controls](../docs/testing.md#soak-independent-writers).
+
+The [disk repeat](results.md#ticket-handoff-under-lighter-cpu-load) uses eight
+writers, 15 seconds, 5 ms of added RTT and the default DeleteObjects
+API. Leave both ticket delete delay settings unset. Build the client
+once per writer design and run one binary at a time. For the current
+writer the equivalent command after building is
+
+```sh
+TMPDIR=/tmp S3WAL_SOAK_PROFILE=1 S3WAL_SOAK_WRITERS=8 \
+  S3WAL_SOAK_SECONDS=15 S3WAL_BENCH_RTT_MS=5 \
+  taskset --cpu-list 0-3 bash benchmarks/rustfs.sh \
+  cargo test --locked --features test-support --test s3 \
+  -- --ignored --nocapture --exact continuous::soak::keyed_writer_soak
+```
+
+For comparison, keep the same client build profile and storage
+directory across trials. Use the same order as the CSV. Start a fresh
+server and bucket per trial. Count requests and batches through
+drain and record the time to close all writers.
+
+### Ticket cleanup comparison
+
+The [release modes](../docs/testing.md#ticket-release-experiments)
+share one test binary. The [cleanup](results.md#recovering-and-batching-ticket-releases),
+[manifest](results.md#releasing-tickets-through-the-manifest) and
+[polling](results.md#isolating-the-manifest-hint) comparisons rotate
+the order so each mode runs once in each position. The
+[longer comparison](results.md#ticket-polling-at-30-ms) runs each mode
+twice and reverses the order on the second pass. On Linux,
+choose four logical CPUs on two physical cores and a disk-backed
+temporary directory. Leave the other soak controls unset. Select the
+comparison by setting `comparison` to `cleanup`, `manifest`, `polling` or
+`long`.
+
+```sh
+set -euo pipefail
+binary=$(cargo test --locked --features test-support --test s3 --no-run \
+  --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+print(next(m["executable"] for m in map(json.loads, sys.stdin)
+           if m.get("executable") and m["target"]["name"] == "s3"))')
+logs=$(mktemp -d)
+echo "$logs"
+comparison=cleanup
+seconds=15
+rtt=5
+case "$comparison" in
+  cleanup) modes=(current marker drain batch  marker batch current drain
+                  batch drain marker current  drain current batch marker) ;;
+  manifest) modes=(current marker manifest  marker manifest current
+                   manifest current marker) ;;
+  polling) modes=(background manifest paced  manifest paced background
+                  paced background manifest) ;;
+  long) modes=(background manifest paced  paced manifest background)
+        seconds=60
+        rtt=30 ;;
+  *) exit 2 ;;
+esac
+i=0
+for mode in "${modes[@]}"; do
+  i=$((i + 1))
+  sleep 3
+  TMPDIR=/tmp S3WAL_SOAK_RELEASE="$mode" S3WAL_SOAK_PROFILE=1 \
+    S3WAL_SOAK_WRITERS=8 S3WAL_SOAK_SECONDS="$seconds" S3WAL_BENCH_RTT_MS="$rtt" \
+    nice -n 10 taskset --cpu-list 0-3 bash benchmarks/rustfs.sh "$binary" \
+    --ignored --nocapture --exact continuous::soak::keyed_writer_soak \
+    >"$logs/policy$i.log" 2>&1
+done
+```
+
+Compare `soak_admission waits` with `ticket_put` and
+`ticket_delete_objects` attempts. One DeleteObjects request can remove
+multiple tickets. Include the last sweep in HTTP totals and drain
+time. `soak_release swept` counts tickets collected in that sweep.
+For both hint modes, sum the per-writer `soak_hint` counters and compare
+`probes` and `hits` with `manifest_head` and `ticket_head` attempts.
+The final sweep checks the manifest once more. Compare `background`
+with `paced` to hold the 2 ms pause between HEADs constant. Compare
+`manifest` with `paced` to measure the cost of checking the ticket
+after every missed hint. Count both kinds of HEAD per ticket, since
+reducing one can increase the other.
+
+For a separate expiry check, add `S3WAL_SOAK_STALE_DELETE_MS=0` to one
+`paced` run with a four-second submission window. The planted ticket
+has no matching hint. Check `stale_deletes` and `ticket_timeouts` and
+leave this run out of the comparison.
+
+To combine expiry with slow deletion at 30 ms, use the same test binary
+for one separate run. This seeds a stranded ticket and adds 200 ms
+before every ticket deletion, including expiry. Keep this run separate
+from the six timed comparisons. The [controlled races](../docs/testing.md#ticket-release-experiments)
+also force a second publication to clear or replace the release hint.
+
+```sh
+TMPDIR=/tmp S3WAL_SOAK_RELEASE=paced S3WAL_SOAK_PROFILE=1 \
+  S3WAL_SOAK_WRITERS=8 S3WAL_SOAK_SECONDS=15 S3WAL_BENCH_RTT_MS=30 \
+  S3WAL_SOAK_STALE_DELETE_MS=0 S3WAL_SOAK_TICKET_DELETE_MS=200 \
+  nice -n 10 taskset --cpu-list 0-3 bash benchmarks/rustfs.sh "$binary" \
+  --ignored --nocapture --exact continuous::soak::keyed_writer_soak
+```
+
+### Tracing ticket expiry
+
+Use the test binary from the [cleanup comparison](#ticket-cleanup-comparison).
+Keep the other soak variables unset. Each invocation starts a fresh
+local RustFS bucket. Use 60 seconds to repeat the original workload
+or 12 seconds to focus on startup. To reproduce the high-latency
+experiment, set `S3WAL_SOAK_SECONDS=15` and `S3WAL_BENCH_RTT_MS=300`.
+The timing of each expiry depends on scheduling and storage latency.
+
+```sh
+log=$(mktemp)
+TMPDIR=/tmp S3WAL_SOAK_RELEASE=manifest S3WAL_SOAK_TICKET_TRACE=1 \
+  S3WAL_SOAK_PROFILE=1 S3WAL_SOAK_WRITERS=8 S3WAL_SOAK_SECONDS=60 \
+  S3WAL_BENCH_RTT_MS=30 nice -n 10 taskset --cpu-list 0-3 \
+  bash benchmarks/rustfs.sh "$binary" --ignored --nocapture --exact \
+  continuous::soak::keyed_writer_soak >"$log" 2>&1
+grep -E '^soak_(expiry |admission |writers=)' "$log"
+```
+
+For a positive control add `S3WAL_SOAK_STALE_DELETE_MS=0` and use
+a five-second window. The planted ticket should have phase `untracked`.
+The [live-owner test](../tests/s3/continuous/soak/markers/trace.rs)
+instead pauses an active writer before fragment creation. Run it with
+`bash benchmarks/rustfs.sh "$binary" continuous::soak::markers::trace`.
+
+For a recorded expiry, use its ticket number to find the owner's
+events and the waiter's LISTs. For example, to inspect ticket 1, run
+
+```sh
+grep '^soak_ticket ' "$log" | grep -E ' (ticket|head)=1 '
+```
+
+Read the [trace fields](../docs/testing.md#ticket-release-experiments)
+before interpreting the times. The wall time between two events can
+include backoff or overlapping operations.
 
 ## End-to-end receipt compaction
 
