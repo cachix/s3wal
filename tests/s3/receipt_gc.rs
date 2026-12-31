@@ -360,15 +360,19 @@ async fn stale_batch_retires_only_archived_rows_on_a_shared_page() {
     assert_eq!(replay(&store, 1).await, [1, 2, 3]);
 }
 
+fn same_page_keys() -> impl Iterator<Item = String> {
+    use aws_lc_rs::digest::{digest, SHA256};
+    (0..)
+        .map(|n| n.to_string())
+        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
+}
+
 #[tokio::test]
 async fn wide_retry_rechecks_compaction_after_the_first_manifest_read() {
-    use aws_lc_rs::digest::{digest, SHA256};
     let (disk, counts) = crate::meter::metered(crate::support::store());
     let (gate, store) = measured(disk);
     let writer = open(&store, "writer").await;
-    let entries: Vec<_> = (0..)
-        .map(|n| n.to_string())
-        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
+    let entries: Vec<_> = same_page_keys()
         .take(32)
         .map(|key| (key, vec![23]))
         .collect();
@@ -380,14 +384,59 @@ async fn wide_retry_rechecks_compaction_after_the_first_manifest_read() {
     assert_eq!(writer.compact_receipts().await.unwrap(), 32);
     counts.claim_puts.store(0, Ordering::Relaxed);
     counts.claim_gets.store(0, Ordering::Relaxed);
+    counts.manifest_gets.store(0, Ordering::Relaxed);
     gate.resume.notify_one();
     assert_eq!(retry.await.unwrap(), positions);
+    assert_eq!(counts.manifest_gets.load(Ordering::Relaxed), 1);
     // The paused create loses. One read, one claim and one retirement
     // suffice even though compaction raced the pre-claim lookup.
     assert_eq!(counts.claim_gets.load(Ordering::Relaxed), 1);
     assert_eq!(counts.claim_puts.load(Ordering::Relaxed), 3);
     assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
     assert_eq!(replay(&store, 1).await, [23; 32]);
+}
+
+#[tokio::test]
+async fn wide_batch_rechecks_the_manifest_on_overflow() {
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let writer = s3wal::open(disk, "overflow").await.unwrap();
+    let entries = same_page_keys()
+        .take(129)
+        .map(|key| (key, vec![1]))
+        .collect();
+    counts.manifest_gets.store(0, Ordering::Relaxed);
+    assert_eq!(writer.append_keyed(entries).await.unwrap().len(), 129);
+    assert_eq!(counts.manifest_gets.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn retiring_a_key_cannot_restore_a_cached_claim_page() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let mut keys = same_page_keys();
+    let neighbor = keys.next().unwrap();
+    // Keep an unrelated pending row on the page and its ETag in the peer's cache.
+    drop(
+        gate.hold(At::BeforeCreate, peer.append_once(&neighbor, vec![1]))
+            .await,
+    );
+    let path = format!("{PREFIX}/idempotency/claims/00");
+    let cached = store.get(&path).await.unwrap();
+    let entries: Vec<_> = keys.take(32).map(|key| (key, vec![2])).collect();
+    let key = entries[0].0.clone();
+    assert_eq!(owner.append_once(&key, vec![3]).await.unwrap(), pos(1));
+    let paused = gate
+        .hold(At::BeforeReceiptUpdate, peer.append_keyed(entries))
+        .await;
+    assert_eq!(owner.compact_receipts().await.unwrap(), 1);
+    // A content-based ETag must change even when the remaining rows are identical.
+    assert_ne!(store.get(&path).await.unwrap(), cached);
+    gate.resume.notify_one();
+    assert!(matches!(
+        paused.await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(owner.append_once(&key, vec![3]).await.unwrap(), pos(1));
+    assert_eq!(replay(&store, 1).await, [3]);
 }
 
 #[tokio::test]
@@ -1663,19 +1712,45 @@ async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
 }
 
 #[tokio::test]
+async fn wide_batch_reconciles_a_member_published_during_the_claim() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let entries: Vec<_> = same_page_keys()
+        .take(17)
+        .zip(1..)
+        .map(|(key, n)| (key, vec![n]))
+        .collect();
+    let batch = gate
+        .hold(At::Claimed, peer.append_keyed(entries.clone()))
+        .await;
+    // The last member wins the slot alone before the batch sees its PUT succeed.
+    let (key, bytes) = entries.last().unwrap();
+    assert_eq!(owner.append_once(key, bytes.clone()).await.unwrap(), pos(1));
+    assert_eq!(owner.compact_receipts().await.unwrap(), 1);
+    gate.resume.notify_one();
+    let positions = batch.await.unwrap();
+    assert_eq!(positions, (2..=17).chain([1]).map(pos).collect::<Vec<_>>());
+    assert_eq!(owner.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(
+        replay(&store, 1).await,
+        [17].into_iter().chain(1..=16).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn delayed_keyed_writes_leave_no_retired_fragments() {
-    for (pause, grouped) in [
-        (At::Claimed, false),
-        (At::Claimed, true),
-        (At::BeforeCreate, false),
-        (At::BeforeCreate, true),
+    for (pause, width) in [
+        (At::Claimed, None),
+        (At::Claimed, Some(2)),
+        (At::Claimed, Some(17)),
+        (At::BeforeCreate, None),
+        (At::BeforeCreate, Some(2)),
     ] {
         let (gate, store, owner, peer) = competing_writers().await;
         let pending = gate
             .hold(pause, async {
-                if grouped {
-                    peer.append_keyed(vec![("a", vec![2]), ("b", vec![3])])
-                        .await
+                if let Some(width) = width {
+                    let entries = (2..2 + width).map(|n| (n.to_string(), vec![n])).collect();
+                    peer.append_keyed(entries).await
                 } else {
                     peer.append_many_once("batch", vec![vec![2], vec![3]])
                         .await
@@ -1694,7 +1769,7 @@ async fn delayed_keyed_writes_leave_no_retired_fragments() {
         assert_eq!(
             owner.cleanup_retired_fragments().await.unwrap(),
             0,
-            "{pause:?} grouped={grouped}"
+            "{pause:?} width={width:?}"
         );
         assert_eq!(peer.append_once("next", vec![4]).await.unwrap(), pos(2));
         assert_eq!(replay(&store, 2).await, [4]);

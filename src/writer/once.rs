@@ -290,6 +290,7 @@ impl S3LogWriter {
                             &[(&key_hash, &Row::Pending(receipt.clone()))],
                         )
                         .await?
+                        .pages
                         .pop()
                         .ok_or(Error::InvalidReceipt)?;
                     if matches!(&page.body.rows[&key_hash],Row::Pending(row) if row == &receipt) {

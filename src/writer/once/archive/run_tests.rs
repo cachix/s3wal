@@ -1003,8 +1003,8 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
             .map(String::as_str)
             .zip(&rows)
             .collect();
-        let pages = cache.claim(&store, "log", &proposed).await.unwrap();
-        ids.push(pages[0].path.clone());
+        let claimed = cache.claim(&store, "log", &proposed).await.unwrap();
+        ids.push(claimed.pages[0].path.clone());
     }
     let child = format!("{hot}000");
     let archive = Archive::default();

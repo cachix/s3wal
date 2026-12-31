@@ -404,13 +404,15 @@ batches.
 On an active, uncontended `Latency` writer, one batch key takes four PUTs
 and one conditional GET. For fresh independent keys touching `p` pages,
 the writer claims and completes each page once. Including the fragment
-and manifest, the total is `2p + 2` PUTs and one conditional manifest GET
-when pages are new or cached and no rollover is needed. With more than
-16 distinct keys still to claim, the writer also reads the manifest
-before the first claim. This lets a stale writer [resolve archived keys
-without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
-`MultiWriter` and idle writers reuse their existing pre-claim read. Cold pages,
-conflicts, index corrections and overflow can add requests. A batch of
+and manifest, the total is `2p + 2` PUTs and one manifest GET when
+primary pages are new or current in cache and no rollover is needed.
+With up to 16 distinct keys left to claim, the writer normally checks
+the manifest after claiming. Larger batches read it first so a stale
+writer can [resolve archived keys without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
+If every primary page accepts all its keys on the first conditional
+write, that [one read suffices](../benchmarks/results.md#manifest-reads-for-new-batches).
+Cold existing pages, conflicts, index corrections and overflow can
+add requests. A batch of
 2,048 independent keys touched 64 pages in the
 [local RustFS test](../benchmarks/results.md#shared-receipt-pages).
 
@@ -445,9 +447,11 @@ maintenance jobs, the free functions `s3wal::compact_receipts` and
 The compactor needs list, read, conditional write and delete access.
 It scans up to 8,192 rows per group. A manifest ETag update publishes
 the changed archive before the compactor removes those rows from claim
-pages. The writer checks for a newer archive after creating a claim
-and before uploading. A delayed claim cannot reuse an archived key.
-When a batch finds archived keys at this check, the writer groups their
+pages. Removing rows advances a counter stored on each affected page.
+Unless the first conditional writes [prove the keys were absent](recovery.md#independently-keyed-batches)
+at the pre-claim read, the writer checks for a newer archive after
+claiming and before uploading. A delayed claim cannot reuse an archived
+key. When a batch finds archived keys at this check, the writer groups their
 removal by claim page and preserves pending neighbors. If cleanup is
 interrupted, a later compaction can finish it.
 

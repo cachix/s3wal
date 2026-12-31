@@ -1,6 +1,6 @@
 //! Immutable sorted runs over a copy-on-write B+ tree. The manifest's index
-//! digest is the generation. A fresh claim checks it *after* conditional
-//! create so retirement cannot turn an old key into a new operation.
+//! digest is the generation. Check it after claiming unless the batch's
+//! conditional writes prove absence at the pre-claim manifest read.
 #[cfg(test)]
 use super::Receipt;
 use super::{hash, hot, Uuid};

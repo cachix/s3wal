@@ -305,14 +305,15 @@ impl S3LogWriter {
 
         // Peers ahead of us often finish shared keys. Probe them in
         // parallel with the tail GET and the final admission check.
-        let prepared = if candidates.len() <= RECEIPT_CONCURRENCY {
+        let wide = candidates.len() > RECEIPT_CONCURRENCY;
+        let prepared = if wide {
+            turn.join(self, 0).await;
+            None
+        } else {
             turn.join_with(self, 0, || async {
                 tokio::try_join!(factory.open_publisher(), completed(self, &candidates))
             })
             .await
-        } else {
-            turn.join(self, 0).await;
-            None
         };
         let started = std::time::Instant::now();
         let (mut manager, fresh) = if let Some(read) = prepared {
@@ -329,7 +330,7 @@ impl S3LogWriter {
             self.admit_claim().await;
             // A wide retry can otherwise rewrite every page just to remove
             // the same rows again. Keep the cached tail for small batches.
-            if candidates.len() > RECEIPT_CONCURRENCY {
+            if wide {
                 (factory.open_publisher().await?, true)
             } else {
                 self.claim_manager().await?
@@ -353,6 +354,7 @@ impl S3LogWriter {
             .map(|(i, k)| Row::Pending(k.member(&group, i as u32)))
             .collect();
         let mut tags = vec![None; candidates.len()];
+        let mut direct = wide;
         let groups = groups(&candidates);
         for chunk in groups.chunks(RECEIPT_CONCURRENCY) {
             let saved = try_join_all(chunk.iter().map(|indices| async {
@@ -366,8 +368,9 @@ impl S3LogWriter {
                     .await
             }))
             .await?;
-            for (indices, results) in chunk.iter().zip(saved) {
-                for (&i, tag) in indices.iter().zip(results) {
+            for (indices, claimed) in chunk.iter().zip(saved) {
+                direct &= claimed.direct;
+                for (&i, tag) in indices.iter().zip(claimed.pages) {
                     tags[i] = Some(tag);
                 }
             }
@@ -419,7 +422,13 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        stale |= self.refresh_claim(&mut manager).await?;
+        // For wide batches the keyed gate keeps each cached primary fixed
+        // from before the manifest read until its claim. A direct write
+        // proves absence at that read: pages survive retirement and every
+        // removal advances the counter. Fragment creation guards the slot.
+        if !direct {
+            stale |= self.refresh_claim(&mut manager).await?;
+        }
         if self.receipt_index().await? != checked
             && retire_archived_claims(self, &claims, &mut positions).await?
         {

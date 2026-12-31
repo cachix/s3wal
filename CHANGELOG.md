@@ -19,7 +19,11 @@ v4 JSON root. Earlier experimental formats are unsupported.
   Retire archived rows by updating their pages, preserving concurrent
   claims and keeping empty pages available for reuse and routing. Check
   for newly archived keys before claiming batches with more than 16
-  candidates. Group any redundant claims by page before removing them.
+  candidates. Skip the second manifest GET if every primary page
+  accepts the first conditional write without a reload. Record a
+  retirement counter on pages that lose rows. Earlier builds reject
+  those pages, so upgrade all writers and compactors together.
+  Group any redundant claims by page before removing them.
 - Refresh retention before planning garbage collection. Read the registry
   directly and check it again before publication. Split-phase callers pass
   the same `PreparedGarbage` from phase one to phases two and three.

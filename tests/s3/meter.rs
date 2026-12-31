@@ -2,13 +2,14 @@
 use futures::stream::BoxStream;
 use object_store::{path::Path, *};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     Arc,
 };
 
 #[derive(Debug, Default)]
 pub(crate) struct Counts {
     pub(crate) manifest_gets: AtomicUsize,
+    pub(crate) manifest_get_us: AtomicU64,
     pub(crate) manifest_bytes: AtomicUsize,
     pub(crate) largest: AtomicUsize,
     pub(crate) snapshot_bytes: AtomicUsize,
@@ -59,6 +60,12 @@ impl ObjectStore for Meter {
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         if path.as_ref().ends_with("/manifest/MANIFEST") {
             self.counts.manifest_gets.fetch_add(1, Relaxed);
+            let start = std::time::Instant::now();
+            let result = self.inner.get_opts(path, opts).await;
+            self.counts
+                .manifest_get_us
+                .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            return result;
         }
         if path.as_ref().contains("/snapshot/") {
             self.counts.snapshot_gets.fetch_add(1, Relaxed);

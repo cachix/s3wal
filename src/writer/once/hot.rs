@@ -53,7 +53,14 @@ pub(super) enum Row {
 #[serde(deny_unknown_fields)]
 pub(super) struct Rows {
     sealed: bool,
+    // Removing a row must never restore a cached page's content-based ETag.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retirements: u64,
     pub(super) rows: BTreeMap<String, Row>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Rows {
@@ -213,10 +220,16 @@ impl Page {
             for key in keys {
                 body.rows.remove(key);
             }
-            if body.rows.len() == current.body.rows.len()
-                || Self::save(store, &self.path, body, Some(&current.tag))
-                    .await?
-                    .is_some()
+            if body.rows.len() == current.body.rows.len() {
+                return Ok(());
+            }
+            body.retirements = body
+                .retirements
+                .checked_add(1)
+                .ok_or(Error::InvalidReceipt)?;
+            if Self::save(store, &self.path, body, Some(&current.tag))
+                .await?
+                .is_some()
             {
                 return Ok(());
             }
@@ -232,6 +245,13 @@ impl Page {
 // alone never establishes whether a claim exists.
 #[derive(Default)]
 pub(in crate::writer) struct Hot(Mutex<BTreeMap<u8, Arc<Page>>>);
+
+pub(super) struct Claimed {
+    pub(super) pages: Vec<Arc<Page>>,
+    // All keys were inserted by one create or one update against the
+    // previously cached primary page, without reading newer state.
+    pub(super) direct: bool,
+}
 
 impl Hot {
     fn cached(&self, key: &str, len: usize) -> Option<Arc<Page>> {
@@ -309,7 +329,8 @@ impl Hot {
         store: &Storage,
         prefix: &str,
         rows: &[(&str, &Row)],
-    ) -> Result<Vec<Arc<Page>>, Error> {
+    ) -> Result<Claimed, Error> {
+        let mut direct = false;
         let mut result = vec![None; rows.len()];
         let mut todo = vec![(2, (0..rows.len()).collect::<Vec<_>>())];
         while let Some((len, indices)) = todo.pop() {
@@ -317,10 +338,10 @@ impl Hot {
             let path = format!("{prefix}/{ROOT}/{}", name(first, len));
             let mut current = self.cached(first, len);
             // A cached collision could have been retired.
-            if current
+            let collision = current
                 .as_ref()
-                .is_some_and(|p| indices.iter().any(|&i| p.body.rows.contains_key(rows[i].0)))
-            {
+                .is_some_and(|p| indices.iter().any(|&i| p.body.rows.contains_key(rows[i].0)));
+            if collision {
                 current = Page::refresh(store, &path, current).await?;
             }
             for attempt in 0..=CLAIM_ATTEMPTS {
@@ -359,6 +380,9 @@ impl Hot {
                     continue;
                 };
                 self.remember(&page);
+                if len == 2 {
+                    direct = !collision && attempt == 0 && inserted.len() == rows.len();
+                }
                 for i in inserted {
                     result[i] = Some(page.clone());
                 }
@@ -366,10 +390,11 @@ impl Hot {
                 break;
             }
         }
-        result
+        let pages = result
             .into_iter()
             .map(|p| p.ok_or(Error::InvalidReceipt))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok(Claimed { pages, direct })
     }
 
     // Rebase a failed CAS only for rows that still match the exact claim

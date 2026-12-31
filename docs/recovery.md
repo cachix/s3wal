@@ -118,10 +118,11 @@ The [keyed writer](../src/writer/once.rs) binds a key to its payload
 digest. There are three separate decisions.
 
 1. **Authorize an upload.** Conditionally create a pending receipt or
-   reconcile the existing one. After creation, use the same manifest read
-   to check the archive generation and the proposed slot. Consult a changed
-   archive before uploading. An archived key returns its position for the
-   same payload and conflicts for different bytes.
+   reconcile the existing one. Normally the writer checks the archive
+   generation and proposed slot in one manifest read after creation.
+   [Some batches](#independently-keyed-batches) can use a read taken
+   before creation. An archived key returns its position for the same
+   payload and conflicts for different bytes.
 2. **Identify the winner.** If the proposed slot has already been
    published, read the object and then refresh the retention boundary.
    Only a still-retained, verified fragment can supply new evidence.
@@ -154,6 +155,25 @@ before deleting candidates.
 An uncertain root update cannot authorize cleanup.
 
 ### Independently keyed batches
+
+**When one manifest read suffices.** With more than 16 candidates the
+writer reads the manifest before claiming. The handle serializes keyed
+writes and groups each primary page once, so each cached page predates
+that read. If every first conditional write inserts all its keys into
+the primary page, none of those keys was live there at the read.
+
+- A successful create proves the page never existed. Even empty pages
+  survive retirement.
+- A successful update uses the cached ETag of an unsealed page missing
+  those keys. Sealing is permanent. Adding and then removing a key
+  would increment the page's retirement counter, changing the bytes
+  even on stores that compute the ETag from the contents.
+
+The archive at that read already accounts for all earlier retirements.
+The conditional fragment create still arbitrates a race for the slot,
+and the manifest update still checks the publication boundary. If a
+claim needs a newer page, finds an existing key or descends to a child,
+the writer rechecks the manifest before uploading new claims.
 
 For `append_keyed`, publishing a fragment makes all its records visible
 together. The [writer](../src/writer/once/batch.rs) groups receipt updates

@@ -9,6 +9,7 @@ or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
 | Workload | What it measures |
 | --- | --- |
 | [Shared receipt pages](results.md#shared-receipt-pages) | Requests, time and stored bytes for independent batches before and after compaction |
+| [Fresh appends with simulated latency](results.md#fresh-appends-with-simulated-latency) | Time saved on manifest reads and the full append with 0, 5 and 30 ms of added delay |
 | [Shared pages under contention](results.md#shared-pages-under-contention) | Conditional reads, page conflicts, ticket polls and progress for 8, 16 and 32 writers |
 | [Ticket expiry](results.md#ticket-expiry) | Admission time, abandoned tickets and repeated cleanup attempts on disk |
 | [Stalled ticket reads](results.md#stalled-ticket-reads) | Admission and writer progress when one ticket HEAD stalls |
@@ -175,8 +176,41 @@ takes the first 128 decimal keys whose SHA-256 digests start with six
 zero bits, placing all claims on one page. The timer covers only
 `append_keyed`. The counters cover logical claim page requests, including
 failed conditional PUTs, and their submitted body bytes. The comparison
-also counts manifest GETs and times new batches of 16 and 128 keys
-on separate empty logs. See the [paired results](results.md#checking-the-archive-before-claiming).
+also counts manifest GETs and times fresh appends on separate logs
+for 16 and 128 keys. The [first comparison](results.md#checking-the-archive-before-claiming)
+used one batch on each empty log. The [follow-up](results.md#manifest-reads-for-new-batches)
+adds a second batch on the same writer. Each batch uses new decimal
+keys, starting at zero for the first batch and at the batch width for
+the second. This exercises conditional creation and cached page updates.
+
+### Fresh appends with simulated latency
+
+Run the [latency comparison](results.md#fresh-appends-with-simulated-latency)
+on a disk-backed temporary directory. This example measures the current
+writer once at each delay.
+
+```sh
+cargo test --locked --features test-support --test s3 --no-run
+bash benchmarks/rustfs.sh bash -ec '
+  for ms in 0 5 30; do
+    S3WAL_BENCH_RTT_MS=$ms cargo test --locked --features test-support \
+      --test s3 -- --nocapture --exact costs::fresh_batch_manifest_requests
+  done'
+```
+
+The [HTTP client](../tests/s3/requests.rs) adds half the requested delay
+before and half after each HTTP attempt. Concurrent requests can overlap.
+The test enables delay after opening the writer. Each line reports the
+batch number (zero for the first append), total HTTP attempts, logical
+manifest GETs and two times in microseconds. `us` covers the entire
+`append_keyed` call. `manifest_us` sums the time spent awaiting the
+manifest GET responses, including the injected delay and excluding any
+subsequent body reads. It is already part of `us`.
+
+To compare with `834bbeb`, use the same `tests/s3/costs.rs` and
+`tests/s3/meter.rs` in that checkout. Change the expected manifest
+GET count for 128 keys to two in the baseline test. Use separate build
+directories and run both test executables against the same RustFS server.
 
 ## Cold receipt lookups
 

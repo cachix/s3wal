@@ -106,9 +106,10 @@ caches on first use. Ordinary appends and replay can leave them absent.
    conditional PUT. The row fixes the payload digest, proposed position,
    fragment number, timestamp and upload ID. A member of an independent
    batch also carries the group upload ID and its index in the fragment.
-2. Check both the archive generation and the proposed slot against a
-   fresh manifest. If another writer took the slot, verify the winning
-   upload before moving the claim.
+2. Check the archive generation and proposed slot against a fresh
+   manifest. Large batches can use a read taken before step 1 under
+   the conditions below. If another writer took the slot, verify the
+   winning upload before moving the claim.
 3. After publication, replace the pending row with the payload digest and
    final position. A retry can recover a published upload from a pending
    row if the writer stopped before completing it.
@@ -120,8 +121,9 @@ caches on first use. Ordinary appends and replay can leave them absent.
 | `append_keyed` | One key per record. Some keys can succeed independently, so any subset can be retried. |
 
 Each `idempotency/claims/<page>` object holds up to 128 rows, indexed by
-the full SHA-256 key digest. A JSON body contains the sorted map and a
-`sealed` flag, followed by a big-endian CRC32 of the body. The high six
+the full SHA-256 key digest. A JSON body contains the sorted map, a
+`sealed` flag and a `retirements` counter, omitted when zero. A big-endian
+CRC32 of the body follows. The high six
 bits of the digest select one of 64 primary pages named `00` through
 `3f`. Each overflow level consumes the next two bits and appends a
 digit from `0` to `3`. Children are created only when needed. For
@@ -156,10 +158,15 @@ neighboring rows, including claims added after the scan. A crash can
 leave published rows in both locations. A later compaction can retire
 them. A fresh manifest read before claiming lets the writer resolve
 archived keys before changing any pages. Batches with more than 16
-remaining candidates always take this read. Compaction can still race
-the claims, so writers check the archive generation again after claiming
-and retire redundant rows together by page. Only obsolete immutable
-archive objects use bulk deletion.
+remaining candidates always take this read. They can skip the second
+manifest GET if every primary page accepts all its keys on the first
+conditional write, using a create or an ETag cached before the read.
+Each write removing rows increments the counter so retirement cannot
+restore an earlier ETag by restoring the same rows. The
+[recovery argument](recovery.md#independently-keyed-batches) explains
+why this proves absence. A reload, existing key or overflow requires
+the post-claim check before upload. Writers retire redundant rows
+together by page. Only obsolete immutable archive objects use bulk deletion.
 
 The index starts as a copy-on-write B+ tree. With hashed keys, a single
 batch can touch almost every leaf. The compactor buffers these updates in

@@ -76,8 +76,9 @@ The second comparison kept per-page cleanup in both builds. With more
 than 16 distinct keys left to claim, the new build reads the manifest
 before the first claim. If the archive changed, it resolves those keys
 against the new archive. This avoided every claim page request on the
-128-key retries. It costs one extra GET for new batches above that
-threshold on an active single writer.
+128-key retries. That build spent one extra GET for new batches above
+the threshold. The [follow-up](#manifest-reads-for-new-batches) removed
+that extra read for uncontended primary page writes.
 
 | Workload | Claim requests before / after | Manifest GETs before / after | Median ms before / after |
 | --- | ---: | ---: | ---: |
@@ -96,9 +97,70 @@ are outside the request counts. The new append timings varied widely,
 so compare the request counts for those rows. Host load also changed
 between experiments. Compare timings within each table.
 
-Small active batches can still claim against a cached manifest.
-Compaction can also complete between the first read and a claim.
-The post-claim check and per-page cleanup handle both cases.
+#### Manifest reads for new batches
+
+Both 128-key appends used **one manifest GET instead of two** in all
+five pairs. The first batch created pages. The second used the same
+writer with different keys. The writer can skip the second GET when
+every primary page accepts all its keys on the first conditional write.
+A page reload, existing key or overflow still requires a check before
+upload. See the [recovery argument](../docs/recovery.md#independently-keyed-batches).
+
+| New keys | Batch | Manifest GETs before / after | Median ms before / after |
+| ---: | --- | ---: | ---: |
+| 16 | First | 1 / 1 | 149.22 / 173.37 |
+| 16 | Second | 1 / 1 | 149.60 / 173.19 |
+| 128 | First | 2 / 1 | 499.96 / 528.22 |
+| 128 | Second | 2 / 1 | 497.98 / 530.91 |
+
+The [five paired trials](receipt-direct.csv) compared `834bbeb` with
+the updated writer using the [same workload](README.md#stale-writer-retries).
+Build order alternated on one disk-backed loopback RustFS 1.0.6 server.
+Each test used a fresh prefix, synthetic one-byte records, two CPUs,
+unoptimized builds and no added delay. Both builds made zero claim page
+requests for archived retries across one or 59 pages. Writers opened
+before compaction used one manifest GET per retry and those opened
+afterwards used none.
+
+Median times rose in this run, including for the unchanged 16-key
+path. First 128-key appends on the baseline ranged from 319 to
+1,203 ms. The measurements establish the request saving but do not
+show a latency improvement.
+
+#### Fresh appends with simulated latency
+
+Skipping one manifest GET saved **32.5 ms of manifest read time** at
+30 ms of added round-trip delay. The updated writer finished the whole
+128-key append sooner in 9 of 12 comparisons at that delay. The saving
+on manifest reads was consistent across all three settings. The effect
+on the full append varied considerably.
+
+| Added delay per HTTP attempt | Median time saved on manifest GETs | Median time saved on full append | Faster appends |
+| ---: | ---: | ---: | ---: |
+| 0 ms | 1.15 ms | 21.30 ms | 8/12 |
+| 5 ms | 6.69 ms | 15.75 ms | 7/12 |
+| 30 ms | 32.50 ms | 45.60 ms | 9/12 |
+
+Each row covers six pairs of runs with two 128-key appends per writer.
+For each trial and batch number, we subtracted the updated writer's
+time from the baseline's and took the median of those 12 differences.
+The first append used 121 HTTP attempts instead of 122. The second used
+115 instead of 116. The 16-key control kept the same counts in both
+builds, 27 and 35 respectively.
+
+At 30 ms, manifest read savings ranged from 31.6 to 33.8 ms. Full
+appends ranged from 504 ms slower to 132 ms faster. Even the 16-key
+control finished sooner in 9 of 12 comparisons at zero added delay.
+The full-append medians are too sensitive to local variation to predict
+a production speedup.
+
+The [raw measurements](receipt-direct-rtt.csv) compare `834bbeb`
+(`precheck`) and the updated writer (`direct`). Both used the same
+[test and HTTP delay settings](README.md#fresh-appends-with-simulated-latency)
+on one disk-backed loopback RustFS 1.0.6 server with fresh prefixes,
+synthetic one-byte records, unoptimized builds and two CPUs. We excluded
+one warm-up run per build, alternated which build ran first and used
+each ordering of the three delays once. All returned positions matched.
 
 ### Compaction after two large bursts
 

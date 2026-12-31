@@ -1,4 +1,4 @@
-use crate::{gc_recovery::open_with_profile, meter::metered, support};
+use crate::{gc_recovery::open_with_profile, meter::metered, requests::Requests, support};
 use s3wal::{Limits, LogPosition, Profile, SnapshotOptions, Storage};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
@@ -9,18 +9,34 @@ const SMALL: SnapshotOptions = SnapshotOptions {
 
 #[tokio::test]
 async fn fresh_batch_manifest_requests() {
+    let rtt_ms =
+        Requests::configured_rtt_ms(std::env::var_os("S3WAL_TEST_ENDPOINT").is_some()).unwrap();
     for width in [16, 128] {
-        let (disk, counts) = metered(support::store());
+        let requests = Requests::default();
+        let (disk, counts) = metered(support::store_with_connector(requests.clone()));
         let writer = s3wal::open(disk, "fresh").await.unwrap();
-        let entries = (0..width).map(|n| (n.to_string(), vec![23])).collect();
-        counts.manifest_gets.store(0, Relaxed);
-        let start = std::time::Instant::now();
-        let positions = writer.append_keyed(entries).await.unwrap();
-        let elapsed = start.elapsed().as_micros();
-        let gets = counts.manifest_gets.load(Relaxed);
-        eprintln!("fresh keys={width} manifest_gets={gets} us={elapsed}");
-        assert_eq!(positions.len(), width);
-        assert_eq!(gets, if width > 16 { 2 } else { 1 });
+        requests.rtt_ms.store(rtt_ms.into(), Relaxed);
+        for batch in 0..2 {
+            let first = batch * width;
+            let entries = (first..first + width)
+                .map(|n| (n.to_string(), vec![23]))
+                .collect();
+            counts.manifest_gets.store(0, Relaxed);
+            counts.manifest_get_us.store(0, Relaxed);
+            requests.take();
+            let start = std::time::Instant::now();
+            let positions = writer.append_keyed(entries).await.unwrap();
+            let elapsed = start.elapsed().as_micros();
+            let gets = counts.manifest_gets.load(Relaxed);
+            let manifest_us = counts.manifest_get_us.load(Relaxed);
+            let http = requests.take().iter().sum::<u64>();
+            eprintln!("fresh keys={width} batch={batch} manifest_gets={gets} us={elapsed} rtt_ms={rtt_ms} manifest_us={manifest_us} http={http}");
+            assert_eq!(positions.len(), width);
+            for (i, position) in positions.iter().enumerate() {
+                assert_eq!(*position, LogPosition::from_offset((first + i + 1) as u64));
+            }
+            assert_eq!(gets, 1);
+        }
     }
 }
 
