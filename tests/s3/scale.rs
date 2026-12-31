@@ -35,6 +35,75 @@ async fn check_batch(writer: &s3wal::S3LogWriter, start: usize, n: usize) {
     }
 }
 
+#[tokio::test]
+async fn mixed_retry_after_retirement_keeps_new_keys_together() {
+    use s3wal::Profile;
+    for profile in [Profile::Latency, Profile::MultiWriter] {
+        let (disk, counts) = crate::meter::metered(support::store());
+        let writer = s3wal::open_with_profile(disk.clone(), PREFIX, "owner", profile)
+            .await
+            .unwrap();
+        let old = writer.append_once("old", vec![7]).await.unwrap();
+        assert_eq!(writer.compact_receipts().await.unwrap(), 1);
+        let mut batch = keyed_entries(0, 128);
+        batch.insert(64, ("old".into(), vec![7]));
+        counts.fragment_puts.store(0, Ordering::Relaxed);
+        let mut positions = writer.append_keyed(batch.clone()).await.unwrap();
+        assert_eq!(positions.remove(64), old);
+        assert_eq!(
+            positions,
+            (2..=129).map(LogPosition::from_offset).collect::<Vec<_>>()
+        );
+        assert_eq!(counts.fragment_puts.load(Ordering::Relaxed), 1);
+
+        // A peer can retire recent keys too. Detect conflicts before
+        // publishing any new entries that precede them in this call.
+        assert_eq!(
+            compact_receipts(&Storage::new(disk), PREFIX).await.unwrap(),
+            128
+        );
+        batch[0] = ("new".into(), vec![1]);
+        batch[1].1 = vec![2];
+        assert!(matches!(
+            writer.append_keyed(batch).await,
+            Err(Error::IdempotencyConflict)
+        ));
+        assert_eq!(counts.fragment_puts.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn interleaved_retries_read_each_live_group_once_per_pass() {
+    let (disk, counts) = crate::meter::metered(support::store());
+    // Separate writers leave all eight groups live on disk, exceeding
+    // the reader's four-entry cache. Alternate groups on every record.
+    for group in 0..8 {
+        let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        check_batch(&writer, group * 64, 64).await;
+        writer.close().await.unwrap();
+    }
+    let reader = s3wal::open(disk, PREFIX).await.unwrap();
+    // Opening a writer probes for an unpublished tail fragment.
+    counts.fragment_gets.store(0, Ordering::Relaxed);
+    let ids = (0..512).map(|i| (i % 8) * 64 + i / 8).collect::<Vec<u64>>();
+    // The second pass covers the recent-key lookup on the same handle.
+    for slice in [&ids[..], &ids[256..]] {
+        counts.group_gets.store(0, Ordering::Relaxed);
+        let batch = slice.iter().map(|id| (id.to_string(), vec![23])).collect();
+        let positions = reader.append_keyed(batch).await.unwrap();
+        assert_eq!(
+            positions,
+            slice
+                .iter()
+                .map(|id| LogPosition::from_offset(id + 1))
+                .collect::<Vec<_>>()
+        );
+        assert!(counts.group_gets.load(Ordering::Relaxed) <= 8);
+    }
+    assert_eq!(counts.fragment_puts.load(Ordering::Relaxed), 8);
+    assert_eq!(counts.fragment_gets.load(Ordering::Relaxed), 0);
+}
+
 // Measure page rewrites as the same log fills, including the first batch
 // after retirement. Check the positions again through a fresh handle.
 #[tokio::test]

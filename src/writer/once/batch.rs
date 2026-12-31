@@ -1,7 +1,7 @@
 //! Independent keys can share one fragment. Individual retries race that upload
 //! at the same slot, so a partial set of claims survives a writer crash.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::{future::try_join_all, StreamExt};
@@ -13,6 +13,9 @@ use crate::{Error, LogPosition, ManifestManager, ManifestManagerFactory, Profile
 
 // Bound concurrent requests regardless of the number of records.
 const RECEIPT_CONCURRENCY: usize = 16;
+// Admission and receipt selection are independent of request concurrency.
+const WIDE_BATCH_MIN: usize = 17;
+const SHARED_MIN_PAGES: usize = 16;
 
 // A stale primary costs two extra requests (failed PUT and GET). Reading
 // first costs one. With 48 independent keys a peer touches about 34 of
@@ -38,35 +41,44 @@ impl Candidate {
             ..group.clone()
         }
     }
+}
 
-    async fn completed(
-        &self,
-        writer: &S3LogWriter,
-        row: &Row,
-        missing: &mut HashSet<[u8; 16]>,
-    ) -> Result<Option<LogPosition>, Error> {
+// Keep members of the same upload adjacent even when the caller alternates
+// between more groups than the cache holds. Only the indices and borrowed
+// claims outlive a lookup. Missing groups still require per-key recovery.
+async fn resolve_existing<'a>(
+    writer: &S3LogWriter,
+    rows: impl Iterator<Item = (usize, &'a Candidate, &'a Row)>,
+    positions: &mut [Option<LogPosition>],
+) -> Result<(), Error> {
+    let mut groups = BTreeMap::new();
+    for (i, key, row) in rows {
         match row {
             Row::Pending(receipt) => {
-                let Some(member) = receipt.member.as_ref().filter(|m| m.shared) else {
-                    return Ok(None);
-                };
-                // Limit a missing group to one probe in this pass. Recovery
-                // rechecks each unresolved member against current storage.
-                if missing.contains(&member.upload_id) {
-                    return Ok(None);
+                if let Some(member) = receipt.member.as_ref().filter(|m| m.shared) {
+                    groups
+                        .entry(member.upload_id)
+                        .or_insert_with(Vec::new)
+                        .push((i, key, receipt));
                 }
-                let at = writer
-                    .group_position(&self.key_hash, &self.payload, receipt)
-                    .await?;
-                if at.is_none() {
-                    missing.insert(member.upload_id);
-                }
-                Ok(at)
             }
-            Row::Committed(digest, position) if digest == &self.payload => Ok(Some(*position)),
-            Row::Committed(..) => Err(Error::IdempotencyConflict),
+            Row::Committed(digest, position) if digest == &key.payload => {
+                positions[i] = Some(*position)
+            }
+            Row::Committed(..) => return Err(Error::IdempotencyConflict),
         }
     }
+    for members in groups.into_values() {
+        for (i, key, receipt) in members {
+            positions[i] = writer
+                .group_position(&key.key_hash, &key.payload, receipt)
+                .await?;
+            if positions[i].is_none() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Claim {
@@ -106,7 +118,7 @@ async fn completed(
 ) -> Result<Vec<Option<LogPosition>>, Error> {
     let factory = &writer.new_manifest_publisher;
     let mut positions = vec![None; keys.len()];
-    let mut missing = HashSet::new();
+    let mut existing = Vec::new();
     for chunk in groups(keys).chunks(RECEIPT_CONCURRENCY) {
         let loaded = try_join_all(chunk.iter().map(|indices| async {
             let hashes: Vec<_> = indices.iter().map(|&i| keys[i].key_hash.as_str()).collect();
@@ -120,14 +132,16 @@ async fn completed(
         for (indices, pages) in chunk.iter().zip(loaded) {
             for (&i, page) in indices.iter().zip(pages) {
                 if let Some(page) = page {
-                    let key = &keys[i];
-                    positions[i] = key
-                        .completed(writer, &page.body.rows[&key.key_hash], &mut missing)
-                        .await?;
+                    existing.push((i, page));
                 }
             }
         }
     }
+    let rows = existing.iter().map(|(i, page)| {
+        let key = &keys[*i];
+        (*i, key, &page.body.rows[&key.key_hash])
+    });
+    resolve_existing(writer, rows, &mut positions).await?;
     Ok(positions)
 }
 
@@ -317,7 +331,7 @@ impl S3LogWriter {
         if checked.is_some() {
             resolve_archived(self, &mut keys, &mut positions).await?;
         }
-        let (recent, mut candidates): (Vec<_>, Vec<_>) = {
+        let (mut recent, mut candidates): (Vec<_>, Vec<_>) = {
             let mut hints = self.hints();
             keys.into_iter()
                 .partition(|key| hints.touch_recent(&key.key_hash))
@@ -325,16 +339,26 @@ impl S3LogWriter {
         // The local history is a hint. Verify every payload against storage
         // before removing a recent key from the proposed fragment.
         for (key, at) in recent.iter().zip(completed(self, &recent).await?) {
-            if at.is_none() {
+            positions[key.input] = at;
+        }
+        recent.retain(|key| positions[key.input].is_none());
+        if !recent.is_empty() {
+            // Compaction can retire recent rows without updating this
+            // writer's archive view. Check the new generation for both
+            // sets before considering recovery one record at a time.
+            self.refresh_generation().await?;
+            checked = self.receipt_index().await?;
+            resolve_archived(self, &mut recent, &mut positions).await?;
+            if !recent.is_empty() {
                 return Ok(None);
             }
-            positions[key.input] = at;
+            resolve_archived(self, &mut candidates, &mut positions).await?;
         }
         if candidates.is_empty() {
             return Ok(positions.into_iter().collect());
         }
 
-        let wide = candidates.len() > RECEIPT_CONCURRENCY;
+        let wide = candidates.len() >= WIDE_BATCH_MIN;
         let started;
         let (mut manager, fresh) = if wide {
             self.admit_claim().await;
@@ -385,8 +409,9 @@ impl S3LogWriter {
         let mut claims = Vec::with_capacity(candidates.len());
         let groups = groups(&candidates);
         // Keep small, concentrated or oversized batches on page completion.
-        let eligible =
-            wide && groups.len() >= RECEIPT_CONCURRENCY && candidates.len() <= super::archive::PAGE;
+        let eligible = wide
+            && groups.len() >= SHARED_MIN_PAGES
+            && candidates.len() <= super::archive::MAX_GROUP_MEMBERS;
         let refresh_primary = eligible
             && turn.waited
             && manifest.fragments.last().is_some_and(|f| {
@@ -423,7 +448,6 @@ impl S3LogWriter {
             }
         }
         let mut existing = Vec::new();
-        let mut missing = HashSet::new();
         for ((key, receipt), tag) in candidates.into_iter().zip(proposed).zip(tags) {
             self.remember_key(key.key_hash.clone());
             let tag = tag.ok_or(Error::InvalidReceipt)?;
@@ -431,16 +455,22 @@ impl S3LogWriter {
             if row == &receipt {
                 claims.push(Claim { key, receipt, tag });
             } else {
-                positions[key.input] = key.completed(self, row, &mut missing).await?;
-                existing.push(key);
+                existing.push((key, tag));
             }
         }
         if !existing.is_empty() {
-            if existing.iter().any(|key| positions[key.input].is_none()) {
+            let rows = existing
+                .iter()
+                .map(|(key, page)| (key.input, key, &page.body.rows[&key.key_hash]));
+            resolve_existing(self, rows, &mut positions).await?;
+            if existing
+                .iter()
+                .any(|(key, _)| positions[key.input].is_none())
+            {
                 if self.options.profile != Profile::MultiWriter || claims.len() < 2 {
                     return Ok(None);
                 }
-                for key in existing {
+                for (key, _) in existing {
                     if positions[key.input].is_none() {
                         let (name, data) = entries[key.input];
                         positions[key.input] = Some(

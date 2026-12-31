@@ -9,6 +9,9 @@ use bytes::Bytes;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 5] = b"S3WG\x01";
+// Part of the on-disk S3WG v1 format, independent of archive page tuning.
+pub(in crate::writer::once) const MAX_GROUP_MEMBERS: usize = 4096;
+const _: () = assert!(MAX_GROUP_MEMBERS <= super::GROUP);
 const HEADER: usize = MAGIC.len() + 16 + 8;
 const WIDTH: usize = 64;
 type Row = [u8; WIDTH];
@@ -31,7 +34,7 @@ fn encode<'a>(
     start: LogPosition,
     rows: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
 ) -> Result<Bytes, Error> {
-    if !(1..=super::PAGE).contains(&rows.len()) {
+    if !(1..=MAX_GROUP_MEMBERS).contains(&rows.len()) {
         return Err(Error::InvalidReceipt);
     }
     let mut bytes = Vec::with_capacity(HEADER + rows.len() * WIDTH + 4);
@@ -61,7 +64,7 @@ impl Group {
         let start = u64::from_be_bytes(header[HEADER - 8..].try_into().unwrap());
         if !header.starts_with(MAGIC)
             || &header[MAGIC.len()..HEADER - 8] != id
-            || !(1..=super::PAGE).contains(&rows.len())
+            || !(1..=MAX_GROUP_MEMBERS).contains(&rows.len())
             || !extra.is_empty()
             || start.checked_add(rows.len() as u64).is_none()
             || crc32fast::hash(bytes) != u32::from_be_bytes(*crc)
@@ -221,7 +224,7 @@ mod tests {
         assert!(decode(id, duplicate).unwrap().entries().is_err());
         let overflow = encode(&id, LogPosition::MAX, [row].into_iter()).unwrap();
         assert!(decode(id, overflow).is_err());
-        assert!(encode(&id, start, std::iter::repeat_n(row, PAGE + 1)).is_err());
+        assert!(encode(&id, start, std::iter::repeat_n(row, MAX_GROUP_MEMBERS + 1)).is_err());
         assert_eq!(decode(id, body).unwrap().entries().unwrap()[&key].1, start);
     }
 

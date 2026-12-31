@@ -18,6 +18,8 @@ pub(crate) struct Counts {
     pub(crate) snapshot_puts: AtomicUsize,
     pub(crate) snapshot_gets: AtomicUsize,
     pub(crate) fragment_gets: AtomicUsize,
+    pub(crate) fragment_puts: AtomicUsize,
+    pub(crate) group_gets: AtomicUsize,
     pub(crate) claim_puts: AtomicUsize,
     pub(crate) claim_gets: AtomicUsize,
     pub(crate) claim_bytes: AtomicUsize,
@@ -50,6 +52,8 @@ impl ObjectStore for Meter {
             self.counts
                 .largest
                 .fetch_max(data.content_length(), Relaxed);
+        } else if path.as_ref().ends_with(".s3wal") {
+            self.counts.fragment_puts.fetch_add(1, Relaxed);
         } else if path.as_ref().contains("/snapshot/") {
             self.counts
                 .snapshot_bytes
@@ -78,6 +82,9 @@ impl ObjectStore for Meter {
         }
         if path.as_ref().ends_with(".s3wal") {
             self.counts.fragment_gets.fetch_add(1, Relaxed);
+        }
+        if path.as_ref().contains("/idempotency/groups/") {
+            self.counts.group_gets.fetch_add(1, Relaxed);
         }
         if path.as_ref().contains("/idempotency/claims/") {
             self.counts.claim_gets.fetch_add(1, Relaxed);

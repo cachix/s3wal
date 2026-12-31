@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
-pub(super) const PAGE: usize = 4096;
+const PAGE: usize = 4096;
 // Only level zero carries membership filters. Keep those GETs small and
 // give the cheaper routing levels room to cover the same key space.
 const LEAF_LINKS: usize = 8;
@@ -31,6 +31,7 @@ mod packed;
 mod runs;
 mod xor8;
 pub(crate) use group::valid_group;
+pub(super) use group::MAX_GROUP_MEMBERS;
 use packed::Page;
 use runs::Index;
 type Entries = BTreeMap<String, (String, LogPosition)>;
