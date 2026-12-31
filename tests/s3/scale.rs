@@ -255,3 +255,51 @@ async fn two_compactors_with_an_active_writer_and_collector() {
         26
     );
 }
+
+// Keep timing out of assertions. Counts include SDK retries on the wire.
+#[tokio::test]
+#[ignore = "request and storage costs of independent claims on RustFS"]
+async fn receipt_page_costs() {
+    assert!(std::env::var_os("S3WAL_TEST_ENDPOINT").is_some());
+    for (batches, width) in [(1usize, 16usize), (32, 16), (1, 512), (1, 2048)] {
+        let requests = Requests {
+            timeout: Some(std::time::Duration::from_secs(120)),
+            ..Default::default()
+        };
+        let disk = support::store_with_connector(requests.clone());
+        let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        let entry = |i: usize| (format!("order-{i}"), (i as u64).to_be_bytes().to_vec());
+        let n = batches * width;
+        requests.take();
+        let start = Instant::now();
+        for from in (0..n).step_by(width) {
+            let at = writer
+                .append_keyed((from..from + width).map(entry).collect())
+                .await
+                .unwrap();
+            assert!(at
+                .iter()
+                .enumerate()
+                .all(|(i, p)| p.offset() == (from + i + 1) as u64));
+        }
+        let write_ms = start.elapsed().as_millis();
+        let write = requests.take();
+        let before = footprint(disk.as_ref()).await;
+        requests.take();
+        let start = Instant::now();
+        assert_eq!(writer.compact_receipts().await.unwrap(), n);
+        let compact_ms = start.elapsed().as_millis();
+        let compact = requests.take();
+        let after = footprint(disk.as_ref()).await;
+        writer.close().await.unwrap();
+        let reader = s3wal::open(disk, PREFIX).await.unwrap();
+        for i in [0, n / 2, n - 1] {
+            let (key, data) = entry(i);
+            assert_eq!(
+                reader.append_once(&key, data).await.unwrap().offset(),
+                (i + 1) as u64
+            );
+        }
+        eprintln!("receipts batches={batches} width={width} write={write:?} compact={compact:?} before={before:?} after={after:?} write_ms={write_ms} compact_ms={compact_ms}");
+    }
+}

@@ -1,6 +1,9 @@
 mod coalesce;
 mod once;
-pub use once::archive::{cleanup_receipt_archive, compact_receipts};
+pub use once::archive::{
+    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options,
+    ReceiptCompactionOptions,
+};
 pub(crate) use once::{archive::valid_hash, hash, turn::valid_ticket};
 
 use std::future::Future;
@@ -181,6 +184,40 @@ pub struct LogWriter<
 }
 
 impl crate::S3LogWriter {
+    /// Archive completed idempotency keys for this log. See [crate::compact_receipts].
+    pub async fn compact_receipts(&self) -> Result<usize, Error> {
+        self.compact_receipts_with_options(ReceiptCompactionOptions::default())
+            .await
+    }
+
+    /// Archive completed keys with per-call limits on reads and deletes.
+    /// See [crate::compact_receipts_with_options] for retry behavior.
+    ///
+    /// ```no_run
+    /// # async fn compact(log: &s3wal::S3LogWriter) -> Result<(), s3wal::Error> {
+    /// use std::num::NonZeroUsize;
+    /// let options = s3wal::ReceiptCompactionOptions::default()
+    ///     .with_read_limit(NonZeroUsize::new(16).unwrap())
+    ///     .with_delete_batches(NonZeroUsize::new(256).unwrap(), NonZeroUsize::new(2).unwrap());
+    /// let retired = log.compact_receipts_with_options(options).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn compact_receipts_with_options(
+        &self,
+        options: ReceiptCompactionOptions,
+    ) -> Result<usize, Error> {
+        let _permit = self.admit().await?;
+        let (store, prefix) = self.new_manifest_publisher.manifest_target();
+        once::archive::compact_with_cache(store, prefix, Some(&self.archive), options).await
+    }
+
+    /// Reclaim abandoned receipt pages for this log. See [crate::cleanup_receipt_archive].
+    pub async fn cleanup_receipt_archive(&self) -> Result<usize, Error> {
+        let _permit = self.admit().await?;
+        let (store, prefix) = self.new_manifest_publisher.manifest_target();
+        cleanup_receipt_archive(store, prefix).await
+    }
+
     // Both factories have already validated the prefix when opening this
     // writer. The stream can own a reader without borrowing the writer.
     pub(crate) fn stream_reader(&self) -> LogReader {
@@ -207,8 +244,33 @@ impl<
             .await
     }
 
+    fn from_factories(
+        options: LogWriterOptions,
+        writer: &str,
+        new_fragment_publisher: FP,
+        new_manifest_publisher: MP,
+        fragment_attributes: Option<Attributes>,
+    ) -> Self {
+        let inner = EpochWriter::default();
+        let writer = writer.to_string();
+        let reopen_protection = tokio::sync::Mutex::new(());
+        Self {
+            options,
+            writer,
+            new_fragment_publisher,
+            new_manifest_publisher,
+            _phantom_p: std::marker::PhantomData,
+            inner: Mutex::new(inner),
+            archive: Default::default(),
+            snapshots: Default::default(),
+            keyed: Default::default(),
+            lifecycle: Default::default(),
+            reopen_protection,
+            fragment_attributes,
+        }
+    }
+
     /// Open the log, possibly writing a new manifest to recover it.
-    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         options: LogWriterOptions,
         writer: &str,
@@ -216,29 +278,18 @@ impl<
         new_manifest_publisher: MP,
         fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
-        let inner = EpochWriter::default();
-        let writer = writer.to_string();
-        let reopen_protection = tokio::sync::Mutex::new(());
-        let this = Self {
+        let this = Self::from_factories(
             options,
             writer,
             new_fragment_publisher,
             new_manifest_publisher,
-            _phantom_p: std::marker::PhantomData,
-            inner: Mutex::new(inner),
-            archive: Default::default(),
-            snapshots: Default::default(),
-            keyed: Default::default(),
-            lifecycle: Default::default(),
-            reopen_protection,
             fragment_attributes,
-        };
+        );
         this.ensure_open().await?;
         Ok(this)
     }
 
     /// Open or try once to initialize the log.
-    #[allow(clippy::too_many_arguments)]
     pub async fn open_or_initialize(
         options: LogWriterOptions,
         writer: &str,
@@ -246,23 +297,13 @@ impl<
         new_manifest_publisher: MP,
         fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
-        let inner = EpochWriter::default();
-        let writer = writer.to_string();
-        let reopen_protection = tokio::sync::Mutex::new(());
-        let this = Self {
+        let this = Self::from_factories(
             options,
             writer,
             new_fragment_publisher,
             new_manifest_publisher,
-            _phantom_p: std::marker::PhantomData,
-            inner: Mutex::new(inner),
-            archive: Default::default(),
-            snapshots: Default::default(),
-            keyed: Default::default(),
-            lifecycle: Default::default(),
-            reopen_protection,
             fragment_attributes,
-        };
+        );
         let mut last_err = None;
         for _ in 0..3 {
             match this.ensure_open().await {

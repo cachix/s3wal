@@ -57,7 +57,10 @@ pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use replay::{Record, RecordStream};
 pub use snapshot_cache::SnapshotCache;
 pub use storage::{ETag, Storage, StorageError};
-pub use writer::{cleanup_receipt_archive, compact_receipts, now_micros, LogWriter, MarkDirty};
+pub use writer::{
+    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options, now_micros,
+    LogWriter, MarkDirty, ReceiptCompactionOptions,
+};
 
 /// A writer backed by one S3-compatible bucket.
 pub type S3LogWriter =

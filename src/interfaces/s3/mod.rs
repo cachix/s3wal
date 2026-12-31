@@ -237,11 +237,11 @@ async fn uncached_snapshot_load(
 }
 
 // Keep the version on the root object so an incompatible writer cannot
-// silently publish a mixture of fragment formats under the same prefix.
+// silently publish a mixture of storage formats under the same prefix.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum StoredManifest<T> {
-    #[serde(rename = "s3wal-v2")]
-    V2(T),
+    #[serde(rename = "s3wal-v3")]
+    V3(T),
     #[serde(rename = "s3wal-initializing")]
     Initializing(String),
 }
@@ -312,7 +312,7 @@ impl<'a> ManifestReservation<'a> {
 }
 
 // Paths and sequence numbers are not covered by the logical record checksum.
-// Only follow the names the v2 writer would generate under this log prefix.
+// Only follow the names the writer would generate under this log prefix.
 pub(crate) fn validate_paths(
     pointers: &[SnapshotPointer],
     fragments: &[Fragment],
@@ -358,7 +358,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
 
 pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
     validate_manifest(manifest)?;
-    serde_json::to_vec(&StoredManifest::V2(manifest))
+    serde_json::to_vec(&StoredManifest::V3(manifest))
         .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e}")))
 }
 
@@ -367,7 +367,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
     let stored = serde_json::from_slice(bytes).map_err(|e| {
         Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
     })?;
-    let StoredManifest::V2(manifest) = stored else {
+    let StoredManifest::V3(manifest) = stored else {
         return Err(Error::InitializationIncomplete);
     };
     validate_manifest(&manifest)?;
@@ -518,8 +518,8 @@ pub async fn read_fragment(
 }
 
 #[test]
-fn writer_preserves_the_frozen_v2_manifest_fields() {
-    let bytes = include_bytes!("../../../tests/fixtures/v2/manifest/MANIFEST");
+fn writer_preserves_the_frozen_v3_manifest_fields() {
+    let bytes = include_bytes!("../../../tests/fixtures/v3/manifest/MANIFEST");
     let manifest = decode_manifest(bytes).unwrap();
     let encoded = encode_manifest(&manifest).unwrap();
     let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
@@ -532,6 +532,6 @@ fn compaction_keeps_the_same_manifest_format() {
     manifest.receipt_archive = Some("ab".repeat(32));
     let encoded = encode_manifest(&manifest).unwrap();
     let root: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(root["s3wal-v2"]["receipt_archive"], "ab".repeat(32));
+    assert_eq!(root["s3wal-v3"]["receipt_archive"], "ab".repeat(32));
     assert_eq!(decode_manifest(&encoded).unwrap(), manifest);
 }

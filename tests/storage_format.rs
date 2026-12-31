@@ -1,4 +1,4 @@
-//! Read frozen v2 log objects with the equivalent shared cursor registry.
+//! Read frozen v3 objects without rewriting them.
 //! See fixtures/README.md for the source revision and expected contents.
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use s3wal::{
 };
 use serde_json::{json, Value};
 
-const ROOT: &[u8] = include_bytes!("fixtures/v2/manifest/MANIFEST");
+const ROOT: &[u8] = include_bytes!("fixtures/v3/manifest/MANIFEST");
 const MANIFEST: &str = "log/manifest/MANIFEST";
 
 fn pos(n: u64) -> LogPosition {
@@ -18,9 +18,15 @@ fn pos(n: u64) -> LogPosition {
 }
 
 async fn restore() -> (Arc<InMemory>, Storage) {
+    restore_fixture("v3").await
+}
+
+async fn restore_fixture(fixture: &str) -> (Arc<InMemory>, Storage) {
     let store = Arc::new(InMemory::new());
     let storage = Storage::new(store.clone());
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -35,17 +41,6 @@ async fn restore() -> (Arc<InMemory>, Storage) {
                     .unwrap()
                     .replace('\\', "/");
                 let bytes = std::fs::read(path).unwrap();
-                let (key, bytes) = if key == "cursor/compaction.json" {
-                    let registry = include_bytes!("fixtures/registry-v1/cursor/REGISTRY");
-                    let decoded: Value = serde_json::from_slice(registry).unwrap();
-                    assert_eq!(
-                        decoded["cursors"]["compaction"]["cursor"],
-                        serde_json::from_slice::<Value>(&bytes).unwrap()
-                    );
-                    ("cursor/REGISTRY".to_string(), registry.to_vec())
-                } else {
-                    (key, bytes)
-                };
                 storage
                     .put_bytes(&format!("log/{key}"), bytes, Default::default())
                     .await
@@ -54,6 +49,44 @@ async fn restore() -> (Arc<InMemory>, Storage) {
         }
     }
     (store, storage)
+}
+
+#[tokio::test]
+async fn frozen_receipts_survive_collection_and_recompaction() {
+    let (store, storage) = restore_fixture("archive").await;
+    let log = open(store.clone(), "log").await.unwrap();
+    let orders: Vec<_> = (0..16u8).map(|i| (format!("order-{i}"), vec![i])).collect();
+    let positions: Vec<_> = (1..=16).map(pos).collect();
+    let batch = vec![vec![16], vec![17]];
+    assert_eq!(log.append_keyed(orders.clone()).await.unwrap(), positions);
+    assert_eq!(
+        log.append_many_once("pair", batch.clone()).await.unwrap(),
+        pos(17)
+    );
+    assert!(matches!(
+        log.append_once("pair", vec![16]).await,
+        Err(Error::IdempotencyConflict)
+    ));
+    assert_eq!(log.append_once("next", vec![18]).await.unwrap(), pos(19));
+    assert_eq!(log.compact_receipts().await.unwrap(), 1);
+    assert_eq!(log.cleanup_receipt_archive().await.unwrap(), 0);
+    log.close().await.unwrap();
+
+    let manifest = decode_manifest(&storage.get(MANIFEST).await.unwrap()).unwrap();
+    let root = format!(
+        "log/idempotency/archive/{}",
+        manifest.receipt_archive.unwrap()
+    );
+    assert!(storage.get(&root).await.unwrap().starts_with(b"S3WD\x03"));
+    let log = open(store, "log").await.unwrap();
+    assert_eq!(log.append_keyed(orders).await.unwrap(), positions);
+    assert_eq!(log.append_many_once("pair", batch).await.unwrap(), pos(17));
+    assert_eq!(log.append_once("next", vec![18]).await.unwrap(), pos(19));
+    assert_eq!(
+        reader(&storage).await.next_write_timestamp().await.unwrap(),
+        pos(20)
+    );
+    log.close().await.unwrap();
 }
 
 async fn reader(storage: &Storage) -> LogReader {
@@ -70,7 +103,7 @@ async fn overwrite(storage: &Storage, key: &str, body: &impl serde::Serialize) {
 }
 
 #[tokio::test]
-async fn v2_replay_reconcile_append_collect_and_reopen() {
+async fn v3_replay_reconcile_append_collect_and_reopen() {
     let (store, storage) = restore().await;
     let reader = reader(&storage).await;
     let manifest = decode_manifest(ROOT).unwrap();
@@ -157,7 +190,7 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
     let reader = reader(&storage).await;
     let before = reader.manifest_and_witness().await.unwrap().unwrap();
     let mut json: Value = serde_json::from_slice(ROOT).unwrap();
-    json["s3wal-v2"]["fragments"][0]["seq_no"] = json!(10);
+    json["s3wal-v3"]["fragments"][0]["seq_no"] = json!(10);
     overwrite(&storage, MANIFEST, &json).await;
     let (_, tag) = storage.get_with_e_tag(MANIFEST).await.unwrap();
     assert!(matches!(
@@ -172,7 +205,7 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
 }
 
 #[test]
-fn rejects_bad_v2_roots_and_unsupported_versions() {
+fn rejects_bad_v3_roots_and_unsupported_versions() {
     let original: Value = serde_json::from_slice(ROOT).unwrap();
     for (pointer, value) in [
         ("/initial_seq_no", json!(0)),
@@ -191,7 +224,7 @@ fn rejects_bad_v2_roots_and_unsupported_versions() {
         ("/fragments", json!([])),
     ] {
         let mut bad = original.clone();
-        *bad["s3wal-v2"].pointer_mut(pointer).unwrap() = value;
+        *bad["s3wal-v3"].pointer_mut(pointer).unwrap() = value;
         assert!(
             matches!(
                 decode_manifest(&serde_json::to_vec(&bad).unwrap()),
@@ -201,16 +234,39 @@ fn rejects_bad_v2_roots_and_unsupported_versions() {
         );
     }
     for bad in [
-        original["s3wal-v2"].clone(),
-        json!({"s3wal-v1":original["s3wal-v2"]}),
-        json!({"s3wal-v3":original["s3wal-v2"]}),
-        json!({"s3wal-v4":original["s3wal-v2"]}),
+        original["s3wal-v3"].clone(),
+        json!({"s3wal-v1":original["s3wal-v3"]}),
+        json!({"s3wal-v2":original["s3wal-v3"]}),
+        json!({"s3wal-v4":original["s3wal-v3"]}),
     ] {
         assert!(matches!(
             decode_manifest(&serde_json::to_vec(&bad).unwrap()),
             Err(Error::CorruptManifest(_))
         ));
     }
+}
+
+#[tokio::test]
+async fn unsupported_manifest_stops_writes_and_receipt_retirement() {
+    let (store, storage) = restore().await;
+    let root: Value = serde_json::from_slice(ROOT).unwrap();
+    let previous = json!({"s3wal-v2":root["s3wal-v3"]});
+    overwrite(&storage, MANIFEST, &previous).await;
+    let keys = storage.list_prefix("log/idempotency").await.unwrap();
+    assert!(!keys.is_empty());
+    assert!(matches!(
+        open(store, "log").await,
+        Err(Error::CorruptManifest(_))
+    ));
+    assert!(matches!(
+        s3wal::compact_receipts(&storage, "log").await,
+        Err(Error::CorruptManifest(_))
+    ));
+    assert_eq!(storage.list_prefix("log/idempotency").await.unwrap(), keys);
+    assert_eq!(
+        *storage.get(MANIFEST).await.unwrap(),
+        serde_json::to_vec(&previous).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -223,7 +279,7 @@ async fn full_scrub_checks_the_sequence_between_leaves_and_the_tail() {
     tail.seq_no = FragmentSeqNo::from_u64(10);
     tail.path = unprefixed_fragment_path(tail.seq_no);
     manifest.scrub().unwrap();
-    overwrite(&storage, MANIFEST, &json!({"s3wal-v2":manifest})).await;
+    overwrite(&storage, MANIFEST, &json!({"s3wal-v3":manifest})).await;
     let reader = reader(&storage).await;
     let errors = reader.scrub(Limits::UNLIMITED).await.unwrap_err();
     assert!(
@@ -280,7 +336,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
     let mut root = decode_manifest(ROOT).unwrap();
     let pointer = &root.snapshots[1];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v2")
+        .join("tests/fixtures/v3")
         .join(&pointer.path_to_snapshot);
     let leaf: Snapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     root.initial_offset = Some(pointer.start);
@@ -307,7 +363,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
             ScrubError::NonContiguousFragments { .. }
         ));
         assert!(matches!(
-            decode_manifest(&serde_json::to_vec(&json!({"s3wal-v2":bad})).unwrap()),
+            decode_manifest(&serde_json::to_vec(&json!({"s3wal-v3":bad})).unwrap()),
             Err(Error::CorruptManifest(_))
         ));
     }

@@ -150,9 +150,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_matches_the_frozen_v2_fragment_byte_for_byte() {
+    fn writer_matches_the_frozen_v3_fragment_byte_for_byte() {
         let expected = include_bytes!(
-            "../tests/fixtures/v2/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
+            "../tests/fixtures/v3/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
         );
         let upload_id = [
             160, 42, 139, 111, 128, 187, 73, 88, 183, 83, 158, 110, 238, 93, 105, 89,

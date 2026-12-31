@@ -253,6 +253,103 @@ fn network() -> (Arc<Gate>, Arc<Storage>) {
     measured(crate::support::store())
 }
 
+#[tokio::test]
+async fn limited_compaction_leaves_the_writer_available() {
+    let (gate, store) = network();
+    let writer = open(&store, "compact").await;
+    let records = vec![("a", vec![1]), ("b", vec![2]), ("c", vec![3])];
+    let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let reads = gate.reads.load(Ordering::Relaxed);
+    let options =
+        s3wal::ReceiptCompactionOptions::default().with_read_limit(std::num::NonZeroUsize::MIN);
+    let compact = gate
+        .hold(
+            At::ReceiptRead,
+            writer.compact_receipts_with_options(options),
+        )
+        .await;
+    // With a single slot, no other receipt can start while this one is held.
+    assert_eq!(gate.reads.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(writer.append(vec![4]).await.unwrap(), pos(4));
+    gate.resume.notify_one();
+    assert_eq!(compact.await.unwrap(), records.len());
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn receipt_delete_batches_are_per_call_and_include_the_last_partial_batch() {
+    use std::num::NonZeroUsize;
+    let requests = crate::requests::Requests::default();
+    let disk = crate::support::store_with_connector(requests.clone());
+    let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+    let batch = NonZeroUsize::new(256).unwrap();
+    let options = s3wal::ReceiptCompactionOptions::default()
+        .with_read_limit(NonZeroUsize::new(16).unwrap())
+        .with_delete_batches(batch, NonZeroUsize::new(2).unwrap());
+    // Maintenance jobs must still be usable from multithreaded executors.
+    fn assert_send(_: impl Send) {}
+    assert_send(writer.compact_receipts_with_options(options));
+    assert_send(writer.cleanup_receipt_archive());
+    assert_send(s3wal::compact_receipts_with_options(
+        &Storage::new(disk.clone()),
+        PREFIX,
+        options,
+    ));
+    for round in 0..2 {
+        let records: Vec<_> = (0..2 * batch.get() + 1)
+            .map(|i| (format!("group-{round}-{i}"), i.to_be_bytes().to_vec()))
+            .collect();
+        let positions = writer.append_keyed(records.clone()).await.unwrap();
+        requests.take();
+        let count = if round == 0 {
+            writer.compact_receipts_with_options(options).await.unwrap()
+        } else {
+            writer.compact_receipts().await.unwrap()
+        };
+        assert_eq!(count, records.len());
+        let [_, _, deletes, _] = requests.take();
+        if std::env::var_os("S3WAL_TEST_ENDPOINT").is_some() {
+            // The first group takes 256 + 256 + 1 keys. The default call
+            // replaces a small tree, then retires all 513 keys at once.
+            assert_eq!(deletes, if round == 0 { 3 } else { 2 });
+        }
+        assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+    }
+    writer.close().await.unwrap();
+    let storage = Storage::new(disk);
+    assert!(storage
+        .list_prefix(&format!("{PREFIX}/idempotency/v1"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn compaction_refills_reads_while_a_receipt_is_slow() {
+    let (gate, store) = network();
+    let writer = open(&store, "compact").await;
+    let records: Vec<_> = (0..64).map(|i| (format!("order-{i}"), vec![i])).collect();
+    let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let reads = gate.reads.load(Ordering::Relaxed);
+    let puts = gate.manifest_puts.load(Ordering::Relaxed);
+    let mut compact = gate.hold(At::ReceiptRead, writer.compact_receipts()).await;
+    // Keep one GET outstanding. The second window must start before
+    // this read finishes, but the manifest must remain unchanged.
+    tokio::select! {
+        result = &mut compact => panic!("published before the last read: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while gate.reads.load(Ordering::Relaxed) < reads + records.len() {
+                tokio::task::yield_now().await;
+            }
+        }) => result.expect("a slow GET blocked the rest of the group"),
+    }
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), puts);
+    gate.resume.notify_one();
+    assert_eq!(compact.await.unwrap(), records.len());
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+}
+
 pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
         disk,
@@ -567,7 +664,7 @@ async fn check_pending_fragment(
     let root = format!("{PREFIX}/manifest/MANIFEST");
     let saved = store.get(&root).await.unwrap();
     let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    let entry = &mut json["s3wal-v2"]["fragments"][0];
+    let entry = &mut json["s3wal-v3"]["fragments"][0];
     // Both changes leave the object, CRC and logical record checksum intact.
     if wrong_size {
         entry["num_bytes"] = (entry["num_bytes"].as_u64().unwrap() - 1).into();

@@ -724,14 +724,14 @@ mod decoder_fuzz {
             truncate in any::<bool>(),
         ) {
             let fragment = include_bytes!(
-                "../../tests/fixtures/v2/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
+                "../../tests/fixtures/v3/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
             );
             let receipt = include_bytes!(
-                "../../tests/fixtures/v2/idempotency/v1/27042f4e6eca7d0b2a7ee4026df2ecfa51d3339e6d122aa099118ecd8563bad9"
+                "../../tests/fixtures/v3/idempotency/v1/27042f4e6eca7d0b2a7ee4026df2ecfa51d3339e6d122aa099118ecd8563bad9"
             );
-            let manifest = include_bytes!("../../tests/fixtures/v2/manifest/MANIFEST");
+            let manifest = include_bytes!("../../tests/fixtures/v3/manifest/MANIFEST");
             let snapshot = include_bytes!(
-                "../../tests/fixtures/v2/snapshot/SNAPSHOT.5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
+                "../../tests/fixtures/v3/snapshot/SNAPSHOT.5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
             );
             let change = |bytes: &[u8], crc| mutate(bytes, offset, &noise, truncate, crc);
             let input = change(fragment, true);

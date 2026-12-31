@@ -28,6 +28,7 @@ enum Fault {
     DeleteUnavailable,
     SecondDeleteUnavailable,
     BlockSecondBatch,
+    BlockAllDeletes,
     FlatListingOnly,
 }
 
@@ -57,6 +58,7 @@ impl ObjectStore for FaultStore {
             Fault::DeleteUnavailable
                 | Fault::SecondDeleteUnavailable
                 | Fault::BlockSecondBatch
+                | Fault::BlockAllDeletes
                 | Fault::FlatListingOnly
         ) {
             return self.inner.put_opts(k, p, o).await;
@@ -175,7 +177,9 @@ impl ObjectStore for FaultStore {
         x: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let call = self.delete_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.fault == Fault::BlockSecondBatch && call == 2 {
+        if self.fault == Fault::BlockAllDeletes
+            || (self.fault == Fault::BlockSecondBatch && call == 2)
+        {
             self.stored.notify_one();
             return Box::pin(futures::stream::pending());
         }
@@ -836,6 +840,99 @@ async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
         recovered.append(vec![5]).await.unwrap(),
         LogPosition::from_offset(5)
     );
+}
+
+#[tokio::test]
+async fn receipt_delete_batches_bound_active_streams_and_leave_the_writer_available() {
+    use std::num::NonZeroUsize;
+    let store = Arc::new(FaultStore {
+        fault: Fault::BlockAllDeletes,
+        ..Default::default()
+    });
+    let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
+    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let positions = seed.append_keyed(records.clone()).await.unwrap();
+    seed.close().await.unwrap();
+    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    let two = NonZeroUsize::new(2).unwrap();
+    let options = s3wal::ReceiptCompactionOptions::default().with_delete_batches(two, two);
+    {
+        // All three batches are ready. Neither active stream can finish.
+        let job = tokio::task::unconstrained(writer.compact_receipts_with_options(options));
+        tokio::pin!(job);
+        tokio::select! {
+            done = &mut job => panic!("unexpected completion: {done:?}"),
+            _ = store.stored.notified() => {}
+        }
+        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+        let reader = s3wal::open_reader(store.inner.clone(), "test")
+            .await
+            .unwrap();
+        assert!(reader
+            .manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt_archive
+            .is_some());
+        assert_eq!(writer.append(vec![9]).await.unwrap().offset(), 6);
+    }
+    // Dropping the compaction releases its admission before the flush.
+    writer.flush().await.unwrap();
+    writer.close().await.unwrap();
+    let storage = s3wal::Storage::new(store.inner.clone());
+    assert_eq!(
+        s3wal::compact_receipts_with_options(&storage, "test", options)
+            .await
+            .unwrap(),
+        5
+    );
+    let reopened = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    assert_eq!(reopened.append_keyed(records).await.unwrap(), positions);
+}
+
+#[tokio::test]
+async fn receipt_delete_batches_resume_after_partial_failure() {
+    use std::num::NonZeroUsize;
+    let store = Arc::new(FaultStore {
+        fault: Fault::SecondDeleteUnavailable,
+        ..Default::default()
+    });
+    let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
+    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let positions = seed.append_keyed(records.clone()).await.unwrap();
+    seed.close().await.unwrap();
+    let storage = s3wal::Storage::new(store.clone());
+    let options = s3wal::ReceiptCompactionOptions::default()
+        .with_delete_batches(NonZeroUsize::new(3).unwrap(), NonZeroUsize::new(2).unwrap());
+    assert!(matches!(
+        s3wal::compact_receipts_with_options(&storage, "test", options).await,
+        Err(s3wal::Error::StorageError(_))
+    ));
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        storage
+            .list_prefix("test/idempotency/v1")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    assert_eq!(
+        writer.append_keyed(records.clone()).await.unwrap(),
+        positions
+    );
+    assert_eq!(
+        writer.compact_receipts_with_options(options).await.unwrap(),
+        2
+    );
+    assert_eq!(writer.compact_receipts().await.unwrap(), 0);
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+    assert!(matches!(
+        writer.append_once("key-0", vec![99]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
 }
 
 #[tokio::test]

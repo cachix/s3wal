@@ -948,25 +948,12 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
         assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
         assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
         audit.close().await.unwrap();
-        // An ambiguous CAS may leave an unreferenced proposal. Exercise
-        // both reachable objects in this one-page archive.
-        let bytes = store.get("log/manifest/MANIFEST").await.unwrap();
-        let root = s3wal::interfaces::s3::decode_manifest(&bytes)
-            .unwrap()
-            .receipt_archive
-            .unwrap();
-        let dir = format!("log/idempotency/archive/{root}");
-        let bytes = store.get(&dir).await.unwrap();
-        let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let id = index["data"]["children"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()["id"]
-            .as_str()
-            .unwrap();
-        for key in [dir, format!("log/idempotency/archive/{id}")] {
+        // Sweep any ambiguous proposal, then corrupt each live object in
+        // turn without depending on the archive's wire format.
+        s3wal::cleanup_receipt_archive(&store, "log").await.unwrap();
+        let objects = store.list_prefix("log/idempotency/archive").await.unwrap();
+        assert_eq!(objects.len(), 2);
+        for key in objects {
             let path = Path::from(key);
             let original = network
                 .disk

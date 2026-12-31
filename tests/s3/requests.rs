@@ -1,11 +1,20 @@
 //! HTTP counters and round-trip delay shared by the WAL benchmarks and S3 tests.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
+
+// For a single compaction group made entirely of committed receipts.
+// The first manifest GET starts publication. The first delete starts
+// retirement of the superseded root and the individual receipts.
+#[derive(Debug, Default)]
+pub(crate) struct CompactionTimes {
+    pub(crate) publish: OnceLock<Instant>,
+    pub(crate) retire: OnceLock<Instant>,
+}
 
 // Count at the transport boundary so retries count as separate requests.
 #[derive(Clone, Debug, Default)]
@@ -14,8 +23,10 @@ pub(crate) struct Requests {
     pub(crate) precondition_failed: Option<fn(bool)>,
     pub(crate) counts: Arc<[AtomicU64; 4]>,
     pub(crate) no_pool: bool,
+    pub(crate) timeout: Option<Duration>,
     pub(crate) rtt_ms: Arc<AtomicU64>,
     pub(crate) delay_ns: Arc<AtomicU64>,
+    pub(crate) compaction: Option<Arc<CompactionTimes>>,
 }
 
 impl Requests {
@@ -52,6 +63,9 @@ impl HttpConnector for Requests {
         if self.no_pool {
             options = options.with_pool_max_idle_per_host(0);
         }
+        if let Some(timeout) = self.timeout {
+            options = options.with_timeout(timeout);
+        }
         let client = ReqwestConnector::default().connect(&options)?;
         Ok(HttpClient::new(Meter {
             client,
@@ -83,6 +97,13 @@ impl HttpService for Meter {
             _ => 3,
         };
         self.requests.counts[index].fetch_add(1, Ordering::Relaxed);
+        if let Some(times) = &self.requests.compaction {
+            if index == 0 && request.uri().path().ends_with("/manifest/MANIFEST") {
+                times.publish.get_or_init(Instant::now);
+            } else if index == 2 {
+                times.retire.get_or_init(Instant::now);
+            }
+        }
         let manifest_put =
             request.method() == "PUT" && request.uri().path().ends_with("/manifest/MANIFEST");
         // Read once per attempt so both halves use the same setting, even
