@@ -17,11 +17,12 @@ use aws_lc_rs::digest::{digest, Context, SHA256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::now_micros;
 use crate::interfaces::{ManifestManagerFactory, ManifestPublisher};
 use crate::storage::FragmentConflict;
 use crate::{
-    now_micros, prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
-    LogPosition, Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
+    prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits, LogPosition,
+    Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
 };
 
 // Shared by keyed writers and receipt maintenance on this handle. Ordinary

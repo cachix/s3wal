@@ -430,7 +430,11 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
         }
     }
 
-    /// Append a message to a log.
+    /// Append one record and return its position in the log.
+    ///
+    /// Repeating a call can append the same bytes twice. Check
+    /// [Error::retry_advice] if the outcome is uncertain. For retries
+    /// across restarts, use [crate::S3LogWriter::append_once].
     pub async fn append(&self, message: Vec<u8>) -> Result<LogPosition, Error> {
         self.append_with_options(message, None).await
     }
@@ -454,6 +458,9 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
         classify_append_result(self.append_with_options(message, options).await)
     }
 
+    /// Append a nonempty batch atomically and return the first position.
+    /// Records occupy consecutive positions in input order. For retries
+    /// with a stable key, use [crate::S3LogWriter::append_many_once].
     #[tracing::instrument(skip(self, messages))]
     pub async fn append_many(&self, messages: Vec<Vec<u8>>) -> Result<LogPosition, Error> {
         self.append_many_with_options(messages, None, None).await

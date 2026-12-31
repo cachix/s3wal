@@ -25,7 +25,7 @@ mod snapshot_cache;
 pub mod storage;
 mod writer;
 
-pub use backoff::ExponentialBackoff;
+use backoff::ExponentialBackoff;
 pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
@@ -57,9 +57,12 @@ pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use replay::{Record, RecordStream};
 pub use snapshot_cache::SnapshotCache;
 pub use storage::{ETag, Storage, StorageError};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use writer::now_micros;
 pub use writer::{
-    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options, now_micros,
-    LogWriter, MarkDirty, ReceiptCompactionOptions,
+    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options, LogWriter, MarkDirty,
+    ReceiptCompactionOptions,
 };
 
 /// A writer backed by one S3-compatible bucket.
@@ -127,12 +130,13 @@ pub async fn open_with_profile(
 
 /////////////////////////////////////////////// Error //////////////////////////////////////////////
 
-/// Error captures the different error conditions that can occur when interacting with the log.
-#[derive(Clone, Debug, Default, thiserror::Error)]
+/// A log operation failed or returned an uncertain outcome.
+///
+/// For append failures, use [Error::retry_advice] before resubmitting
+/// records. Some errors report writes that are already durable.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[default]
-    #[error("success")]
-    Success,
     #[error("invalid log prefix {0:?}, expected a nonempty relative object path without a trailing slash")]
     InvalidPrefix(String),
     #[error("uninitialized log")]
