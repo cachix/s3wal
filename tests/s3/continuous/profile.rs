@@ -172,30 +172,20 @@ impl Profile {
 }
 
 #[tokio::test]
-async fn refresh_rejects_an_invalidated_split_before_publication() {
+async fn refresh_plans_from_a_peers_new_snapshot_layout() {
     use crate::gc_recovery::{open, replay, seed};
     let storage = std::sync::Arc::new(crate::support::storage());
     let mut profile = Profile::new();
     let writer = seed(&storage, 5).await;
     let stale = open(&storage, "stale").await;
-    // The sixth append folds two leaves into a parent. The stale
-    // collector still plans to split the second leaf at position 4.
+    // The sixth append folds two leaves into a parent. Refresh before
+    // planning so no stale split has to be rejected or reset.
     writer.append(vec![6]).await.unwrap();
     let cutoff = LogPosition::from_offset(4);
-    assert!(matches!(
-        profile.collect(&stale, cutoff).await,
-        Err(Error::GarbageCollectionPrecondition(_))
-    ));
-    assert_eq!(profile.retry.conflicts, 0);
-    assert_eq!(profile.retry.preconditions, 1);
-    assert_eq!(profile.retry.refreshes, 1);
-    assert_eq!(profile.retry.reads, 2);
-    assert_eq!(profile.retry.writes, 1);
-    assert_eq!(profile.retry.delete, Duration::ZERO);
-
-    let fresh = open(&storage, "fresh").await;
-    profile.collect(&fresh, cutoff).await.unwrap();
-    assert_eq!(profile.success.replans, 1);
+    profile.collect(&stale, cutoff).await.unwrap();
+    assert_eq!(profile.success.refreshes, 2);
+    assert_eq!(profile.success.preconditions, 0);
+    assert_eq!(profile.success.replans, 0);
     assert_eq!(profile.success.reused, 0);
     assert_eq!(profile.success.conflicts, 0);
     assert_eq!(replay(&storage, 4).await, [4, 5, 6]);
@@ -211,7 +201,8 @@ async fn resumed_plan_skips_snapshot_work() {
     assert!(writer
         .garbage_collect_phase1_compute_garbage(&Default::default(), Some(cutoff))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     let fresh = open(&storage, "fresh").await;
     profile.collect(&fresh, cutoff).await.unwrap();
     assert_eq!(profile.success.reused, 1);
@@ -240,18 +231,18 @@ async fn refreshed_split_preserves_a_concurrent_append() {
 }
 
 #[tokio::test]
-async fn fragment_only_plan_still_counts_conflicts() {
+async fn refresh_sees_a_peer_rollover_after_a_fragment_only_view() {
     use crate::gc_recovery::{open, seed};
     let storage = std::sync::Arc::new(crate::support::storage());
     let mut profile = Profile::new();
     let writer = seed(&storage, 2).await;
     let stale = open(&storage, "stale").await;
     writer.append(vec![3]).await.unwrap();
-    assert!(matches!(
-        profile.collect(&stale, LogPosition::from_offset(2)).await,
-        Err(Error::LogContentionFailure)
-    ));
-    assert_eq!(profile.retry.conflicts, 1);
-    assert_eq!(profile.retry.refreshes, 0);
-    assert_eq!(profile.retry.delete, Duration::ZERO);
+    profile
+        .collect(&stale, LogPosition::from_offset(2))
+        .await
+        .unwrap();
+    assert_eq!(profile.success.refreshes, 2);
+    assert_eq!(profile.success.conflicts, 0);
+    assert_eq!(super::super::gc_recovery::replay(&storage, 2).await, [2, 3]);
 }

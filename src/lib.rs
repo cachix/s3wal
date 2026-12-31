@@ -29,7 +29,7 @@ pub use backoff::ExponentialBackoff;
 pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
-pub use gc::{Garbage, GarbageCollector};
+pub use gc::{Garbage, GarbageCollector, PreparedGarbage};
 #[doc(hidden)]
 pub use interfaces::s3::{
     create_s3_factories, upload_fragment, ManifestManager, ManifestReader,
@@ -988,17 +988,18 @@ pub trait LogWriterTrait: std::fmt::Debug + Send + Sync + 'static {
 
     /// Perform phase 1 of garbage collection: compute garbage.
     ///
-    /// Returns true if there is garbage to collect.
+    /// Returns the saved plan for phase two, or None if nothing can be retired.
     async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error>;
+    ) -> Result<Option<PreparedGarbage>, Error>;
 
     /// Perform phase 2 of garbage collection: update the manifest.
     async fn garbage_collect_phase2_update_manifest(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error>;
 
     /// Perform phase 3 of garbage collection: delete garbage files.
@@ -1072,15 +1073,16 @@ where
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<PreparedGarbage>, Error> {
         LogWriter::garbage_collect_phase1_compute_garbage(self, options, keep_at_least).await
     }
 
     async fn garbage_collect_phase2_update_manifest(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
-        LogWriter::garbage_collect_phase2_update_manifest(self, options).await
+        LogWriter::garbage_collect_phase2_update_manifest(self, options, prepared).await
     }
 
     async fn garbage_collect_phase3_delete_garbage(

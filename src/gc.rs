@@ -74,15 +74,73 @@ pub struct Garbage {
     pub first_to_keep: LogPosition,
 }
 
+/// A saved collection plan. Pass this to phase two to publish exactly the
+/// plan prepared by phase one. After a restart, repeat phase one with the
+/// original retention bound or use [crate::LogWriter::garbage_collect].
+#[derive(Clone, Debug)]
+pub struct PreparedGarbage {
+    prefix: String,
+    first_to_keep: LogPosition,
+    digest: String,
+    tag: ETag,
+}
+
+impl PreparedGarbage {
+    pub(crate) fn new(prefix: &str, plan: &Garbage, tag: Option<ETag>) -> Result<Self, Error> {
+        Ok(Self {
+            prefix: prefix.to_owned(),
+            first_to_keep: plan.first_to_keep,
+            digest: plan.digest()?,
+            tag: tag.ok_or_else(|| Error::CorruptGarbage("missing plan ETag".into()))?,
+        })
+    }
+
+    /// The first position that this plan will retain.
+    pub fn first_to_keep(&self) -> LogPosition {
+        self.first_to_keep
+    }
+
+    pub(crate) fn check(&self, prefix: &str, plan: &Garbage, tag: &ETag) -> Result<(), Error> {
+        if self.prefix != prefix {
+            return Err(Error::MismatchedLogTarget);
+        }
+        if self.first_to_keep != plan.first_to_keep
+            || &self.tag != tag
+            || self.digest != plan.digest()?
+        {
+            return Err(Error::GarbageCollectionPrecondition(
+                plan.fragments_to_drop_limit.into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 // A reset keeps the complete deletion list until we can prove no
 // publisher still needs it. The unique marker prevents a delayed reset
 // from clearing a subsequent reset of the same plan on content-based ETags.
 // It is coordination metadata and is excluded from the manifest digest.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoredGarbage {
+pub(crate) struct StoredGarbage<T = Garbage> {
     #[serde(flatten)]
-    pub(crate) plan: Garbage,
+    pub(crate) plan: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) resetting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleared: Option<String>,
+}
+
+impl<'a> StoredGarbage<&'a Garbage> {
+    pub(crate) fn for_write(plan: &'a Garbage) -> Self {
+        // Each clear must change the ETag even on content-based stores.
+        // An old planner must not replace a new empty marker after
+        // another collection cycle. Keep the generation across retries.
+        Self {
+            plan,
+            resetting: None,
+            cleared: plan.is_empty().then(|| uuid::Uuid::new_v4().to_string()),
+        }
+    }
 }
 
 impl StoredGarbage {
@@ -100,6 +158,7 @@ impl StoredGarbage {
         let marked = Self {
             plan,
             resetting: Some(uuid::Uuid::new_v4().to_string()),
+            cleared: None,
         };
         let bytes = serde_json::to_vec(&marked)
             .map_err(|e| Error::CorruptGarbage(format!("could not encode reset: {e}")))?;
@@ -675,10 +734,8 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
-        self.log
-            .garbage_collect_phase1_compute_garbage(options, keep_at_least)
-            .await
+    ) -> Result<Option<PreparedGarbage>, Error> {
+        self.log.prepare_garbage(options, keep_at_least).await
     }
 
     pub async fn garbage_collect_phase3_delete_garbage(

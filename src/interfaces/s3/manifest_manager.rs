@@ -401,9 +401,12 @@ impl ManifestManager {
                 // An in-flight append can prevent adoption. Leave its slot
                 // intact and let the caller retry instead of using a stale tail.
                 let staging = self.staging.lock().unwrap();
-                if staging.stable.manifest.next_write_timestamp() < required
-                    || staging.stable.manifest.oldest_timestamp() < oldest
-                {
+                if staging.stable.manifest.oldest_timestamp() < oldest {
+                    // This epoch is still publishing against a retired base.
+                    // Fence it exactly as a failed manifest CAS would.
+                    return Err(Error::LogContentionFailure);
+                }
+                if staging.stable.manifest.next_write_timestamp() < required {
                     return Err(Error::Backoff);
                 }
             }
@@ -914,7 +917,10 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
         _options: &GarbageCollectionOptions,
         first_to_keep: LogPosition,
     ) -> Result<Option<Garbage>, Error> {
-        self.refresh_for_gc(first_to_keep, false).await?;
+        // The empty plan ETag was read before this check. A peer can
+        // advance retention multiple times without advancing the tail.
+        // Never install a plan derived from an older lower bound.
+        self.refresh_for_gc(first_to_keep, true).await?;
         let stable = self.staging.lock().unwrap().stable.manifest.clone();
         // Route cache hits through snapshot_load so they get the same
         // pointer and layout checks as objects fetched from storage.

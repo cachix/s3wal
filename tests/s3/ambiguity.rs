@@ -856,12 +856,13 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
     let storage = Arc::new(s3wal::Storage::new(store.clone()));
     let writer = super::gc_recovery::seed(&storage, 1_002).await;
     let gc = s3wal::GarbageCollectionOptions::default();
-    assert!(writer
+    let prepared = writer
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     writer
-        .garbage_collect_phase2_update_manifest(&gc)
+        .garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
 

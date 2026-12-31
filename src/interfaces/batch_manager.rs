@@ -692,13 +692,11 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     ) -> Result<Option<ETag>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retry_count = 0;
+        let path = Garbage::path(self.prefix());
+        let stored = crate::gc::StoredGarbage::for_write(garbage);
         loop {
-            let path = Garbage::path(self.prefix());
-            let payload = serde_json::to_string(garbage)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON garbage: {e:?}"))
-                })?
-                .into_bytes();
+            let payload = serde_json::to_vec(&stored)
+                .map_err(|e| Error::CorruptGarbage(format!("could not encode garbage: {e}")))?;
             let put_options = PutOptions::from(existing.map_or(PutMode::Create, ETag::update));
             match self.storage().put_bytes(&path, payload, put_options).await {
                 Ok(e_tag) => return Ok(e_tag),

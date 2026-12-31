@@ -20,6 +20,7 @@ use crate::interfaces::{
     ManifestManagerFactory, ManifestPublisher,
 };
 use crate::storage::ETag;
+use crate::PreparedGarbage;
 use crate::{
     classify_append_result, AppendOptions, AppendOutcome, AppendWork, BatchManager, CursorStore,
     CursorStoreOptions, Error, ExponentialBackoff, Fragment, FragmentPin, FragmentSeqNo, Garbage,
@@ -470,11 +471,10 @@ impl<
         };
         let mut pin = pin;
         let once_log_append_many =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
+            move |log: Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
                 let messages = messages.clone();
                 let options = options.clone();
                 let pin = pin.take();
-                let log = Arc::clone(log);
                 let permit = permit.clone();
                 async move { log.append(messages, options, pin, permit).await }
             };
@@ -537,79 +537,69 @@ impl<
         }
     }
 
+    /// Prepare a collection for later publication. Prefer [Self::garbage_collect]
+    /// when the three phases can run together.
     pub async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<PreparedGarbage>, Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase1_compute_garbage(&options, keep_at_least)
-                        .await
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move { log.prepare_garbage(options, keep_at_least).await },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
-    /// Publish the saved plan after rechecking reader cursors. If a new
-    /// cursor requires an earlier record, retry from phase 1 with the
-    /// original retention bound on [`Error::GarbageCollectionPrecondition`].
+    /// Publish this exact plan after rechecking reader cursors. Repeat phase
+    /// one with the original bound if another collector replaced the plan.
     pub async fn garbage_collect_phase2_update_manifest(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase2_update_manifest(&options, None)
-                        .await
-                        .map(|_| ())
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move {
+                log.garbage_collect_phase2_update_manifest(options, prepared)
+                    .await
+                    .map(|_| ())
+            },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
+    /// Finish physical deletion for a committed plan, including after a restart.
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase3_delete_garbage(&options, None)
-                        .await
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move {
+                log.garbage_collect_phase3_delete_garbage(options, None)
+                    .await
+            },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
+    /// Retire complete fragments before the earliest cursor and optional
+    /// retention bound. Repeat with the same bound after interruption.
     pub async fn garbage_collect(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move { log.garbage_collect(&options, keep_at_least).await }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move { log.garbage_collect(options, keep_at_least).await },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
     /// Sweep stale uploads below the persisted retention boundary. This can
@@ -625,7 +615,7 @@ impl<
 
     async fn handle_errors_and_contention<O, F: Future<Output = Result<O, Error>>>(
         &self,
-        mut f: impl FnMut(&Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
+        mut f: impl FnMut(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
         policy: ContentionPolicy,
     ) -> Result<O, Error> {
         for _ in 0..3 {
@@ -644,7 +634,7 @@ impl<
             } else {
                 self.ensure_open().await?
             };
-            match f(&writer).await {
+            match f(writer).await {
                 Ok(out) => {
                     return Ok(out);
                 }
@@ -1174,27 +1164,6 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             .await
     }
 
-    /// Perform phase 1 of garbage collection.
-    ///
-    /// Pre-condition:  manifest/MANIFEST exists.
-    ///
-    /// Post-condition:
-    /// - gc/GARBAGE exists as a non-empty file.
-    /// - snapshots created by gc/GARBAGE get created.
-    ///
-    /// Returns true if there is garbage to collect.
-    #[tracing::instrument(skip(self, options))]
-    pub(crate) async fn garbage_collect_phase1_compute_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
-        Ok(self
-            .prepare_garbage(options, keep_at_least)
-            .await?
-            .is_some())
-    }
-
     async fn checked_manifest(&self) -> Result<Manifest, Error> {
         let (manifest, _) = self
             .manifest_manager
@@ -1248,13 +1217,14 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         manifest.garbage_applied(garbage)
     }
 
-    /// Return the actual retention boundary of the plan we agreed to publish.
+    /// Capture the plan identity before giving other collectors a chance to replace it.
     #[tracing::instrument(level = "debug", skip_all)]
-    async fn prepare_garbage(
+    pub(crate) async fn prepare_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<LogPosition>, Error> {
+    ) -> Result<Option<PreparedGarbage>, Error> {
+        let prefix = self.batch_manager.prefix();
         let cutoff = self.garbage_collection_cutoff().await?;
         let cutoff = if let Some(keep_at_least) = keep_at_least {
             keep_at_least.min(cutoff)
@@ -1283,7 +1253,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                         };
                         if reusable {
                             tracing::debug!(name: "gc_reuse", "resuming saved GC plan");
-                            return Ok(Some(garbage.first_to_keep));
+                            return PreparedGarbage::new(prefix, &garbage, tag).map(Some);
                         }
                         let tag = tag.ok_or_else(|| {
                             Error::GarbageCollection("non-empty garbage without ETag".into())
@@ -1309,7 +1279,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 )
                 .await
             {
-                Ok(_) => return Ok(Some(garbage.first_to_keep)),
+                Ok(tag) => return PreparedGarbage::new(prefix, &garbage, tag).map(Some),
                 Err(Error::LogContentionFailure)
                 | Err(Error::LogContentionRetry)
                 | Err(Error::LogContentionDurable) => {}
@@ -1321,7 +1291,10 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
     }
 
-    async fn pending_garbage(&self) -> Result<Option<(Garbage, ETag)>, Error> {
+    async fn pending_garbage(
+        &self,
+        prepared: Option<&PreparedGarbage>,
+    ) -> Result<Option<(Garbage, ETag)>, Error> {
         let options = &self.options.throttle_manifest;
         let Some((stored, tag)) = Garbage::load_stored(options, &self.batch_manager).await? else {
             return Ok(None);
@@ -1332,6 +1305,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
         let mut tag =
             tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
+        if let Some(prepared) = prepared {
+            prepared.check(self.batch_manager.prefix(), &garbage, &tag)?;
+        }
         if stored.resetting.is_some() {
             // Recover a cancelled reset by restoring the exact saved plan.
             // Changing its ETag also fences the original resetter.
@@ -1352,21 +1328,20 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     ///
     /// Post-condition:
     /// - contents of gc/GARBAGE are removed from manifest/MANIFEST.
-    #[tracing::instrument(skip(self, _options))]
+    #[tracing::instrument(skip_all)]
     async fn garbage_collect_phase2_update_manifest(
         &self,
         _options: &GarbageCollectionOptions,
-        prepared_bound: Option<LogPosition>,
+        prepared: &PreparedGarbage,
     ) -> Result<Option<(Garbage, ETag)>, Error> {
-        let Some((garbage, tag)) = self.pending_garbage().await? else {
+        let Some((garbage, tag)) = self.pending_garbage(Some(prepared)).await? else {
             return Ok(None);
         };
         // Another collector may have replaced our plan, or a reader may
         // have registered during planning or downtime. A stricter cursor
         // cannot undo a retirement already committed to the manifest.
-        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound)
-            || (garbage.first_to_keep > self.garbage_collection_cutoff().await?
-                && !self.garbage_already_applied(&garbage).await?)
+        if garbage.first_to_keep > self.garbage_collection_cutoff().await?
+            && !self.garbage_already_applied(&garbage).await?
         {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
@@ -1412,7 +1387,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         } else {
             // On restart a successor may have staged an unpublished plan.
             // Check the persisted bounds for the exact deletion list we read.
-            let Some((garbage, tag)) = self.pending_garbage().await? else {
+            let Some((garbage, tag)) = self.pending_garbage(None).await? else {
                 return Ok(());
             };
             (garbage, tag, self.checked_manifest().await?)
@@ -1479,11 +1454,11 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
-        let Some(bound) = self.prepare_garbage(options, keep_at_least).await? else {
+        let Some(prepared) = self.prepare_garbage(options, keep_at_least).await? else {
             return Ok(());
         };
         if let Some(plan) = self
-            .garbage_collect_phase2_update_manifest(options, Some(bound))
+            .garbage_collect_phase2_update_manifest(options, &prepared)
             .await?
         {
             self.garbage_collect_phase3_delete_garbage(options, Some(plan))

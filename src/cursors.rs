@@ -282,16 +282,6 @@ impl CursorStore {
     }
 
     pub(crate) async fn cutoff(&self) -> Result<Option<LogPosition>, Error> {
-        // Never skip an older per-reader object during a format change.
-        let dir = format!("{}/cursor/", self.prefix);
-        let path = self.path();
-        for key in self.storage.list_prefix(&dir).await.map_err(Arc::new)? {
-            if key != path {
-                return Err(Error::CorruptCursor(format!(
-                    "unexpected cursor object {key}"
-                )));
-            }
-        }
         Ok(self.read().await?.0.cutoff())
     }
 

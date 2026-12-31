@@ -35,6 +35,7 @@ impl Cut {
 enum Request {
     Get,
     Put(Write),
+    ListCursors,
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +144,9 @@ impl ObjectStore for Network {
         self.disk.delete_stream(paths)
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        if prefix.is_some_and(|p| p.as_ref().ends_with("/cursor")) {
+            self.requests.lock().unwrap().push(Request::ListCursors);
+        }
         self.disk.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -174,6 +178,24 @@ async fn collect(log: &S3LogWriter, from: usize) {
     log.garbage_collect(&Default::default(), None)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn collection_reads_the_registry_without_listing_cursors() {
+    let store = Arc::new(Network::default());
+    let log = open(store.clone(), "log").await.unwrap();
+    for i in 1..=4 {
+        log.append(vec![i]).await.unwrap();
+    }
+    store.requests.lock().unwrap().clear();
+    collect(&log, 3).await;
+    assert!(!store
+        .requests
+        .lock()
+        .unwrap()
+        .contains(&Request::ListCursors));
+    let reader = log.reader(Default::default()).await.unwrap();
+    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(3));
 }
 
 async fn simulate(seed: u64) {

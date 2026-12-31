@@ -151,16 +151,24 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
         let reader = log.reader(Default::default()).await.unwrap();
         let retired = log.acquire_fragment_pin(1).await.unwrap();
 
-        // A peer advances the manifest while the collector still has the
-        // old tail. The conditional GC update loses and the writer reopens.
-        let cutoff = peer.append(vec![2]).await.unwrap();
+        // Advance the peer between planning and publication so the
+        // conditional GC update loses and the writer reopens.
+        let cutoff = reader.next_write_timestamp().await.unwrap();
         reader
             .update_intrinsic_cursor(cutoff, 1, "reader", false)
             .await
             .unwrap()
             .unwrap();
+        let gc = Default::default();
+        let prepared = log
+            .garbage_collect_phase1_compute_garbage(&gc, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer.append(vec![2]).await.unwrap(), cutoff);
         assert!(matches!(
-            log.garbage_collect(&Default::default(), None).await,
+            log.garbage_collect_phase2_update_manifest(&gc, &prepared)
+                .await,
             Err(Error::LogContentionFailure)
         ));
 

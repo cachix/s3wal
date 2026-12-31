@@ -646,13 +646,14 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
         .await;
     let gc = Default::default();
     advance_cursor(&peer, 4).await;
-    assert!(peer
+    let prepared = peer
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     // While only the plan exists, the first member can still be resolved.
     assert_eq!(peer.append_once("a", vec![7]).await.unwrap(), pos(2));
-    peer.garbage_collect_phase2_update_manifest(&gc)
+    peer.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
     let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
@@ -817,7 +818,8 @@ async fn delayed_reservation_cannot_publish_a_replaced_plan() {
     assert!(peer
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     gate.resume.notify_one();
     assert!(matches!(
         pending.await,
@@ -836,7 +838,8 @@ async fn cancelled_plan_reset_keeps_the_deletion_list_recoverable() {
     assert!(writer
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     let peer = open(&store, "peer").await;
     drop(
         gate.hold(
@@ -1042,10 +1045,11 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
     next.garbage_collect_phase3_delete_garbage(&gc)
         .await
         .unwrap();
-    assert!(next
+    let prepared = next
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     let before = gate.maintenance_reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     pending.await.unwrap();
@@ -1053,7 +1057,7 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
     // manifest that acknowledged it. It must not reload either one.
     assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), before);
     assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
-    next.garbage_collect_phase2_update_manifest(&gc)
+    next.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
     next.garbage_collect_phase3_delete_garbage(&gc)
