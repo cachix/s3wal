@@ -16,15 +16,16 @@ and the packaged crate, including all crash tests on RustFS 1.0.6.
 
 ```sh
 cargo test --locked --test storage_format
-cargo test --locked --lib frozen_v5
+cargo test --locked --lib frozen
 ```
 
 The integration tests restore a [frozen v5 log](../tests/fixtures/README.md)
 and exercise replay, retry recovery, appends, collection and reopening.
 They also restore a [packed receipt archive](../tests/fixtures/README.md#frozen-receipt-archives)
 after collection and retry single records and an atomic batch before
-and after another compaction.
-The tests compare the encoded fragment and both binary roots byte for
+and after another compaction. A [shared receipt](../tests/fixtures/README.md#frozen-shared-receipt)
+with no retained fragment covers recovery before and after retirement.
+The tests compare the encoded fragment, shared receipt and both binary roots byte for
 byte with the captures. They also corrupt copies of the objects. Some
 cases recompute the CRC32 to exercise the layout checks after decoding.
 

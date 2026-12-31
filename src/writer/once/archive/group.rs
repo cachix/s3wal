@@ -206,6 +206,27 @@ mod tests {
     use crate::writer::once::archive::{compact_receipts, Archive, PAGE};
 
     #[test]
+    fn shared_receipt_encoding_matches_frozen_v1_bytes() {
+        use crate::writer::hash;
+        let id = decode_hex("535f05ca30bd4667ac7442c32857498b").unwrap();
+        let expected = include_bytes!(
+            "../../../../tests/fixtures/groups/idempotency/groups/535f05ca30bd4667ac7442c32857498b"
+        );
+        let rows: Vec<_> = (0..17u8)
+            .map(|i| (hash(format!("group-{i}").as_bytes()), hash(&[i])))
+            .collect();
+        let members = rows
+            .iter()
+            .map(|(key, payload)| (key.as_str(), payload.as_str()));
+        assert_eq!(
+            encode(&id, LogPosition::from_offset(1), members)
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+    }
+
+    #[test]
     fn verify_group_identity_integrity_and_offset_range() {
         let id = [1; 16];
         let key = "ab".repeat(32);

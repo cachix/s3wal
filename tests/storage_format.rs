@@ -51,6 +51,43 @@ async fn restore_fixture(fixture: &str) -> (Arc<InMemory>, Storage) {
 }
 
 #[tokio::test]
+async fn frozen_shared_receipt_survives_retirement_and_reopen() {
+    let (store, storage) = restore_fixture("groups").await;
+    let log = open(store.clone(), "log").await.unwrap();
+    assert_eq!(
+        reader(&storage).await.oldest_timestamp().await.unwrap(),
+        pos(18)
+    );
+    assert!(storage.list_prefix("log/log").await.unwrap().is_empty());
+    let groups = "log/idempotency/groups";
+    assert_eq!(storage.list_prefix(groups).await.unwrap().len(), 1);
+    let mut entries: Vec<_> = (0..17u8)
+        .rev()
+        .map(|i| (format!("group-{i}"), vec![i]))
+        .collect();
+    entries.push(entries[0].clone());
+    let mut expected: Vec<_> = (1..=17).rev().map(pos).collect();
+    expected.push(pos(17));
+    assert_eq!(log.append_keyed(entries.clone()).await.unwrap(), expected);
+    assert!(matches!(
+        log.append_once("group-9", vec![8]).await,
+        Err(Error::IdempotencyConflict)
+    ));
+    assert_eq!(log.compact_receipts().await.unwrap(), 17);
+    assert!(storage.list_prefix(groups).await.unwrap().is_empty());
+    log.close().await.unwrap();
+
+    let reopened = open(store, "log").await.unwrap();
+    assert_eq!(reopened.append_keyed(entries).await.unwrap(), expected);
+    assert_eq!(
+        reopened.append_once("group-9", vec![9]).await.unwrap(),
+        pos(10)
+    );
+    assert_eq!(reopened.append(vec![42]).await.unwrap(), pos(18));
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn frozen_receipts_survive_collection_and_recompaction() {
     let (store, storage) = restore_fixture("archive").await;
     let log = open(store.clone(), "log").await.unwrap();

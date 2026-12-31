@@ -45,3 +45,17 @@ The writer compacted the 17 receipts, advanced the intrinsic cursor
 to 19 and collected both fragments. The archive is the only remaining
 record of those positions. The test restores the capture, retries the
 keys, adds a new receipt and checks the compacted log after reopening.
+
+## Frozen shared receipt
+
+The `groups/` fixture was captured from `f820687` with writer ID
+`baseline`. A single `append_keyed` submitted keys `group-0` through
+`group-16` with the corresponding single-byte payloads 0 through 16.
+The writer advanced the intrinsic cursor to 18 and collected the only
+fragment before closing. Sixteen primary pages and one shared receipt
+remain. No archive exists yet.
+
+The 1,121 bytes of the S3WG v1 object were independently checked with
+Python's `struct`, `hashlib` and `zlib`. The encoder test compares every
+byte. The restore test retries records in reverse order, checks a
+duplicate and a conflicting payload, compacts, reopens and appends.
