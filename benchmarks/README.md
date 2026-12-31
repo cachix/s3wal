@@ -23,8 +23,94 @@ or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
 | [Collection contention](results.md#collection-contention) | Where collection retries occur while keyed writers compete |
 | [Retired fragment cleanup](results.md#retired-fragment-cleanup) | The time and requests needed to remove old fragments |
 | [Replay and tailing](results.md#replay-and-tailing) | Serial, cold, warm and checkpoint replay, plus idle polling |
+| [Manifest rollover](results.md#manifest-rollover) | Manifest traffic and snapshot requests for fixed batches and a recorded WAL tail |
 | [Incremental receipt archive](results.md#incremental-receipt-archive) | Lookup, memory use and updates at up to 10 million keys |
 | [Receipt storage and recovery](results.md#receipt-storage-and-recovery) | Compaction, crash recovery and estimated costs per million records |
+
+## Manifest rollover
+
+```sh
+cargo bench --locked --bench wal -- --rollover
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 bash benchmarks/rustfs.sh cargo bench --locked --bench wal -- --rollover
+```
+
+Each threshold gets a new log with 2,049 sequential 1 KiB appends.
+Use `--quick` for 257 appends. Omit `TMPDIR=/dev/shm` to use local disk.
+The meter counts conditional manifest PUT payloads and snapshot PUTs.
+The transport counts actual HTTP requests, including retries, during
+the append loop. A final full scan counts snapshot GETs separately.
+
+To replay the batch sizes and encoded lengths from the
+[historical manifest](../tests/s3_AA_construct_garbage/MANIFEST), run
+
+```sh
+cargo bench --profile dev --locked --bench wal -- --rollover-trace --quick
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 bash benchmarks/rustfs.sh cargo bench --profile dev --locked --bench wal -- --rollover-trace
+```
+
+The quick run replays the 1,059 direct fragments once. The full run
+repeats them twice in the same log so the old 2,048 threshold rolls over.
+Each threshold starts empty. The benchmark divides synthetic payload bytes
+evenly among each batch's records after accounting for the v2 envelope.
+It verifies every starting position, record count and encoded size. The
+final cold scan enumerates fragments without fetching their payloads.
+
+Set `S3WAL_BENCH_ROLLOVER` to a positive fragment count to run a single
+leaf size. The first command repeats the current default row of the
+[binary manifest comparison](results.md#binary-manifest). The second
+models a longer log without starting RustFS.
+
+```sh
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 S3WAL_BENCH_ROLLOVER=128 \
+  nice -n 15 taskset -c 0-3 bash benchmarks/rustfs.sh \
+  cargo bench --profile dev --locked --features test-support --bench wal -- --rollover-trace --quick
+python3 -B benchmarks/manifest_sizes.py
+```
+
+### Timing assumptions for the recorded tail
+
+The manifest has no arrival timestamps. The replay uses one producer
+that waits for each append to finish and submits the next batch without
+an intentional delay.
+`S3WAL_BENCH_RTT_MS=5` adds 5 ms to each HTTP request. See the
+[measured latencies and limitations](results.md#latency-on-the-recorded-tail).
+
+For latency measurements, use an optimized build. Each trial rotates
+the threshold order and opens a fresh log per threshold. Four trials
+put each of the four trace thresholds in every slot once. The p50, p95 and p99
+cover individual append calls, including rollovers. The separate
+`rollover_p50_us` covers only calls that wrote a snapshot.
+
+```sh
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 S3WAL_BENCH_TRIALS=4 \
+  bash benchmarks/rustfs.sh --rollover-trace --quick
+```
+
+### Replay a timed trace
+
+Set `S3WAL_BENCH_TRACE` to a local JSON Lines file with one batch per
+line. Use relative arrival times in microseconds, starting at zero
+and in nondecreasing order. Each batch needs at least one record.
+`payload_bytes` is the total unencoded payload size for the batch.
+The benchmark synthesizes the contents. Leave out keys, paths and
+payloads.
+
+```jsonl
+{"at_us":0,"records":1,"payload_bytes":2048}
+{"at_us":0,"records":2,"payload_bytes":3072}
+{"at_us":30000,"records":1,"payload_bytes":512}
+```
+
+```sh
+S3WAL_BENCH_TRACE=/path/to/batches.jsonl S3WAL_BENCH_RTT_MS=5 \
+  bash benchmarks/rustfs.sh --rollover-trace
+```
+
+Each threshold replays the file once per trial, even with `--quick`.
+One producer processes batches in order. When a batch falls behind,
+the next one keeps its original due time. The `arrival_p*_us` values
+measure time from scheduled arrival to completion, including queueing
+and scheduling delay. They model a single writer with a backlog.
 
 ## Incremental receipt archive
 

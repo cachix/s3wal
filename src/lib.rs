@@ -505,34 +505,21 @@ impl From<ThrottleOptions> for ExponentialBackoff {
 
 /// SnapshotOptions control the size of snapshots and manifests.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct SnapshotOptions {
-    /// The maximum number of outbound snapshot pointers to embed in a snapshot or manifest.
-    #[serde(default = "SnapshotOptions::default_snapshot_rollover_threshold")]
+    /// Group this many consecutive pointers of the same depth into a parent.
     pub snapshot_rollover_threshold: usize,
-    /// The maximum number of fragment pointers to embed in a snapshot or manifest.
-    #[serde(default = "SnapshotOptions::default_fragment_rollover_threshold")]
+    /// Group this many direct fragments into a leaf, leaving a nonempty tail.
     pub fragment_rollover_threshold: usize,
-}
-
-impl SnapshotOptions {
-    /// Corresponds to [SnapshotOptions::snapshot_rollover_threshold], or the number of snapshot
-    /// pointers to embed in a snapshot or manifest.
-    fn default_snapshot_rollover_threshold() -> usize {
-        (1 << 18) / SnapshotPointer::JSON_SIZE_ESTIMATE
-    }
-
-    /// Corresponds to [SnapshotOptions::fragment_rollover_threshold], or the number of fragment
-    /// pointers to embed in a snapshot or manifest.
-    fn default_fragment_rollover_threshold() -> usize {
-        (1 << 19) / Fragment::JSON_SIZE_ESTIMATE
-    }
 }
 
 impl Default for SnapshotOptions {
     fn default() -> Self {
-        SnapshotOptions {
-            snapshot_rollover_threshold: Self::default_snapshot_rollover_threshold(),
-            fragment_rollover_threshold: Self::default_fragment_rollover_threshold(),
+        // About 6 KiB per full level in the binary root. Smaller groups
+        // lower write traffic but increase cold scan and snapshot requests.
+        Self {
+            snapshot_rollover_threshold: 128,
+            fragment_rollover_threshold: 128,
         }
     }
 }
@@ -836,9 +823,6 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// An estimate on the number of bytes required to serialize this object as JSON.
-    pub const JSON_SIZE_ESTIMATE: usize = 256;
-
     pub fn possibly_contains_position(&self, position: LogPosition) -> bool {
         LogPosition::contains_offset(self.start, self.limit, position.offset)
     }

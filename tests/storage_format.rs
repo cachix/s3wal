@@ -207,6 +207,43 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
 }
 
 #[test]
+fn default_rollover_bounds_the_direct_tail_and_groups_full_leaves() {
+    let options = s3wal::SnapshotOptions::default();
+    let mut root = Manifest::new_empty("producer");
+    // At most one snapshot is published per append. The last leaf fills
+    // the parent on one append and the next append publishes that parent.
+    for n in 1..=16_386u64 {
+        let seq_no = FragmentSeqNo::from_u64(n);
+        let mut setsum = s3wal::Setsum::default();
+        setsum.insert(&n.to_be_bytes());
+        root.apply_fragment(s3wal::Fragment {
+            path: unprefixed_fragment_path(seq_no),
+            seq_no,
+            start: pos(n),
+            limit: pos(n + 1),
+            num_bytes: 53,
+            setsum,
+        });
+        if let Some(snapshot) = root.generate_snapshot(options, "producer") {
+            root.apply_snapshot(&snapshot).unwrap();
+        }
+        assert!(root.fragments.len() <= 128);
+        if n == 128 || n == 16_385 || n == 16_386 {
+            let encoded = root.encode().unwrap();
+            assert_eq!(
+                encoded.len(),
+                110 + 48 * root.fragments.len() + 49 * root.snapshots.len()
+            );
+            assert_eq!(Manifest::decode(&encoded).unwrap(), root);
+        }
+    }
+    assert_eq!(root.snapshots.len(), 1);
+    assert_eq!(root.snapshots[0].depth, 2);
+    assert_eq!(root.snapshots[0].limit, pos(16_385));
+    assert_eq!(root.fragments.len(), 2);
+}
+
+#[test]
 fn frozen_manifests_round_trip_byte_for_byte() {
     for bytes in [
         ROOT,

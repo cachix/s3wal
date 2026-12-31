@@ -1390,6 +1390,175 @@ used by a full prefix scan. With 1,000 retired keys, increasing the batch
 size from 100 to 1,000 cut delete requests from ten to one. Total requests
 fell from 13 to 4 with 512 live fragments and from 17 to 8 with 10,000.
 
+## Manifest rollover
+
+### Binary manifest
+
+The [v5 root](../docs/DESIGN.md#binary-manifest) cut manifest PUT bytes
+by 78.7% at the same rollover thresholds. With the new defaults the
+reduction reached 88.6%. That took four extra snapshot PUTs during the
+replay and four extra snapshot GETs for a cold full scan.
+
+Each [run](manifest-v5.csv) started empty and replayed the same 1,059
+direct fragments from the [recorded WAL](../tests/s3_AA_construct_garbage/MANIFEST).
+The 1,148 records occupied 2,211,931 encoded bytes. Manifest writes fell
+from 13.91 times that size to 1.59 times. These ratios exclude fragment
+and snapshot payloads. The HTTP column counts all PUTs during appends,
+including one fragment and one conditional manifest update per batch.
+
+| Root | Fragments per leaf | Children per parent | Manifest PUT bytes | Largest root bytes | Snapshot PUTs | Cold scan snapshot GETs | HTTP PUTs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v4 JSON | 256 | 1,846 | 30,773,286 | 59,608 | 4 | 4 | 2,122 |
+| v5 binary | 256 | 1,846 | 6,544,886 | 12,545 | 4 | 4 | 2,122 |
+| v5 binary | 128 | 1,846 | 3,506,370 | 6,597 | 8 | 8 | 2,126 |
+| v5 binary | 64 | 1,846 | 2,147,930 | 3,917 | 16 | 16 | 2,134 |
+| **v5 default** | **128** | **128** | **3,506,370** | **6,597** | **8** | **8** | **2,126** |
+
+The [replay](README.md#manifest-rollover) verified positions, record
+counts and encoded lengths using synthetic payloads. The WAL has no
+arrival timestamps. One producer waited for each acknowledgement and
+immediately submitted the next batch. Each configuration ran once in
+a development build with the latency profile on local RustFS 1.0.6,
+tmpfs and 5 ms added per HTTP request. These runs measure traffic.
+They cannot establish a production latency improvement.
+
+**Long-history estimate.** None of the replay runs filled a parent.
+The [size model](manifest_sizes.py) uses the historical manifest's last
+sequence number to simulate 1,420,323 v5 publications from an empty log.
+It assumes one fragment per append, an eight-byte writer name, no
+concurrent writers, no collection and no receipt archive. It counts
+encoded roots and snapshot writes without issuing requests.
+
+| Fragments per leaf | Children per parent | Manifest PUT bytes | Largest root bytes | Snapshot PUTs | Deepest snapshot |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 1,846 | 73,072,155,056 | 102,901 | 5,551 | 2 |
+| 128 | 1,846 | 68,814,530,358 | 96,904 | 11,102 | 2 |
+| **128** | **128** | **11,944,257,374** | **16,642** | **11,182** | **2** |
+| 128 | 64 | 8,828,112,174 | 12,477 | 11,271 | 3 |
+| 64 | 128 | 10,471,396,069 | 15,628 | 22,366 | 3 |
+
+At 128 fragments per leaf, grouping 128 children per parent instead of
+1,846 saves about 57 GB of modeled root writes for 80 additional snapshot
+PUTs. A fanout of 64 adds another level at this history length. A leaf
+size of 64 doubles the measured snapshot requests on the short replay.
+The 128 by 128 default balances these costs.
+
+### Earlier JSON manifest
+
+With 2,049 sequential 1 KiB appends, rolling over at 256 fragments cut
+conditional manifest payloads by 86.9% compared with 2,048. It added
+seven snapshot PUTs and seven snapshot GETs for a cold full scan.
+The previous 256 default kept one full leaf within a copy page. Going to 128
+saves another 26.6 MiB of manifest traffic and doubles the snapshot
+request count for this workload.
+
+| Fragments per leaf | Manifest PUT bytes | Largest manifest bytes | Snapshot PUT bytes | Snapshot PUTs | Cold scan snapshot GETs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 23,891,887 | 22,984 | 477,066 | 32 | 32 |
+| 128 | 34,731,313 | 33,673 | 473,418 | 16 | 16 |
+| 256 | 62,660,001 | 61,177 | 471,594 | 8 | 8 |
+| 512 | 121,684,633 | 119,281 | 470,682 | 4 | 4 |
+| 2,048 | 479,879,571 | 470,008 | 469,998 | 1 | 1 |
+
+The [sweep](README.md#manifest-rollover) starts each threshold with
+an empty log. These logical object counts exclude initialization. The
+last append triggers a rollover at every threshold. All leaves still fit
+under the root. Longer logs also pay for parent snapshots and a growing
+list of root pointers. Batching changes the number of fragments produced
+per record, so compare thresholds at the application's actual batch size.
+
+The in-memory and RustFS runs agreed on the byte and object counts.
+In one debug build run against RustFS 1.0.6 on tmpfs with 5 ms added
+per request, the observed HTTP totals matched two PUTs per append plus
+the snapshot writes. Host load varied substantially between trials.
+The previous 256 default targeted lower write traffic. These timings do not
+establish a latency improvement.
+
+| Fragments per leaf | Append HTTP requests | Median append ms | p95 append ms |
+| ---: | ---: | ---: | ---: |
+| 64 | 4,130 | 59.67 | 112.62 |
+| 128 | 4,114 | 62.28 | 112.36 |
+| 256 | 4,106 | 68.46 | 136.99 |
+| 512 | 4,102 | 43.05 | 85.17 |
+| 2,048 | 4,099 | 60.97 | 160.31 |
+
+### Replay of a recorded WAL tail
+
+The [historical manifest](../tests/s3_AA_construct_garbage/MANIFEST)
+contains 1,059 consecutive direct fragments spanning 1,148 records and
+2,211,931 encoded bytes. Of those batches, 974 contain one record, 81
+contain two and four contain three. A [replay](README.md#manifest-rollover)
+with synthetic bytes verified every batch's position, count and encoded
+length. The benchmark starts empty and omits the 693 earlier snapshot
+pointers. It cannot reconstruct the original arrival times or concurrency.
+
+On one pass in memory, the 256 threshold reduced JSON manifest writes from
+127,935,380 to 30,773,286 bytes. The old threshold did not roll over
+in that window. Repeating the tail twice on loopback RustFS produced
+2,118 fragments and 2,296 records at each threshold.
+
+| Fragments per leaf | Manifest PUT bytes | Largest manifest bytes | Snapshot PUT bytes | Snapshot PUTs | Cold scan snapshot GETs | Append HTTP requests |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 63,406,615 | 61,177 | 471,772 | 8 | 8 | 4,244 |
+| 512 | 122,368,511 | 119,284 | 470,860 | 4 | 4 | 4,240 |
+| 2,048 | 480,699,203 | 470,186 | 470,176 | 1 | 1 | 4,237 |
+
+For this JSON workload, 256 cut manifest traffic by 86.8% relative
+to 2,048 and 48.2% relative to 512. The tradeoff against 2,048 was
+seven additional snapshot PUTs and seven additional snapshot GETs on a
+cold full scan. This was one development build run on RustFS 1.0.6
+using tmpfs, the latency profile and 5 ms injected per request. Host
+load varied, so use the byte and request counts for comparison.
+
+### Latency on the recorded tail
+
+**Recorded inputs** came from 1,059 consecutive WAL fragments. The
+[optimized replay](README.md#manifest-rollover) preserved their order,
+record counts and encoded lengths using synthetic payloads.
+
+**Timing assumptions** were necessary because the manifest has no
+arrival timestamps. A single producer waited for each append to finish
+and submitted the next batch without a deliberate pause. RustFS 1.0.6
+ran on loopback with tmpfs. The benchmark used the latency profile and
+added 5 ms per HTTP request. The timer covered each append call and
+excluded payload generation, opening the writer and the final scan.
+
+Each log started empty and replayed the tail once. Each threshold ran
+three times, once in each slot in the trial order. The table shows the
+median of each percentile over the three trials per threshold. The last
+column shows the smallest and largest p95 in the [raw results](rollover-trace.csv).
+
+| Fragments per leaf | Append p50 ms | Append p95 ms | Append p99 ms | Range of p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 42.08 | 82.46 | 120.10 | 71.75 to 84.09 |
+| 512 | 45.73 | 87.15 | 146.99 | 84.22 to 104.72 |
+| 2,048 | 49.55 | 80.45 | 103.32 | 74.36 to 92.86 |
+
+The 256 threshold had a lower median append time than 2,048 in all three
+trials. Its p95 was higher in two of the three. The 2,048 threshold
+never rolled over in this window. At 256 there were four snapshot
+writes per log. Manifest writes fell from 127,935,380 to 30,773,286
+bytes in every trial.
+
+Host contention was high. Even the cold scan at 2,048, with no snapshot
+GETs, ranged from 0.18 to 2.41 seconds.
+The earlier JSON results favored 256 for lower write traffic. They do not
+establish a production latency improvement. Use a [timed trace](README.md#replay-a-timed-trace)
+to include the wait between arrival and dispatch.
+
+## Bounded scans and copy
+
+An in-memory comparison against `47f0cc8` used 256 fragments of one
+4 KiB record each, with both source rollover thresholds set to four.
+Starting at position one, either a one-file or a one-byte limit reduced
+snapshot GETs from 81 to 3. A one-record limit already took 3 GETs.
+A full scan still took 81 GETs and returned all 256 fragments.
+
+With all destination fragment PUTs paused, the original copy fetched
+all 256 source fragments. The bounded copy fetched eight and waited.
+The [regression tests](../tests/s3/costs.rs) cover file and byte limits,
+oversized fragments and copies spanning multiple pages.
+
 ## Incremental receipt archive
 
 For a single insertion at ten million keys, the merge replaced five
