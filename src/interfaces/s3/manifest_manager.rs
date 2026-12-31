@@ -16,6 +16,51 @@ use crate::{
     ThrottleOptions, INTRINSIC_CURSOR,
 };
 
+pub(crate) async fn install_snapshot(
+    storage: &Storage,
+    prefix: &str,
+    throttle: ThrottleOptions,
+    snapshot: &Snapshot,
+) -> Result<SnapshotPointer, Error> {
+    snapshot
+        .scrub()
+        .map_err(|e| Error::CorruptManifest(e.to_string()))?;
+    super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+    let path = format!("{}/{}", prefix, snapshot.path);
+    let payload =
+        bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
+            Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
+        })?);
+    let exp_backoff = crate::ExponentialBackoff::from(throttle);
+    let mut retry_count = 0;
+    loop {
+        match storage.create_snapshot(&path, payload.clone()).await {
+            Ok(SnapshotCreate::Created) => return Ok(snapshot.to_pointer()),
+            Ok(SnapshotCreate::Existing) => {
+                let pointer = snapshot.to_pointer();
+                let stored = super::snapshot_load(throttle, storage, prefix, &(), &pointer)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::CorruptManifest(format!(
+                            "missing snapshot {path} after create conflict"
+                        ))
+                    })?;
+                stored.check_layout(snapshot)?;
+                return Ok(pointer);
+            }
+            Err(e) => {
+                tracing::error!("error uploading snapshot: {e:?}");
+                let backoff = exp_backoff.next();
+                if backoff > Duration::from_secs(60) || retry_count >= 3 {
+                    return Err(Arc::new(e).into());
+                }
+                tokio::time::sleep(backoff).await;
+            }
+        }
+        retry_count += 1;
+    }
+}
+
 ////////////////////////////////////////////// Staging /////////////////////////////////////////////
 
 #[derive(Debug)]
@@ -963,43 +1008,7 @@ impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for ManifestManager {
     }
 
     async fn snapshot_install(&self, snapshot: &Snapshot) -> Result<SnapshotPointer, Error> {
-        snapshot
-            .scrub()
-            .map_err(|e| Error::CorruptManifest(e.to_string()))?;
-        super::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
-        let path = format!("{}/{}", self.prefix, snapshot.path);
-        let payload = bytes::Bytes::from(serde_json::to_vec(snapshot).map_err(|e| {
-            Error::CorruptManifest(format!("could not encode JSON snapshot: {e:?}"))
-        })?);
-        let exp_backoff = crate::ExponentialBackoff::from(self.throttle);
-        let mut retry_count = 0;
-        loop {
-            match self.storage.create_snapshot(&path, payload.clone()).await {
-                Ok(SnapshotCreate::Created) => return Ok(snapshot.to_pointer()),
-                Ok(SnapshotCreate::Existing) => {
-                    let pointer = snapshot.to_pointer();
-                    let stored = self
-                        .snapshot_load_uncached(&pointer)
-                        .await?
-                        .ok_or_else(|| {
-                            Error::CorruptManifest(format!(
-                                "missing snapshot {path} after create conflict"
-                            ))
-                        })?;
-                    stored.check_layout(snapshot)?;
-                    return Ok(pointer);
-                }
-                Err(e) => {
-                    tracing::error!("error uploading snapshot: {e:?}");
-                    let backoff = exp_backoff.next();
-                    if backoff > Duration::from_secs(60) || retry_count >= 3 {
-                        return Err(Arc::new(e).into());
-                    }
-                    tokio::time::sleep(backoff).await;
-                }
-            }
-            retry_count += 1;
-        }
+        install_snapshot(&self.storage, &self.prefix, self.throttle, snapshot).await
     }
 
     async fn manifest_head(&self, witness: &ManifestWitness) -> Result<bool, Error> {

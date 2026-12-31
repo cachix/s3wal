@@ -11,7 +11,8 @@ use crate::interfaces::{
 };
 use crate::{
     CursorWitness, Error, Fragment, FragmentSeqNo, LogPosition, LogReaderOptions, Manifest,
-    ManifestAndWitness, ManifestBoundsAndWitness, ScrubError, ScrubSuccess, SnapshotCache,
+    ManifestAndWitness, ManifestBoundsAndWitness, ScrubError, ScrubSuccess, Snapshot,
+    SnapshotCache, SnapshotPointer,
 };
 
 fn ranges_overlap(lhs: (LogPosition, LogPosition), rhs: (LogPosition, LogPosition)) -> bool {
@@ -149,6 +150,41 @@ pub(crate) fn post_process_fragments(
         }
     }
     fragments
+}
+
+// A scan walks the validated layout in position order. Stop at a whole
+// fragment boundary before fetching a later subtree. One oversized fragment
+// can always make progress unless the file or record limit is zero.
+struct Scan {
+    range: (LogPosition, LogPosition),
+    files_left: u64,
+    bytes_left: u64,
+    fragments: Vec<Fragment>,
+    use_cache: bool,
+}
+
+impl Scan {
+    fn full(&self) -> bool {
+        self.files_left == 0 || (self.bytes_left == 0 && !self.fragments.is_empty())
+    }
+
+    fn extend(&mut self, fragments: &[Fragment]) {
+        for f in fragments {
+            if self.full() || f.start >= self.range.1 {
+                break;
+            }
+            if !ranges_overlap(self.range, (f.start, f.limit)) {
+                continue;
+            }
+            if !self.fragments.is_empty() && f.num_bytes > self.bytes_left {
+                self.bytes_left = 0;
+                break;
+            }
+            self.files_left -= 1;
+            self.bytes_left = self.bytes_left.saturating_sub(f.num_bytes);
+            self.fragments.push(f.clone());
+        }
+    }
 }
 
 /// LogReader is a reader for the log.
@@ -301,7 +337,8 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
     ///    interval.
     /// 2. Up to, and including, the number of files to return.
     ///
-    /// Uses the supplied manifest and loads any overlapping snapshots.
+    /// Uses the supplied manifest and stops visiting snapshots once the
+    /// selected fragments satisfy the file, byte or record limit.
     /// Initialize `short_read` to false. A limit that excludes whole
     /// fragments from the end of the scan sets it to true.
     pub async fn scan_with_cache(
@@ -323,95 +360,96 @@ impl<P: FragmentPointer, FC: FragmentConsumer, MC: ManifestConsumer<P>> LogReade
         short_read: &mut bool,
         use_cache: bool,
     ) -> Result<Vec<Fragment>, Error> {
-        let log_position_range = if let Some(max_records) = limits.max_records {
-            (
-                from,
-                LogPosition::from_offset(from.offset().saturating_add(max_records)),
-            )
-        } else {
-            (from, LogPosition::MAX)
+        let end = from
+            .offset()
+            .saturating_add(limits.max_records.unwrap_or(u64::MAX));
+        let mut scan = Scan {
+            range: (from, LogPosition::from_offset(end)),
+            files_left: limits.max_files.unwrap_or(u64::MAX),
+            bytes_left: limits.max_bytes.unwrap_or(u64::MAX),
+            fragments: Vec::new(),
+            use_cache,
         };
-        let mut snapshots = manifest
-            .snapshots
-            .iter()
-            .filter(|s| ranges_overlap(log_position_range, (s.start, s.limit)))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut fragments = manifest
-            .fragments
-            .iter()
-            .filter(|f| ranges_overlap(log_position_range, (f.start, f.limit)))
-            .cloned()
-            .collect::<Vec<_>>();
-        while !snapshots.is_empty() {
-            // In parallel resolve this level of the tree.
-            let futures = snapshots
-                .iter()
-                .map(|s| async move {
-                    if !use_cache {
-                        return self.manifest_consumer.snapshot_load_uncached(s).await;
-                    }
-                    if let Some(cache) = &self.cache {
-                        if let Some(snapshot) = cache.get(s).await? {
-                            crate::metrics::event("reader_snapshot_hit");
-                            snapshot.validate_for(s)?;
-                            s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
-                            return Ok(Some(snapshot));
-                        }
-                        crate::metrics::event("reader_snapshot_miss");
-                        let snap = self.manifest_consumer.snapshot_load(s).await?;
-                        if let Some(snap) = snap.as_ref() {
-                            cache.put(s, snap).await?;
-                        }
-                        Ok(snap)
-                    } else {
-                        self.manifest_consumer.snapshot_load(s).await
-                    }
-                })
-                .collect::<Vec<_>>();
-            let resolved = futures::future::try_join_all(futures).await?;
-            // NOTE(rescrv):  This empties snapshots before the first loop so we can fill it
-            // incrementally as we find snapshots that reference snapshots.
-            for (r, s) in std::iter::zip(resolved.iter(), std::mem::take(&mut snapshots)) {
-                if let Some(r) = r {
-                    snapshots.extend(
-                        r.snapshots
-                            .iter()
-                            .filter(|s| ranges_overlap(log_position_range, (s.start, s.limit)))
-                            .cloned(),
-                    );
-                    fragments.extend(
-                        r.fragments
-                            .iter()
-                            .filter(|f| ranges_overlap(log_position_range, (f.start, f.limit)))
-                            .cloned(),
-                    );
-                } else {
-                    return Err(Error::CorruptManifest(format!(
-                        "snapshot {} is missing",
-                        s.path_to_snapshot
-                    )));
-                }
-            }
-        }
-        fragments.retain(|f| f.limit > from);
-        fragments.sort_by_key(|f| f.start.offset());
-        // Pointer metadata cannot prove adjacency across different leaves.
-        // Check the resolved window, anchored only at the retained boundary.
+        self.scan_snapshots(&manifest.snapshots, &mut scan).await?;
+        scan.extend(&manifest.fragments);
+        let fragments = scan.fragments;
+        // A pointer cannot prove sequence adjacency across different leaves.
         let first = fragments
             .first()
             .filter(|f| f.start == manifest.oldest_timestamp())
             .map(|_| manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN));
         crate::manifest::check_sequence(&fragments, first)?;
-        // The record range filters entire snapshots before file and byte
-        // limits run. A range ending inside the final fragment still covers it.
-        if limits.max_records.is_some() {
-            let covered_until = fragments
-                .last()
-                .map_or_else(|| from.max(manifest.oldest_timestamp()), |f| f.limit);
-            *short_read |= covered_until < manifest.next_write_timestamp();
+        let covered_until = fragments
+            .last()
+            .map_or_else(|| from.max(manifest.oldest_timestamp()), |f| f.limit);
+        *short_read |= covered_until < manifest.next_write_timestamp();
+        Ok(fragments)
+    }
+
+    async fn scan_snapshots(
+        &self,
+        pointers: &[SnapshotPointer],
+        scan: &mut Scan,
+    ) -> Result<(), Error> {
+        let range = scan.range;
+        let mut pending = pointers
+            .iter()
+            .filter(|p| ranges_overlap(range, (p.start, p.limit)));
+        while !scan.full() {
+            let mut group = Vec::new();
+            let mut files = scan.files_left;
+            let mut bytes = scan.bytes_left;
+            // Each fragment contains at least one record. Only start a
+            // sibling GET if even the worst case leaves room to visit it.
+            for p in pending.by_ref().take(16) {
+                group.push(self.scan_snapshot(p, scan.use_cache));
+                files = files.saturating_sub(p.limit - p.start.max(range.0));
+                bytes = bytes.saturating_sub(p.num_bytes);
+                if files == 0 || bytes == 0 {
+                    break;
+                }
+            }
+            if group.is_empty() {
+                break;
+            }
+            for snapshot in futures::future::try_join_all(group).await? {
+                if !snapshot.snapshots.is_empty() {
+                    Box::pin(self.scan_snapshots(&snapshot.snapshots, scan)).await?;
+                }
+                scan.extend(&snapshot.fragments);
+            }
         }
-        Ok(post_process_fragments(fragments, from, limits, short_read))
+        Ok(())
+    }
+
+    async fn scan_snapshot(
+        &self,
+        pointer: &SnapshotPointer,
+        use_cache: bool,
+    ) -> Result<Snapshot, Error> {
+        let snapshot = if !use_cache {
+            self.manifest_consumer
+                .snapshot_load_uncached(pointer)
+                .await?
+        } else if let Some(cache) = &self.cache {
+            if let Some(snapshot) = cache.get(pointer).await? {
+                crate::metrics::event("reader_snapshot_hit");
+                snapshot.validate_for(pointer)?;
+                s3::validate_paths(&snapshot.snapshots, &snapshot.fragments)?;
+                return Ok(snapshot);
+            }
+            crate::metrics::event("reader_snapshot_miss");
+            let snapshot = self.manifest_consumer.snapshot_load(pointer).await?;
+            if let Some(snapshot) = &snapshot {
+                cache.put(pointer, snapshot).await?;
+            }
+            snapshot
+        } else {
+            self.manifest_consumer.snapshot_load(pointer).await?
+        };
+        snapshot.ok_or_else(|| {
+            Error::CorruptManifest(format!("snapshot {} is missing", pointer.path_to_snapshot))
+        })
     }
 
     #[allow(clippy::type_complexity)]

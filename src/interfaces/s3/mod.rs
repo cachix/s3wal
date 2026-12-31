@@ -141,6 +141,10 @@ impl ManifestManagerFactory for S3ManifestManagerFactory {
         (&self.storage, &self.prefix)
     }
 
+    fn snapshot_options(&self) -> crate::SnapshotOptions {
+        self.write.snapshot_manifest
+    }
+
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
         ManifestManager::initialize_from_manifest(
             &self.write,

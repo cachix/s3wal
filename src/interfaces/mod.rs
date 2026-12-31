@@ -290,6 +290,11 @@ pub trait ManifestManagerFactory {
     /// The store and prefix used for initialization and every publisher.
     fn manifest_target(&self) -> (&Storage, &str);
 
+    /// Rollover policy for building a destination manifest during import.
+    fn snapshot_options(&self) -> crate::SnapshotOptions {
+        crate::SnapshotOptions::default()
+    }
+
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error>;
     async fn open_publisher(&self) -> Result<Self::Publisher, Error>;
     async fn make_consumer(&self) -> Result<Self::Consumer, Error>;

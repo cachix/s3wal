@@ -1,0 +1,90 @@
+//! Count logical operations separately from SDK retries and injected latency.
+use futures::stream::BoxStream;
+use object_store::{path::Path, *};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering::Relaxed},
+    Arc,
+};
+
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    pub(crate) manifest_bytes: AtomicUsize,
+    pub(crate) largest: AtomicUsize,
+    pub(crate) snapshot_bytes: AtomicUsize,
+    pub(crate) snapshot_puts: AtomicUsize,
+    pub(crate) snapshot_gets: AtomicUsize,
+    pub(crate) fragment_gets: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct Meter {
+    inner: Arc<dyn ObjectStore>,
+    counts: Arc<Counts>,
+}
+
+impl std::fmt::Display for Meter {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Meter {
+    async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        if path.as_ref().ends_with("/manifest/MANIFEST") && matches!(opts.mode, PutMode::Update(_))
+        {
+            self.counts
+                .manifest_bytes
+                .fetch_add(data.content_length(), Relaxed);
+            self.counts
+                .largest
+                .fetch_max(data.content_length(), Relaxed);
+        } else if path.as_ref().contains("/snapshot/") {
+            self.counts
+                .snapshot_bytes
+                .fetch_add(data.content_length(), Relaxed);
+            self.counts.snapshot_puts.fetch_add(1, Relaxed);
+        }
+        self.inner.put_opts(path, data, opts).await
+    }
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
+        if path.as_ref().contains("/snapshot/") {
+            self.counts.snapshot_gets.fetch_add(1, Relaxed);
+        }
+        if path.as_ref().ends_with(".s3wal") {
+            self.counts.fragment_gets.fetch_add(1, Relaxed);
+        }
+        self.inner.get_opts(path, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+pub(crate) fn metered(inner: Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Counts>) {
+    let counts = Arc::new(Counts::default());
+    let store = Arc::new(Meter {
+        inner,
+        counts: counts.clone(),
+    });
+    (store, counts)
+}
