@@ -622,19 +622,7 @@ impl ManifestManager {
         prefix: &str,
         writer: &str,
     ) -> Result<(), Error> {
-        let writer = writer.to_string();
-        let initial = Manifest {
-            gc_plan_digest: None,
-            receipt_archive: None,
-            writer,
-            setsum: Setsum::default(),
-            collected: Setsum::default(),
-            acc_bytes: 0,
-            snapshots: vec![],
-            fragments: vec![],
-            initial_offset: None,
-            initial_seq_no: None,
-        };
+        let initial = Manifest::new_empty(writer);
         Self::initialize_from_manifest(options, storage, prefix, initial).await
     }
 
@@ -647,7 +635,7 @@ impl ManifestManager {
         initial: Manifest,
     ) -> Result<(), Error> {
         crate::storage::validate_prefix(prefix)?;
-        let payload = super::encode_manifest(&initial)?;
+        let payload = initial.encode()?;
         super::create_manifest_object(storage, &crate::manifest::manifest_path(prefix), payload)
             .await?;
         Ok(())
@@ -693,17 +681,14 @@ impl ManifestManager {
             new.next_write_timestamp(),
             current,
         );
+        let path = crate::manifest::manifest_path(&self.prefix);
+        let payload = object_store::PutPayload::from(new.encode()?);
+        let options = PutOptions::from(current.map_or(PutMode::Create, ETag::update));
         let mut retry_count = 0;
         loop {
-            let payload = super::encode_manifest(new)?;
-            let options = PutOptions::from(current.map_or(PutMode::Create, ETag::update));
             match self
                 .storage
-                .put_bytes(
-                    &crate::manifest::manifest_path(&self.prefix),
-                    payload,
-                    options,
-                )
+                .put_bytes(&path, payload.clone(), options.clone())
                 .await
             {
                 Ok(Some(e_tag)) => {

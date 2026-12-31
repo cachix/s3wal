@@ -121,15 +121,16 @@ impl Storage {
     pub async fn put_bytes(
         &self,
         key: &str,
-        bytes: Vec<u8>,
+        bytes: impl Into<object_store::PutPayload>,
         options: PutOptions,
     ) -> Result<Option<ETag>> {
+        let bytes = bytes.into();
         let _permit = self.operations.acquire().await.unwrap();
         metrics::operation("put");
-        metrics::bytes("put", bytes.len());
+        metrics::bytes("put", bytes.content_length());
         let result = self
             .client
-            .put_opts(&object_path(key)?, bytes.into(), options)
+            .put_opts(&object_path(key)?, bytes, options)
             .await?;
         Ok(result.e_tag.map(ETag))
     }

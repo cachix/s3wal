@@ -43,6 +43,36 @@ Collection adds the discarded contribution to the collected sum. Range
 and sequence checks enforce order independently. A [full scrub](operations.md#verify-a-log)
 reads the retained objects to verify the metadata against their contents.
 
+### Binary manifest
+
+The [v5 codec](../src/interfaces/s3/manifest_codec.rs) stores a complete
+root in one conditional PUT. The first record starts at the retained
+offset, which defaults to 1. Each later range starts at the previous
+exclusive limit. Direct fragments have consecutive sequence numbers.
+Paths follow from the sequence number or snapshot Setsum. The encoder
+checks those invariants before dropping the redundant fields.
+
+All integers use big-endian byte order. Digests use their raw 32 bytes.
+The fields appear in this order.
+
+| Field | Encoding |
+| --- | --- |
+| Header | `S3WM`, version byte 5, one byte of flags |
+| Lengths | Three u32 values giving writer name bytes, snapshot count and direct fragment count |
+| Totals | Accumulated bytes as u64, total Setsum and collected Setsum |
+| Optional fields | Bits 0 to 3 select retained offset (u64), first retained sequence (u64), GC plan digest and receipt archive digest, respectively |
+| Writer | UTF-8 bytes |
+| Direct sequence | First direct fragment number as u64, present only when the direct count is nonzero |
+| Snapshot pointers | One depth byte followed by the same fields as a direct fragment |
+| Direct fragments | Exclusive limit and encoded bytes as two u64 values, followed by the Setsum |
+| Trailer | CRC32 of all preceding bytes as u32 |
+
+Decoding checks the checksum and entry counts before allocating vectors,
+then verifies the reconstructed layout. Snapshot objects remain JSON.
+During bootstrap or copy a separate reservation consists of `S3WI`,
+version byte 5 and a fresh 16-byte UUID. Only the holder of its ETag
+can publish the finished root.
+
 ## Replay and tailing
 
 Suppose a consumer has applied position 85. It saves checkpoint 86 with

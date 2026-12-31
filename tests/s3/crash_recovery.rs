@@ -304,8 +304,7 @@ async fn receipt_compactor_crash() {
             &prefix,
             Point::Merge(n),
         );
-        let manifest =
-            s3wal::interfaces::s3::decode_manifest(&store.get(MANIFEST).await.unwrap()).unwrap();
+        let manifest = s3wal::Manifest::decode(&store.get(MANIFEST).await.unwrap()).unwrap();
         assert_eq!(manifest.receipt_archive.is_some(), n >= 3);
         assert_eq!(
             crate::receipts::live_receipts(&store, "orders").await,

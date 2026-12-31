@@ -4009,7 +4009,7 @@ mod tests {
         storage
             .put_bytes(
                 &crate::manifest::manifest_path(&prefix),
-                s3::encode_manifest(&second).unwrap(),
+                second.encode().unwrap(),
                 crate::storage::PutOptions::default(),
             )
             .await

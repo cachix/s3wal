@@ -735,7 +735,7 @@ async fn publish(store: &Storage, prefix: &str, change: Change<'_>) -> Result<us
         // generation. Rebase onto that exact manifest and retry just the CAS.
         for _ in 0..64 {
             manifest.receipt_archive = Some(next.clone());
-            let bytes = crate::interfaces::s3::encode_manifest(&manifest)?;
+            let bytes = manifest.encode()?;
             match store.put_bytes(&path, bytes, tag.update().into()).await {
                 Ok(_) => return remove(store, &merge.obsolete).await.map(|()| reclaimed),
                 Err(StorageError::Precondition { .. } | StorageError::AlreadyExists { .. }) => {
@@ -1044,11 +1044,7 @@ mod tests {
         manifest.receipt_archive = Some(root);
         let path = crate::manifest::manifest_path("log");
         store
-            .put_bytes(
-                &path,
-                crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
-                PutMode::Create.into(),
-            )
+            .put_bytes(&path, manifest.encode().unwrap(), PutMode::Create.into())
             .await
             .unwrap();
         for i in 0..16_385 {
@@ -1068,8 +1064,7 @@ mod tests {
             store.list_prefix(&merge.tree.root).await.unwrap().len(),
             merge.created.len()
         );
-        let manifest =
-            crate::interfaces::s3::decode_manifest(&store.get(&path).await.unwrap()).unwrap();
+        let manifest = crate::Manifest::decode(&store.get(&path).await.unwrap()).unwrap();
         let current = manifest.receipt_archive.unwrap();
         let cache = Archive::default();
         for i in 1..=17 {

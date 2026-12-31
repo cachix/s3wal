@@ -26,7 +26,7 @@ enum Response {
     Object,
     Error(u16, &'static str),
     MissingEtag,
-    InvalidJson,
+    InvalidManifest,
     TruncatedBody,
     Disconnect,
     Stall,
@@ -144,7 +144,7 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
         state.requests.push(request.clone());
         (
             state.responses.pop_front().unwrap_or(Response::Object),
-            serde_json::to_vec(&serde_json::json!({"s3wal-v4": state.manifest})).unwrap(),
+            state.manifest.encode().unwrap(),
             state.etag.clone(),
         )
     };
@@ -161,7 +161,7 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
             0,
         ),
         Response::MissingEtag => (200, manifest, None, 0),
-        Response::InvalidJson => (200, b"not JSON".to_vec(), Some(etag), 0),
+        Response::InvalidManifest => (200, b"bad manifest".to_vec(), Some(etag), 0),
         Response::TruncatedBody => (200, b"{\"writer\":".to_vec(), Some(etag), 100),
         Response::Disconnect => return,
         Response::Stall => std::future::pending().await,
@@ -385,7 +385,7 @@ async fn client_retry_preserves_the_conditional_header() {
 
 #[tokio::test]
 async fn malformed_successes_fail_instead_of_reusing_cached_state() {
-    for response in [Response::MissingEtag, Response::InvalidJson] {
+    for response in [Response::MissingEtag, Response::InvalidManifest] {
         let fixture = Fixture::new(1).await;
         fixture.endpoint.publish();
         fixture.endpoint.enqueue([response]);

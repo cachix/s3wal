@@ -185,11 +185,7 @@ async fn concurrent_receipt_compaction() {
                 let mut manifest = crate::Manifest::new_empty("compaction");
                 manifest.receipt_archive = Some(seed.write_index(index).await.unwrap());
                 store
-                    .put_bytes(
-                        &path,
-                        crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
-                        Default::default(),
-                    )
+                    .put_bytes(&path, manifest.encode().unwrap(), Default::default())
                     .await
                     .unwrap();
                 let caches = groups.each_ref().map(|_| Archive {

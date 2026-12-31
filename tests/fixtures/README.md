@@ -1,13 +1,18 @@
 # Frozen s3wal objects
 
-The `v4/` fixture contains a complete log with its prefix stripped.
+The `v5/` fixture contains a complete log with its prefix stripped.
 It uses fragment and snapshot bytes from
 [`a7834e9`](https://github.com/cachix/s3wal/commit/a7834e9f4408e825f292dec085023697dfa99e06).
 The captured receipt fields were independently encoded as checksummed
-claim pages. The fixture has a v4 manifest and the equivalent compaction
+claim pages. The fixture has a v5 manifest and the equivalent compaction
 checkpoint in `cursor/REGISTRY`. The test restores the objects unchanged into an
 empty store. Keep the bytes fixed so changing both the reader and
 the writer cannot hide a format change.
+
+Both v5 root objects were encoded independently from the captured v4
+fields with Python's big-endian `struct.pack` and `zlib.crc32`, following
+the [binary layout](../../docs/DESIGN.md#binary-manifest). The other
+objects retain their captured bytes.
 
 The writer used the name `baseline` and both snapshot rollover thresholds
 were 2. The capture used the following writes in order.

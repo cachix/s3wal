@@ -1,16 +1,15 @@
-//! Read frozen v4 objects without rewriting them.
+//! Read frozen v5 objects without rewriting them.
 //! See fixtures/README.md for the source revision and expected contents.
 use std::sync::Arc;
 
 use futures::TryStreamExt;
 use s3wal::{
-    interfaces::s3::decode_manifest, object_store::memory::InMemory, open,
-    unprefixed_fragment_path, Error, FragmentSeqNo, Limits, LogPosition, LogReader, ScrubError,
-    Snapshot, Storage,
+    object_store::memory::InMemory, open, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
+    LogPosition, LogReader, Manifest, ScrubError, Snapshot, Storage,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 
-const ROOT: &[u8] = include_bytes!("fixtures/v4/manifest/MANIFEST");
+const ROOT: &[u8] = include_bytes!("fixtures/v5/manifest/MANIFEST");
 const MANIFEST: &str = "log/manifest/MANIFEST";
 
 fn pos(n: u64) -> LogPosition {
@@ -18,7 +17,7 @@ fn pos(n: u64) -> LogPosition {
 }
 
 async fn restore() -> (Arc<InMemory>, Storage) {
-    restore_fixture("v4").await
+    restore_fixture("v5").await
 }
 
 async fn restore_fixture(fixture: &str) -> (Arc<InMemory>, Storage) {
@@ -72,7 +71,7 @@ async fn frozen_receipts_survive_collection_and_recompaction() {
     assert_eq!(log.cleanup_receipt_archive().await.unwrap(), 0);
     log.close().await.unwrap();
 
-    let manifest = decode_manifest(&storage.get(MANIFEST).await.unwrap()).unwrap();
+    let manifest = Manifest::decode(&storage.get(MANIFEST).await.unwrap()).unwrap();
     let root = format!(
         "log/idempotency/archive/{}",
         manifest.receipt_archive.unwrap()
@@ -103,10 +102,10 @@ async fn overwrite(storage: &Storage, key: &str, body: &impl serde::Serialize) {
 }
 
 #[tokio::test]
-async fn v4_replay_reconcile_append_collect_and_reopen() {
+async fn v5_replay_reconcile_append_collect_and_reopen() {
     let (store, storage) = restore().await;
     let reader = reader(&storage).await;
-    let manifest = decode_manifest(ROOT).unwrap();
+    let manifest = Manifest::decode(ROOT).unwrap();
     assert_eq!(reader.manifest().await.unwrap().unwrap(), manifest);
     assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(3));
     assert_eq!(reader.load_intrinsic_cursor().await.unwrap(), Some(pos(3)));
@@ -189,9 +188,12 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
     let (store, storage) = restore().await;
     let reader = reader(&storage).await;
     let before = reader.manifest_and_witness().await.unwrap().unwrap();
-    let mut json: Value = serde_json::from_slice(ROOT).unwrap();
-    json["s3wal-v4"]["fragments"][0]["seq_no"] = json!(10);
-    overwrite(&storage, MANIFEST, &json).await;
+    let mut corrupt = ROOT.to_vec();
+    corrupt[20] ^= 1;
+    storage
+        .put_bytes(MANIFEST, corrupt, Default::default())
+        .await
+        .unwrap();
     let (_, tag) = storage.get_with_e_tag(MANIFEST).await.unwrap();
     assert!(matches!(
         reader.refresh_manifest(&before).await,
@@ -205,53 +207,106 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
 }
 
 #[test]
-fn rejects_bad_v4_roots_and_unsupported_versions() {
-    let original: Value = serde_json::from_slice(ROOT).unwrap();
-    for (pointer, value) in [
-        ("/initial_seq_no", json!(0)),
-        ("/initial_offset/offset", json!(2)),
-        ("/collected", json!("00".repeat(32))),
-        ("/acc_bytes", json!(441)),
-        ("/snapshots/0/path_to_snapshot", json!("manifest/MANIFEST")),
-        ("/snapshots/0/depth", json!(0)),
-        ("/snapshots/1/start/offset", json!(9)),
-        ("/snapshots/1/num_bytes", json!(u64::MAX)),
-        (
-            "/fragments/0/path",
-            json!("log/Bucket=0000000000001000/FragmentSeqNo=0000000000000009.s3wal"),
-        ),
-        ("/fragments/0/limit/offset", json!(12)),
-        ("/fragments", json!([])),
+fn frozen_manifests_round_trip_byte_for_byte() {
+    for bytes in [
+        ROOT,
+        include_bytes!("fixtures/archive/manifest/MANIFEST").as_slice(),
     ] {
-        let mut bad = original.clone();
-        *bad["s3wal-v4"].pointer_mut(pointer).unwrap() = value;
+        assert_eq!(Manifest::decode(bytes).unwrap().encode().unwrap(), bytes);
+    }
+    let mut root = Manifest::new_empty("λογ 🚀");
+    for n in 0..16 {
+        root.initial_offset = (n & 1 != 0).then(|| pos(u64::MAX));
+        root.initial_seq_no = (n & 2 != 0).then_some(FragmentSeqNo::BEGIN);
+        root.gc_plan_digest = (n & 4 != 0).then(|| "00".repeat(32));
+        root.receipt_archive = (n & 8 != 0).then(|| "ab".repeat(32));
+        assert_eq!(Manifest::decode(&root.encode().unwrap()).unwrap(), root);
+    }
+}
+
+#[test]
+fn rejects_bad_roots_before_omitting_derived_fields() {
+    for change in 0..13 {
+        let mut bad = Manifest::decode(ROOT).unwrap();
+        match change {
+            0 => bad.initial_seq_no = Some(FragmentSeqNo::ZERO),
+            1 => bad.initial_offset = Some(pos(2)),
+            2 => bad.collected = Default::default(),
+            3 => bad.acc_bytes = 441,
+            4 => bad.snapshots[0].path_to_snapshot = "manifest/MANIFEST".into(),
+            5 => bad.snapshots[0].depth = 0,
+            6 => bad.snapshots[1].start = pos(9),
+            7 => bad.snapshots[1].num_bytes = u64::MAX,
+            8 => {
+                bad.fragments[0].path =
+                    "log/Bucket=0000000000001000/FragmentSeqNo=0000000000000009.s3wal".into()
+            }
+            9 => bad.fragments[0].limit = pos(12),
+            10 => bad.fragments.clear(),
+            11 => bad.receipt_archive = Some("AB".repeat(32)),
+            _ => bad.gc_plan_digest = Some("123".into()),
+        }
         assert!(
-            matches!(
-                decode_manifest(&serde_json::to_vec(&bad).unwrap()),
-                Err(Error::CorruptManifest(_))
-            ),
-            "{pointer}"
+            matches!(bad.encode(), Err(Error::CorruptManifest(_))),
+            "case {change}"
         );
     }
-    for bad in [
-        original["s3wal-v4"].clone(),
-        json!({"s3wal-v1":original["s3wal-v4"]}),
-        json!({"s3wal-v2":original["s3wal-v4"]}),
-        json!({"s3wal-v3":original["s3wal-v4"]}),
-        json!({"s3wal-v5":original["s3wal-v4"]}),
-    ] {
+}
+
+#[test]
+fn rejects_corruption_even_with_a_recomputed_checksum() {
+    let reject = |bytes: &[u8]| {
         assert!(matches!(
-            decode_manifest(&serde_json::to_vec(&bad).unwrap()),
+            Manifest::decode(bytes),
             Err(Error::CorruptManifest(_))
-        ));
+        ))
+    };
+    let checked = |mut body: Vec<u8>| {
+        body.extend(crc32fast::hash(&body).to_be_bytes());
+        reject(&body);
+    };
+    for n in 0..ROOT.len() {
+        let mut damaged = ROOT.to_vec();
+        damaged[n] ^= 1;
+        reject(&damaged);
+        reject(&ROOT[..n]);
+    }
+    let body = &ROOT[..ROOT.len() - 4];
+    for n in 0..body.len() {
+        checked(body[..n].to_vec());
+    }
+    let mut longer = body.to_vec();
+    longer.push(0);
+    checked(longer);
+    // Version, flags, lengths, byte count, total checksum, writer UTF-8,
+    // first snapshot depth and last range limit.
+    for (offset, replacement) in [
+        (4, vec![6]),
+        (5, vec![0x80]),
+        (6, vec![255; 4]),
+        (10, vec![255; 4]),
+        (14, vec![255; 4]),
+        (18, vec![0; 8]),
+        (26, vec![0; 32]),
+        (106, vec![255]),
+        (122, vec![0]),
+        (body.len() - 48, vec![0; 8]),
+    ] {
+        let mut bytes = body.to_vec();
+        bytes[offset..offset + replacement.len()].copy_from_slice(&replacement);
+        checked(bytes);
+    }
+    let root = Manifest::decode(ROOT).unwrap();
+    reject(&serde_json::to_vec(&root).unwrap());
+    for version in 1..=5 {
+        reject(&serde_json::to_vec(&json!({format!("s3wal-v{version}"): root})).unwrap());
     }
 }
 
 #[tokio::test]
 async fn unsupported_manifest_stops_writes_and_receipt_retirement() {
     let (store, storage) = restore().await;
-    let root: Value = serde_json::from_slice(ROOT).unwrap();
-    let previous = json!({"s3wal-v3":root["s3wal-v4"]});
+    let previous = json!({"s3wal-v4":Manifest::decode(ROOT).unwrap()});
     overwrite(&storage, MANIFEST, &previous).await;
     let keys = storage.list_prefix("log/idempotency").await.unwrap();
     assert!(!keys.is_empty());
@@ -273,14 +328,17 @@ async fn unsupported_manifest_stops_writes_and_receipt_retirement() {
 #[tokio::test]
 async fn full_scrub_checks_the_sequence_between_leaves_and_the_tail() {
     let (_, storage) = restore().await;
-    let mut manifest = decode_manifest(ROOT).unwrap();
+    let mut manifest = Manifest::decode(ROOT).unwrap();
     // This tail is locally plausible, including its canonical path, but the
     // preceding snapshot actually ends at sequence 8.
     let tail = &mut manifest.fragments[0];
     tail.seq_no = FragmentSeqNo::from_u64(10);
     tail.path = unprefixed_fragment_path(tail.seq_no);
     manifest.scrub().unwrap();
-    overwrite(&storage, MANIFEST, &json!({"s3wal-v4":manifest})).await;
+    storage
+        .put_bytes(MANIFEST, manifest.encode().unwrap(), Default::default())
+        .await
+        .unwrap();
     let reader = reader(&storage).await;
     let errors = reader.scrub(Limits::UNLIMITED).await.unwrap_err();
     assert!(
@@ -306,7 +364,7 @@ async fn full_scrub_checks_the_sequence_between_leaves_and_the_tail() {
 #[tokio::test]
 async fn snapshot_metadata_is_checked_against_the_parent() {
     let (_, storage) = restore().await;
-    let manifest = decode_manifest(ROOT).unwrap();
+    let manifest = Manifest::decode(ROOT).unwrap();
     let path = format!("log/{}", manifest.snapshots[1].path_to_snapshot);
     let bytes = storage.get(&path).await.unwrap();
     let original: Snapshot = serde_json::from_slice(&bytes).unwrap();
@@ -334,10 +392,10 @@ async fn snapshot_metadata_is_checked_against_the_parent() {
 #[test]
 fn direct_sequences_advance_per_fragment_even_after_collection() {
     // Flatten the frozen leaf into a root with a non-default retention boundary.
-    let mut root = decode_manifest(ROOT).unwrap();
+    let mut root = Manifest::decode(ROOT).unwrap();
     let pointer = &root.snapshots[1];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/v4")
+        .join("tests/fixtures/v5")
         .join(&pointer.path_to_snapshot);
     let leaf: Snapshot = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     root.initial_offset = Some(pointer.start);
@@ -363,10 +421,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
             *bad.scrub().unwrap_err(),
             ScrubError::NonContiguousFragments { .. }
         ));
-        assert!(matches!(
-            decode_manifest(&serde_json::to_vec(&json!({"s3wal-v4":bad})).unwrap()),
-            Err(Error::CorruptManifest(_))
-        ));
+        assert!(matches!(bad.encode(), Err(Error::CorruptManifest(_))));
     }
     root.initial_seq_no = Some(FragmentSeqNo::from_u64(u64::MAX));
     root.fragments[0].seq_no = root.initial_seq_no.unwrap();
@@ -382,7 +437,7 @@ fn direct_sequences_advance_per_fragment_even_after_collection() {
 async fn empty_scan_skips_snapshot_reads() {
     let (_, storage) = restore().await;
     let reader = reader(&storage).await;
-    let manifest = decode_manifest(ROOT).unwrap();
+    let manifest = Manifest::decode(ROOT).unwrap();
     // Position 4 is inside both the first snapshot and its first batch.
     // A zero-length range needs neither object.
     let key = format!("log/{}", manifest.snapshots[0].path_to_snapshot);
@@ -474,7 +529,7 @@ async fn bounded_scrub_only_reports_verified_bytes_and_keeps_corruption_errors()
 async fn broken_snapshot_metadata_cannot_advance_gc() {
     let (store, storage) = restore().await;
     let log = open(store, "log").await.unwrap();
-    let manifest = decode_manifest(ROOT).unwrap();
+    let manifest = Manifest::decode(ROOT).unwrap();
     let path = format!("log/{}", manifest.snapshots[0].path_to_snapshot);
     let mut snap: Snapshot = serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
     snap.snapshots[1].start = pos(5);
@@ -509,7 +564,7 @@ impl s3wal::SnapshotCache for BadCache {
 async fn cached_snapshots_cannot_bypass_validation_on_scan_or_collection() {
     use s3wal::{ManifestManagerFactory, ManifestPublisher};
     let (_, storage) = restore().await;
-    let manifest = decode_manifest(ROOT).unwrap();
+    let manifest = Manifest::decode(ROOT).unwrap();
     let path = format!("log/{}", manifest.snapshots[1].path_to_snapshot);
     let mut snap: Snapshot = serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
     snap.fragments[0].path = "other/object".into();

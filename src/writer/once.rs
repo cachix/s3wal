@@ -745,14 +745,14 @@ mod decoder_fuzz {
             truncate in any::<bool>(),
         ) {
             let fragment = include_bytes!(
-                "../../tests/fixtures/v4/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
+                "../../tests/fixtures/v5/log/Bucket=0000000000000000/FragmentSeqNo=0000000000000002.s3wal"
             );
             let receipt = include_bytes!(
-                "../../tests/fixtures/v4/idempotency/claims/09"
+                "../../tests/fixtures/v5/idempotency/claims/09"
             );
-            let manifest = include_bytes!("../../tests/fixtures/v4/manifest/MANIFEST");
+            let manifest = include_bytes!("../../tests/fixtures/v5/manifest/MANIFEST");
             let snapshot = include_bytes!(
-                "../../tests/fixtures/v4/snapshot/SNAPSHOT.5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
+                "../../tests/fixtures/v5/snapshot/SNAPSHOT.5a049b51816ba62a416706837cf83bad1ee866052fd108cdb1ce919f54d67fb7"
             );
             let change = |bytes: &[u8], crc| mutate(bytes, offset, &noise, truncate, crc);
             let input = change(fragment, true);
@@ -763,7 +763,7 @@ mod decoder_fuzz {
                 prop_assert_eq!(a.records, b.records);
             }
             let _ = hot::Rows::decode("09", &change(receipt, true));
-            let _ = crate::interfaces::s3::decode_manifest(&change(manifest, false));
+            let _ = crate::Manifest::decode(&change(manifest, true));
             if let Ok(s) = serde_json::from_slice::<crate::Snapshot>(&change(snapshot, false)) {
                 let _ = s.scrub();
             }

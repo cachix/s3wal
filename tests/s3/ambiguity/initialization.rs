@@ -144,7 +144,7 @@ async fn bootstrap_cannot_replace_a_different_reservation() {
     let (store, task) = paused_bootstrap().await;
     let storage = Storage::new(store.clone());
     let path = "target/manifest/MANIFEST";
-    let replacement = br#"{"s3wal-initializing":"other"}"#;
+    let replacement = b"S3WI\x05another-reserver";
     storage
         .put_bytes(path, replacement.to_vec(), Default::default())
         .await

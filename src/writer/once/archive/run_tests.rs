@@ -415,7 +415,7 @@ async fn idle_compactors_resume_ranges_after_cleanup() {
     store
         .put_bytes(
             &crate::manifest::manifest_path("log"),
-            crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
+            manifest.encode().unwrap(),
             PutMode::Create.into(),
         )
         .await
@@ -582,11 +582,7 @@ async fn sweep_rotates_a_layered_root_without_losing_shared_pages() {
     let mut manifest = crate::Manifest::new_empty("test");
     manifest.receipt_archive = Some(three_pages(&store).await);
     store
-        .put_bytes(
-            &path,
-            crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
-            PutMode::Create.into(),
-        )
+        .put_bytes(&path, manifest.encode().unwrap(), PutMode::Create.into())
         .await
         .unwrap();
     // Rotate a root with runs of two different sizes.
@@ -718,7 +714,7 @@ async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
     store
         .put_bytes(
             &crate::manifest::manifest_path("log"),
-            crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
+            manifest.encode().unwrap(),
             tag.update().into(),
         )
         .await
@@ -972,7 +968,7 @@ async fn loading_refills_a_group_without_reading_past_its_publication_boundary()
     store
         .put_bytes(
             &crate::manifest::manifest_path("log"),
-            crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
+            manifest.encode().unwrap(),
             PutMode::Create.into(),
         )
         .await
@@ -1066,11 +1062,7 @@ async fn invalid_receipt_after_the_read_window_aborts_the_whole_group() {
     let manifest = crate::Manifest::new_empty("load");
     let path = crate::manifest::manifest_path("log");
     store
-        .put_bytes(
-            &path,
-            crate::interfaces::s3::encode_manifest(&manifest).unwrap(),
-            PutMode::Create.into(),
-        )
+        .put_bytes(&path, manifest.encode().unwrap(), PutMode::Create.into())
         .await
         .unwrap();
     let receipt = hot::Row::Committed(hash(b"payload"), LogPosition::MIN);

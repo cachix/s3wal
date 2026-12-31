@@ -366,17 +366,12 @@ async fn sweep_rejects_a_boundary_inside_a_live_snapshot() {
     upload(&storage, 1, 91).await;
     let path = format!("{PREFIX}/manifest/MANIFEST");
     let bytes = storage.get(&path).await.unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let root = &mut json["s3wal-v4"];
-    assert_eq!(root["initial_seq_no"], 3);
-    assert!(!root["snapshots"].as_array().unwrap().is_empty());
-    root["initial_seq_no"] = 4.into();
+    let mut root = s3wal::Manifest::decode(&bytes).unwrap();
+    assert_eq!(root.initial_seq_no, Some(FragmentSeqNo::from_u64(3)));
+    assert!(!root.snapshots.is_empty());
+    root.initial_seq_no = Some(FragmentSeqNo::from_u64(4));
     storage
-        .put_bytes(
-            &path,
-            serde_json::to_vec(&json).unwrap(),
-            Default::default(),
-        )
+        .put_bytes(&path, root.encode().unwrap(), Default::default())
         .await
         .unwrap();
     assert!(matches!(

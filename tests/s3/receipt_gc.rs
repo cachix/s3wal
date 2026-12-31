@@ -677,20 +677,16 @@ async fn check_pending_fragment(
     assert!(!pending.is_empty());
     let root = format!("{PREFIX}/manifest/MANIFEST");
     let saved = store.get(&root).await.unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    let entry = &mut json["s3wal-v4"]["fragments"][0];
-    // Both changes leave the object, CRC and logical record checksum intact.
+    let mut manifest = s3wal::Manifest::decode(&saved).unwrap();
+    let entry = &mut manifest.fragments[0];
+    // Both changes keep the fragment, its CRC and the logical checksum intact.
     if wrong_size {
-        entry["num_bytes"] = (entry["num_bytes"].as_u64().unwrap() - 1).into();
+        entry.num_bytes -= 1;
     } else {
-        entry["limit"]["offset"] = 2.into();
+        entry.limit = pos(2);
     }
     store
-        .put_bytes(
-            &root,
-            serde_json::to_vec(&json).unwrap(),
-            Default::default(),
-        )
+        .put_bytes(&root, manifest.encode().unwrap(), Default::default())
         .await
         .unwrap();
     let retry = open(store, "retry").await;
