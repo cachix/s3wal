@@ -141,7 +141,7 @@ pub enum Error {
     AlreadyInitialized,
     #[error("log initialization is incomplete")]
     InitializationIncomplete,
-    #[error("fragment and manifest destinations must use the same store and prefix")]
+    #[error("log targets must use the same object store client and prefix")]
     MismatchedLogTarget,
     #[error("scanned region is garbage collected")]
     GarbageCollected,
@@ -189,7 +189,7 @@ pub enum Error {
     NoSuchCursor(String),
     #[error("garbage collection: {0}")]
     GarbageCollection(String),
-    #[error("garbage collection precondition failed: manifest missing this: {0}")]
+    #[error("garbage collection precondition failed ({0})")]
     GarbageCollectionPrecondition(SnapshotPointerOrFragmentIdentifier),
     #[error("scrub error: {0}")]
     ScrubError(#[from] Box<ScrubError>),

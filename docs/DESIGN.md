@@ -281,11 +281,18 @@ records.
    Save the plan conditionally against the observed slot. Each clear
    includes a fresh generation so a delayed planner cannot reuse an old
    ETag after another collection.
-2. Check the prepared plan's prefix, ETag, digest and retained boundary.
+2. Check the prepared plan's store, prefix, ETag, digest and retained boundary.
    Reserve the boundary in `cursor/REGISTRY` and conditionally publish
    the new retained range and plan digest in the manifest.
-3. Verify the published boundary and digest against the deletion list,
-   delete retired objects and clear the plan only if its ETag still matches.
+3. Split-phase callers pass the same plan again after any reader grace
+   period. Check its identity again so a delayed collector cannot delete
+   objects from a newer plan. Verify the published boundary and digest
+   against the deletion list, delete retired objects and clear the plan
+   only if its ETag still matches.
+
+An empty slot can mean either cancellation or completed deletion. A retry
+of a prepared plan needs the persisted manifest to confirm the same digest
+and retained range before reporting success.
 
 Reader registration, rollback and GC use conditional writes to the
 [same registry](../src/cursors.rs). If the reader wins, the collector

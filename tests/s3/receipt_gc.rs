@@ -767,7 +767,7 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
     store.get(&path).await.unwrap();
     gate.resume.notify_one();
     assert!(matches!(retry.await, Err(s3wal::Error::IdempotencyExpired)));
-    peer.garbage_collect_phase3_delete_garbage(&gc)
+    peer.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert!(matches!(
@@ -1149,7 +1149,12 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
         .hold(At::Published, writer.garbage_collect(&gc, Some(pos(3))))
         .await;
     let next = open(&store, "next").await;
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    let original = next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await
+        .unwrap()
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc, &original)
         .await
         .unwrap();
     let prepared = next
@@ -1167,7 +1172,7 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
     next.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    next.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(replay(&store, 6).await, [6, 7, 8]);

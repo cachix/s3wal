@@ -207,7 +207,7 @@ async fn test_ab_stringy_setsum_mismatch() {
         Condition::Fragment(fragment4.clone()),
     ];
     assert_conditions(&fragment_publisher, &postconditions).await;
-    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default())
+    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default(), &prepared)
         .await
         .unwrap();
 }

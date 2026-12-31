@@ -98,21 +98,21 @@ pub(super) async fn replay(storage: &Arc<Storage>, start: u64) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn delayed_collector_must_not_delete_a_successors_unpublished_plan() {
+async fn delayed_collector_must_not_delete_a_successors_plan() {
     let storage = Arc::new(crate::support::storage());
     let first = seed(&storage, 8).await;
     let gc = GarbageCollectionOptions::default();
-    let prepared = first
+    let original = first
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
         .await
         .unwrap()
         .expect("expected a collection plan");
     first
-        .garbage_collect_phase2_update_manifest(&gc, &prepared)
+        .garbage_collect_phase2_update_manifest(&gc, &original)
         .await
         .unwrap();
     let next = open(&storage, "next").await;
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    next.garbage_collect_phase3_delete_garbage(&gc, &original)
         .await
         .unwrap();
     let prepared = next
@@ -121,7 +121,9 @@ async fn delayed_collector_must_not_delete_a_successors_unpublished_plan() {
         .unwrap()
         .expect("expected a collection plan");
     // The first collector resumes after the second one has replaced gc/GARBAGE.
-    let result = first.garbage_collect_phase3_delete_garbage(&gc).await;
+    let result = first
+        .garbage_collect_phase3_delete_garbage(&gc, &original)
+        .await;
     assert_eq!(replay(&storage, 3).await, [3, 4, 5, 6, 7, 8]);
     assert!(matches!(
         result,
@@ -130,10 +132,176 @@ async fn delayed_collector_must_not_delete_a_successors_unpublished_plan() {
     next.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    // The old wait also cannot cover the new plan's reader grace period.
+    let path = s3wal::Garbage::path(PREFIX);
+    let saved = storage.get_with_e_tag(&path).await.unwrap();
+    assert!(matches!(
+        first
+            .garbage_collect_phase3_delete_garbage(&gc, &original)
+            .await,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    assert_eq!(storage.get_with_e_tag(&path).await.unwrap(), saved);
+    let fragment = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(3));
+    storage.get(&fragment).await.unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
+    assert!(matches!(
+        storage.get(&fragment).await,
+        Err(s3wal::StorageError::NotFound { .. })
+    ));
     assert_eq!(replay(&storage, 6).await, [6, 7, 8]);
+}
+
+#[tokio::test]
+async fn cleared_plan_requires_proof_of_publication() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let first = seed(&storage, 4).await;
+    let next = open(&storage, "next").await;
+    let gc = Default::default();
+    let original = first
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    assert_eq!(original.first_to_keep(), pos(4));
+    // A stricter bound cancels the unpublished plan without replacing it.
+    assert!(next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(1)))
+        .await?
+        .is_none());
+    assert!(matches!(
+        first
+            .garbage_collect_phase2_update_manifest(&gc, &original)
+            .await,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    assert!(matches!(
+        first
+            .garbage_collect_phase3_delete_garbage(&gc, &original)
+            .await,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    assert_eq!(replay(&storage, 1).await, [1, 2, 3, 4]);
+
+    // After a peer actually publishes and clears a plan both retries are safe.
+    let prepared = first
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    next.garbage_collect(&gc, None).await?;
+    first
+        .garbage_collect_phase2_update_manifest(&gc, &prepared)
+        .await?;
+    first
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
+        .await?;
+    assert_eq!(replay(&storage, 4).await, [4]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_reset_is_restored_before_issuing_a_new_plan() -> Result<(), Error> {
+    let storage = Arc::new(crate::support::storage());
+    let first = seed(&storage, 4).await;
+    let gc = Default::default();
+    let original = first
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    // Simulate a resetter stopping immediately after its conditional PUT.
+    let path = s3wal::Garbage::path(PREFIX);
+    let mut marked: serde_json::Value =
+        serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
+    marked["resetting"] = serde_json::json!("interrupted");
+    storage
+        .put_bytes(
+            &path,
+            serde_json::to_vec(&marked).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first
+            .garbage_collect_phase2_update_manifest(&gc, &original)
+            .await,
+        Err(Error::GarbageCollectionPrecondition(_))
+    ));
+    let resumed = open(&storage, "resumed").await;
+    let plan = resumed
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    let restored = storage.get_with_e_tag(&path).await.unwrap();
+    resumed
+        .garbage_collect_phase2_update_manifest(&gc, &plan)
+        .await?;
+    assert_eq!(storage.get_with_e_tag(&path).await.unwrap(), restored);
+    resumed
+        .garbage_collect_phase3_delete_garbage(&gc, &plan)
+        .await?;
+    assert_eq!(replay(&storage, 4).await, [4]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_saved_plans_are_bound_to_their_store() -> Result<(), Error> {
+    let source = Arc::new(Storage::in_memory());
+    seed(&source, 2).await.close().await?;
+    // Copy the same objects in the same order so even the two in-memory
+    // stores' sequential ETags agree.
+    let left = Arc::new(Storage::in_memory());
+    let right = Arc::new(Storage::in_memory());
+    for path in source.list_prefix(PREFIX).await.unwrap() {
+        let data = source.get(&path).await.unwrap();
+        for store in [&left, &right] {
+            store
+                .put_bytes(&path, data.as_ref().clone(), Default::default())
+                .await
+                .unwrap();
+        }
+    }
+    let a = open(&left, "collector").await;
+    let b = open(&right, "collector").await;
+    let gc = Default::default();
+    let foreign = a
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    let local = b
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await?
+        .unwrap();
+    let path = s3wal::Garbage::path(PREFIX);
+    assert_eq!(
+        left.get_with_e_tag(&path).await.unwrap(),
+        right.get_with_e_tag(&path).await.unwrap()
+    );
+    assert!(matches!(
+        b.garbage_collect_phase2_update_manifest(&gc, &foreign)
+            .await,
+        Err(Error::MismatchedLogTarget)
+    ));
+    assert_eq!(replay(&right, 1).await, [1, 2]);
+    b.garbage_collect_phase2_update_manifest(&gc, &local)
+        .await?;
+    assert!(matches!(
+        b.garbage_collect_phase3_delete_garbage(&gc, &foreign).await,
+        Err(Error::MismatchedLogTarget)
+    ));
+    right
+        .get(&s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN))
+        .await
+        .unwrap();
+    b.garbage_collect_phase3_delete_garbage(&gc, &local).await?;
+    assert!(matches!(
+        b.garbage_collect_phase2_update_manifest(&gc, &foreign)
+            .await,
+        Err(Error::MismatchedLogTarget)
+    ));
+    assert_eq!(replay(&left, 1).await, [1, 2]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -240,7 +408,7 @@ async fn sweep_uses_persisted_bounds_and_preserves_recovery_and_foreign_keys() {
         .await
         .unwrap();
     writer
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     upload(&storage, 1, 91).await;
@@ -347,9 +515,15 @@ async fn sweep_after_interrupted_gc_while_writer_appends() {
     );
     assert_eq!(removed.unwrap(), 101);
     assert_eq!(appended.unwrap(), pos(103));
+    // A failed reset may have restored the plan with a new ETag.
+    let prepared = collector
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap()
+        .unwrap();
     // The pending plan can still finish, including its snapshot deletes.
     collector
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(replay(&storage, 102).await, [102, 103]);
@@ -692,7 +866,9 @@ async fn stale_collector_plans_from_snapshots_with_a_retention_bound() -> Result
     collector
         .garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await?;
-    collector.garbage_collect_phase3_delete_garbage(&gc).await?;
+    collector
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
+        .await?;
     assert_eq!(replay(&storage, 4).await, [4, 5, 6, 7, 8]);
     producer.close().await?;
     Ok(())
@@ -811,7 +987,8 @@ async fn delayed_phase_two_cannot_publish_a_successor_plan() -> Result<(), Error
     assert_eq!(replay(&storage, 2).await, [2, 3, 4, 5, 6, 7, 8]);
     peer.garbage_collect_phase2_update_manifest(&gc, &next)
         .await?;
-    peer.garbage_collect_phase3_delete_garbage(&gc).await?;
+    peer.garbage_collect_phase3_delete_garbage(&gc, &next)
+        .await?;
     assert_eq!(replay(&storage, 5).await, [5, 6, 7, 8]);
     Ok(())
 }

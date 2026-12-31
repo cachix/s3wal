@@ -94,8 +94,8 @@ def adapt_backend():
                     .map_err(wal3_error)?;
             }
             tokio::time::sleep(reader_grace_period).await;
-            if gc_state.is_some() {
-                boxed_wal_future(self.writer.garbage_collect_phase3_delete_garbage(&options))
+            if let Some(plan) = &gc_state {
+                boxed_wal_future(self.writer.garbage_collect_phase3_delete_garbage(&options, plan))
                     .await
                     .map_err(wal3_error)?;
             }

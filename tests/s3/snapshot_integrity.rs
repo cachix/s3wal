@@ -213,7 +213,7 @@ async fn cleanup_after_restart_restores_the_published_replacement() {
         .unwrap();
     let resumed = open(&storage, "cleanup").await;
     resumed
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     check(&storage, 2, &[2, 3, 4, 5, 6]).await;
@@ -306,13 +306,9 @@ async fn changed_snapshot_list_cannot_authorize_deletion_before_or_after_publica
         let resumed = open(&storage, "resumed").await;
         let mut before = storage.list_prefix(PREFIX).await.unwrap();
         before.sort();
-        let result = if published {
-            resumed.garbage_collect_phase3_delete_garbage(&gc).await
-        } else {
-            // Recover without the old token so we exercise validation of
-            // the stored deletion list independently of the plan ETag.
-            resumed.garbage_collect(&gc, Some(pos(2))).await
-        };
+        // Recover without the old token so we exercise validation of
+        // the stored deletion list independently of the plan ETag.
+        let result = resumed.garbage_collect(&gc, Some(pos(2))).await;
         assert!(
             matches!(result, Err(Error::CorruptGarbage(_))),
             "{result:?}"

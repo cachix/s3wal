@@ -20,7 +20,9 @@ v4 JSON root. Earlier experimental formats are unsupported.
   claims and keeping empty pages available for reuse and routing.
 - Refresh retention before planning garbage collection. Read the registry
   directly and check it again before publication. Split-phase callers pass
-  the `PreparedGarbage` returned by phase one to phase two.
+  the same `PreparedGarbage` from phase one to phases two and three.
+  Reject plans for another store or prefix and verify publication before
+  treating a cleared plan as complete.
 - Group 128 direct fragments per leaf and 128 full sibling snapshots
   per parent by default. Stop bounded scans at the requested window
   and copy logs in bounded batches.

@@ -589,15 +589,17 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
         .await
     }
 
-    /// Finish physical deletion for a committed plan, including after a restart.
+    /// Delete only the committed plan for which the caller waited. After a
+    /// restart, repeat preparation, publication and any reader grace period.
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
         self.handle_errors_and_contention(
             |log| async move {
-                log.garbage_collect_phase3_delete_garbage(options, None)
+                log.garbage_collect_phase3_delete_garbage(options, prepared, None)
                     .await
             },
             ContentionPolicy::Retry,
@@ -1229,7 +1231,6 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<Option<PreparedGarbage>, Error> {
-        let prefix = self.batch_manager.prefix();
         let cutoff = self.garbage_collection_cutoff().await?;
         let cutoff = if let Some(keep_at_least) = keep_at_least {
             keep_at_least.min(cutoff)
@@ -1243,10 +1244,16 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
                 return Err(Error::LogContentionFailure);
             }
             let e_tag =
-                match Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await? {
+                match Garbage::load_stored(&self.options.throttle_manifest, &self.batch_manager)
+                    .await?
+                {
                     None => None,
-                    Some((garbage, tag)) if garbage.is_empty() => tag,
-                    Some((garbage, tag)) => {
+                    Some((stored, tag)) if stored.plan.is_empty() => tag,
+                    Some((stored, tag)) => {
+                        let garbage = stored.plan;
+                        let tag = tag.ok_or_else(|| {
+                            Error::CorruptGarbage("non-empty garbage without ETag".into())
+                        })?;
                         // A previous plan may predate a stricter cursor or keep_at_least.
                         // Finish its deletes only if its manifest update already committed.
                         let reusable = if garbage.first_to_keep > cutoff {
@@ -1258,11 +1265,22 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
                         };
                         if reusable {
                             tracing::debug!(name: "gc_reuse", "resuming saved GC plan");
-                            return PreparedGarbage::new(prefix, &garbage, tag).map(Some);
+                            // Fence an interrupted reset before issuing the token.
+                            // Both later phases must observe the restored ETag.
+                            let tag = if stored.resetting.is_some() {
+                                self.batch_manager
+                                    .write_garbage(
+                                        &self.options.throttle_manifest,
+                                        Some(&tag),
+                                        &garbage,
+                                    )
+                                    .await?
+                            } else {
+                                Some(tag)
+                            };
+                            return PreparedGarbage::new(&self.batch_manager, &garbage, tag)
+                                .map(Some);
                         }
-                        let tag = tag.ok_or_else(|| {
-                            Error::GarbageCollection("non-empty garbage without ETag".into())
-                        })?;
                         tracing::info!(name: "gc_replan", "recomputing stale GC plan");
                         self.reset_unpublished_plan(garbage, &tag).await?;
                         continue;
@@ -1284,7 +1302,9 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
                 )
                 .await
             {
-                Ok(tag) => return PreparedGarbage::new(prefix, &garbage, tag).map(Some),
+                Ok(tag) => {
+                    return PreparedGarbage::new(&self.batch_manager, &garbage, tag).map(Some)
+                }
                 Err(Error::LogContentionFailure)
                 | Err(Error::LogContentionRetry)
                 | Err(Error::LogContentionDurable) => {}
@@ -1298,30 +1318,20 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
 
     async fn pending_garbage(
         &self,
-        prepared: Option<&PreparedGarbage>,
+        prepared: &PreparedGarbage,
     ) -> Result<Option<(Garbage, ETag)>, Error> {
+        prepared.check_target(&self.batch_manager)?;
         let options = &self.options.throttle_manifest;
-        let Some((stored, tag)) = Garbage::load_stored(options, &self.batch_manager).await? else {
+        let Some((garbage, tag)) = Garbage::load(options, &self.batch_manager)
+            .await?
+            .filter(|(plan, _)| !plan.is_empty())
+        else {
+            prepared.check_committed(&self.checked_manifest().await?)?;
             return Ok(None);
         };
-        let garbage = stored.plan;
-        if garbage.is_empty() {
-            return Ok(None);
-        }
-        let mut tag =
+        let tag =
             tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
-        if let Some(prepared) = prepared {
-            prepared.check(self.batch_manager.prefix(), &garbage, &tag)?;
-        }
-        if stored.resetting.is_some() {
-            // Recover a cancelled reset by restoring the exact saved plan.
-            // Changing its ETag also fences the original resetter.
-            tag = self
-                .batch_manager
-                .write_garbage(options, Some(&tag), &garbage)
-                .await?
-                .ok_or_else(|| Error::CorruptGarbage("missing restored plan ETag".into()))?;
-        }
+        prepared.check(&garbage, &tag)?;
         Ok(Some((garbage, tag)))
     }
 
@@ -1339,7 +1349,7 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
         _options: &GarbageCollectionOptions,
         prepared: &PreparedGarbage,
     ) -> Result<Option<(Garbage, ETag)>, Error> {
-        let Some((garbage, tag)) = self.pending_garbage(Some(prepared)).await? else {
+        let Some((garbage, tag)) = self.pending_garbage(prepared).await? else {
             return Ok(None);
         };
         // Another collector may have replaced our plan, or a reader may
@@ -1377,6 +1387,7 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
     pub(crate) async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
         applied: Option<(Garbage, ETag)>,
     ) -> Result<(), Error> {
         let exp_backoff: ExponentialBackoff = options.throttle.into();
@@ -1390,9 +1401,9 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
             manifest.scrub()?;
             (garbage, tag, manifest)
         } else {
-            // On restart a successor may have staged an unpublished plan.
-            // Check the persisted bounds for the exact deletion list we read.
-            let Some((garbage, tag)) = self.pending_garbage(None).await? else {
+            // A successor may already have published a new plan while
+            // this collector waited for readers of the old one.
+            let Some((garbage, tag)) = self.pending_garbage(prepared).await? else {
                 return Ok(());
             };
             (garbage, tag, self.checked_manifest().await?)
@@ -1466,7 +1477,7 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
             .garbage_collect_phase2_update_manifest(options, &prepared)
             .await?
         {
-            self.garbage_collect_phase3_delete_garbage(options, Some(plan))
+            self.garbage_collect_phase3_delete_garbage(options, &prepared, Some(plan))
                 .await?;
         }
         Ok(())

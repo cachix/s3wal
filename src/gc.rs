@@ -73,22 +73,30 @@ pub struct Garbage {
     pub first_to_keep: LogPosition,
 }
 
-/// A saved collection plan. Pass this to phase two to publish exactly the
-/// plan prepared by phase one. After a restart, repeat phase one with the
-/// original retention bound or use [crate::LogWriter::garbage_collect].
+/// A saved collection plan bound to the store and prefix used in phase one.
+/// Pass it to both publication and deletion. After a restart, repeat phase
+/// one with the original retention bound or use [crate::LogWriter::garbage_collect].
 #[derive(Clone, Debug)]
 pub struct PreparedGarbage {
+    storage: crate::Storage,
     prefix: String,
     first_to_keep: LogPosition,
+    limit: FragmentSeqNo,
     digest: String,
     tag: ETag,
 }
 
 impl PreparedGarbage {
-    pub(crate) fn new(prefix: &str, plan: &Garbage, tag: Option<ETag>) -> Result<Self, Error> {
+    pub(crate) fn new(
+        target: &impl FragmentPublisher,
+        plan: &Garbage,
+        tag: Option<ETag>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            prefix: prefix.to_owned(),
+            storage: target.storage().clone(),
+            prefix: target.prefix().to_owned(),
             first_to_keep: plan.first_to_keep,
+            limit: plan.fragments_to_drop_limit,
             digest: plan.digest()?,
             tag: tag.ok_or_else(|| Error::CorruptGarbage("missing plan ETag".into()))?,
         })
@@ -99,10 +107,23 @@ impl PreparedGarbage {
         self.first_to_keep
     }
 
-    pub(crate) fn check(&self, prefix: &str, plan: &Garbage, tag: &ETag) -> Result<(), Error> {
-        if self.prefix != prefix {
-            return Err(Error::MismatchedLogTarget);
+    pub(crate) fn check_target(&self, target: &impl FragmentPublisher) -> Result<(), Error> {
+        crate::interfaces::validate_log_target((&self.storage, &self.prefix), target)
+    }
+
+    // Both successful deletion and cancellation leave an empty slot.
+    // Only the persisted manifest can distinguish them.
+    pub(crate) fn check_committed(&self, manifest: &Manifest) -> Result<(), Error> {
+        if manifest.initial_seq_no != Some(self.limit)
+            || manifest.oldest_timestamp() != self.first_to_keep
+            || manifest.gc_plan_digest.as_deref() != Some(self.digest.as_str())
+        {
+            return Err(Error::GarbageCollectionPrecondition(self.limit.into()));
         }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, plan: &Garbage, tag: &ETag) -> Result<(), Error> {
         if self.first_to_keep != plan.first_to_keep
             || &self.tag != tag
             || self.digest != plan.digest()?
@@ -728,12 +749,14 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> GarbageCollector<FP
         self.log.prepare_garbage(options, keep_at_least).await
     }
 
+    /// Delete only the committed plan returned by phase one.
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         self.log
-            .garbage_collect_phase3_delete_garbage(options, None)
+            .garbage_collect_phase3_delete_garbage(options, prepared, None)
             .await
     }
 }

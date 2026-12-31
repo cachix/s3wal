@@ -657,20 +657,26 @@ letters, digits and underscores. Deserialization follows the same rules as
 stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
 Prefer `log.garbage_collect(&options, keep_at_least).await?` for routine
-collection. If preparation and publication run separately, retain the
-`PreparedGarbage` value returned by phase one.
+collection. If readers need time to finish using retired fragments, use
+the split phases on every collector. Retain the `PreparedGarbage` value
+returned by phase one through publication and deletion.
 
 ```rust
 if let Some(plan) = log.garbage_collect_phase1_compute_garbage(&options, keep_at_least).await? {
     log.garbage_collect_phase2_update_manifest(&options, &plan).await?;
-    log.garbage_collect_phase3_delete_garbage(&options).await?;
+    tokio::time::sleep(reader_grace_period).await;
+    log.garbage_collect_phase3_delete_garbage(&options, &plan).await?;
 }
 ```
 
-If another collector replaces a pending plan, publication returns
-`GarbageCollectionPrecondition`. After a restart or a precondition failure,
-repeat phase one with the original bound. A plan already cleared by another
-collector needs no further work.
+Both phases require the same object store client and prefix. Handles can
+share a cloned client. A different target returns `MismatchedLogTarget`.
+If another collector replaces or cancels the plan, publication and deletion
+return `GarbageCollectionPrecondition`. If the plan is already cleared, a
+retry succeeds only when the persisted manifest confirms its bounds and
+digest. After a restart or a precondition failure, start again with the
+original retention bound and wait the full grace period after publication.
+Routine collection and `cleanup_retired_fragments` do not wait for readers.
 
 Before planning from an empty slot, the collector conditionally refreshes
 the manifest even if the cutoff falls inside its cached range. Another

@@ -983,7 +983,7 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
     // The original GC plan includes the 1,001 fragments and their snapshots.
     // Two batches suffice even though the sweep already removed the fragments.
     writer
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 3 + 2);
@@ -1069,8 +1069,13 @@ async fn cancelling_after_one_delete_batch_preserves_the_plan() {
     }
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
     let resumed = open(&storage, "resumed").await;
+    let prepared = resumed
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap()
+        .unwrap();
     resumed
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 4);
