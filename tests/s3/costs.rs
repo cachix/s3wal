@@ -11,7 +11,8 @@ const SMALL: SnapshotOptions = SnapshotOptions {
 async fn fresh_batch_manifest_requests() {
     let rtt_ms =
         Requests::configured_rtt_ms(std::env::var_os("S3WAL_TEST_ENDPOINT").is_some()).unwrap();
-    for width in [16, 128] {
+    // Small batches also check for a peer publication after claiming.
+    for (width, expected_gets) in [(16, 2), (128, 1)] {
         let requests = Requests::default();
         let (disk, counts) = metered(support::store_with_connector(requests.clone()));
         let writer = s3wal::open(disk, "fresh").await.unwrap();
@@ -35,7 +36,7 @@ async fn fresh_batch_manifest_requests() {
             for (i, position) in positions.iter().enumerate() {
                 assert_eq!(*position, LogPosition::from_offset((first + i + 1) as u64));
             }
-            assert_eq!(gets, 1);
+            assert_eq!(gets, expected_gets);
         }
     }
 }

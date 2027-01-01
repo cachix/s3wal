@@ -14,6 +14,8 @@ conditional object writes to coordinate independent writers.
 - Retry one record with `append_once`, an atomic batch with
   `append_many_once`, or independent records with `append_keyed`. Reuse
   the original keys and bytes. Completed keys survive garbage collection.
+- All profiles read a fresh manifest before new claims. Ordinary appends
+  that exhaust their retries on confirmed conflicts remain retryable.
 - Replay from a position with `replay_from`, resume from
   `Record::checkpoint`, and follow new writes with `tail` or `tail_from`.
 - Drain a shared writer with `flush` or `shutdown`. Use
@@ -25,6 +27,7 @@ conditional object writes to coordinate independent writers.
 
 - Recover unpublished fragments on open and resume interrupted garbage
   collection. Reader cursors bound how far collection can advance.
+  Deregister a stopped reader with `CursorStore::remove` and its witness.
 - Compact completed receipts into an immutable index while writers run.
   Use `compact_receipts_with_options` to bound page concurrency and
   `cleanup_receipt_archive` to reclaim abandoned archive objects.

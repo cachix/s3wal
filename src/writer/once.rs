@@ -194,10 +194,9 @@ impl S3LogWriter {
     ///
     /// Each key has its own row in a shared receipt page. Throughput can coalesce
     /// concurrent calls on this writer into one fragment. GC retains
-    /// completed receipts. A writer that falls behind collection can claim
-    /// an expired slot, even on first use of a key. [Error::IdempotencyExpired]
-    /// prevents an unsafe retry. Use [crate::Profile::MultiWriter] to refresh
-    /// the tail before claiming a key on a shared log. After an I/O or
+    /// completed receipts. Every profile reads a fresh tail before a new
+    /// claim. If GC overtakes a pending claim, [Error::IdempotencyExpired]
+    /// prevents an unsafe retry. After an I/O or
     /// contention error retry with the **same key and bytes**.
     pub async fn append_once(&self, key: &str, data: Vec<u8>) -> Result<LogPosition, Error> {
         let _timer = crate::metrics::timer("append_once");
@@ -262,16 +261,16 @@ impl S3LogWriter {
         if !read_first {
             let read = || async {
                 self.admit_claim().await;
-                self.claim_manager().await
+                factory.open_publisher().await
             };
             let manager = match turn.join_with(self, 0, read).await {
                 Some(prepared) => prepared,
                 None => read().await,
             };
             let pending = match manager {
-                Ok((manager, fresh)) => {
+                Ok(manager) => {
                     let manifest = manager.latest().manifest;
-                    if fresh && manifest.receipt_archive != checked {
+                    if manifest.receipt_archive != checked {
                         checked = manifest.receipt_archive.clone();
                         self.observe_generation(checked.clone());
                         if let Some(at) = self.archived(&key_hash, &payload).await? {
@@ -505,22 +504,6 @@ impl S3LogWriter {
         let after = self.hints().admission.after;
         if let Some(after) = after.filter(|t| *t > Instant::now()) {
             tokio::time::sleep_until(after.into()).await;
-        }
-    }
-
-    // Only a fresh tail can advance the archive before claiming keys.
-    async fn claim_manager(&self) -> Result<(ManifestManager, bool), Error> {
-        let factory = &self.new_manifest_publisher;
-        let writer = self.inner.lock().unwrap().writer.clone();
-        // Independent producers routinely advance one another's tails.
-        // Read a fresh manifest for this profile instead of claiming an
-        // old position that a collector may already have retired.
-        let cached = writer
-            .filter(|_| self.options.profile != crate::Profile::MultiWriter)
-            .and_then(|writer| writer.manifest_manager.fork_for_append());
-        match cached {
-            Some(manager) => Ok((manager, false)),
-            None => Ok((factory.open_publisher().await?, true)),
         }
     }
 

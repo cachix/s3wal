@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::storage::{ETag, PutMode, PutOptions, SnapshotCreate, Storage, StorageError};
 use setsum::Setsum;
@@ -81,8 +81,6 @@ struct Staging {
     garbage: Option<(Garbage, tokio::sync::oneshot::Sender<Option<Error>>)>,
     // A plan computed here has already traversed the source snapshots.
     planned_gc_digest: Option<String>,
-    /// The instant at which the last batch was generated.
-    last_batch: Instant,
     /// True iff the manifest manager is closing, so we want to prevent late-arriving threads from
     /// being stuck waiting on a notify.
     tearing_down: bool,
@@ -103,7 +101,6 @@ impl Staging {
             next_seq_no_to_apply: next,
             garbage: None,
             planned_gc_digest: None,
-            last_batch: Instant::now(),
             tearing_down: false,
         })
     }
@@ -169,7 +166,6 @@ impl Staging {
         if notifiers.is_empty() {
             return self.pull_gc_work_only();
         }
-        self.last_batch = Instant::now();
         let snapshot = if let Some((garbage, notifier)) = self.garbage.take() {
             match new_manifest.apply_garbage(garbage) {
                 Ok(Some(manifest)) => {
@@ -323,21 +319,6 @@ impl ManifestManager {
             mark_dirty,
             snapshot_cache,
         })
-    }
-
-    /// Reuse a recently active writer's stable manifest and ETag, never
-    /// its reservations or pending GC. An idle handle may have fallen
-    /// behind retention. This age check is only an optimization. The
-    /// conditional writes still decide whether the slot can be published.
-    pub(crate) fn fork_for_append(&self) -> Option<Self> {
-        let view = {
-            let current = self.staging.lock().unwrap();
-            if current.tearing_down || current.last_batch.elapsed() >= Duration::from_secs(1) {
-                return None;
-            }
-            current.stable.clone()
-        };
-        self.fork_at(view).ok()
     }
 
     /// Build an independent publisher at a verified manifest and ETag.
@@ -608,7 +589,6 @@ impl ManifestManager {
             staging.next_seq_no_to_assign
         );
         output += &format!("next_seq_no_to_apply: {:?}\n", staging.next_seq_no_to_apply);
-        output += &format!("last_batch: {:?}\n", staging.last_batch);
         output += &format!("tearing_down: {:?}\n", staging.tearing_down);
         output += &format!("fragments: {}\n", staging.fragments.len());
         output
@@ -1028,27 +1008,6 @@ mod tests {
     use crate::*;
 
     use super::*;
-
-    #[tokio::test]
-    async fn idle_manifest_is_not_used_for_a_new_claim() {
-        let storage = Arc::new(Storage::in_memory());
-        let (_, factory) = create_s3_factories(
-            Default::default(),
-            Default::default(),
-            storage,
-            "log".into(),
-            "test".into(),
-            Arc::new(()),
-            Arc::new(()),
-        );
-        factory
-            .init_manifest(&Manifest::new_empty("test"))
-            .await
-            .unwrap();
-        let manager = factory.open_publisher().await.unwrap();
-        manager.staging.lock().unwrap().last_batch -= Duration::from_secs(2);
-        assert!(manager.fork_for_append().is_none());
-    }
 
     #[tokio::test]
     async fn gc_refresh_preserves_an_active_reservation() {

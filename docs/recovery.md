@@ -119,12 +119,12 @@ cannot clear a successor's plan because its ETag has changed.
 The [keyed writer](../src/writer/once.rs) binds a key to its payload
 digest. There are three separate decisions.
 
-1. **Authorize an upload.** Conditionally create a pending receipt or
-   reconcile the existing one. Normally the writer checks the archive
-   generation and proposed slot in one manifest read after creation.
-   [Some batches](#independently-keyed-batches) can use a read taken
-   before creation. An archived key returns its position for the same
-   payload and conflicts for different bytes.
+1. **Authorize an upload.** Read the current manifest before proposing
+   a claim. Conditionally create a pending receipt or reconcile the
+   existing one. Recheck the archive generation and proposed slot after
+   creation unless [the first read suffices](#independently-keyed-batches).
+   An archived key returns its position for the same payload and conflicts
+   for different bytes.
 2. **Identify the winner.** If the proposed slot has already been
    published, read the object and then refresh the retention boundary.
    Only a still-retained, verified fragment can supply new evidence.
@@ -159,7 +159,7 @@ An uncertain root update cannot authorize cleanup.
 ### Independently keyed batches
 
 **When one manifest read suffices.** With more than 16 candidates the
-writer reads the manifest before claiming. The handle serializes keyed
+writer can sometimes omit the second read. The handle serializes keyed
 writes and groups each primary page once. Compaction must acquire the
 same lock to cache a retired page and skips that step when the lock is
 busy. Each cached primary used without a refresh therefore predates the

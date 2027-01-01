@@ -360,17 +360,16 @@ impl S3LogWriter {
 
         let wide = candidates.len() >= WIDE_BATCH_MIN;
         let started;
-        let (mut manager, fresh) = if wide {
+        let mut manager = if wide {
             self.admit_claim().await;
             let prepared = turn.join_wide(self).await;
             started = std::time::Instant::now();
             // A stale wide retry can otherwise rewrite every page just to
             // remove the same rows again.
-            let manager = match prepared {
+            match prepared {
                 Some(manager) => manager,
                 None => factory.open_publisher().await?,
-            };
-            (manager, true)
+            }
         } else {
             // Peers ahead of us often finish shared keys. Probe them in
             // parallel with the tail GET and the final admission check.
@@ -389,14 +388,14 @@ impl S3LogWriter {
                 if candidates.is_empty() {
                     return Ok(positions.into_iter().collect());
                 }
-                (manager, true)
+                manager
             } else {
                 self.admit_claim().await;
-                self.claim_manager().await?
+                factory.open_publisher().await?
             }
         };
         let manifest = manager.latest().manifest;
-        if fresh && manifest.receipt_archive != checked {
+        if manifest.receipt_archive != checked {
             checked = manifest.receipt_archive.clone();
             self.observe_generation(checked.clone());
             resolve_archived(self, &mut candidates, &mut positions).await?;

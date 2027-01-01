@@ -561,6 +561,10 @@ between experiments. Compare timings within each table.
 
 #### Manifest reads for new batches
 
+The 16-key measurements below predate the change to read the manifest
+before and after small claims on every profile. The current request
+counts are checked by [the batch cost test](../tests/s3/costs.rs).
+
 Both 128-key appends used **one manifest GET instead of two** in all
 five pairs. The first batch created pages. The second used the same
 writer with different keys. The writer can skip the second GET when
@@ -1693,12 +1697,14 @@ bash benchmarks/rustfs.sh --idempotency
 ```
 
 With a warm latency writer, an up-to-date cache and no contention, a
-fresh key takes five requests. Fresh independent keys sharing one
-fragment take two PUTs per page plus three requests for the fragment
+fresh key takes six requests. Up to 16 fresh independent keys sharing one
+fragment take two PUTs per page plus four requests for the fragment
 and manifest. The [shared page test](#shared-receipt-pages) measured
-27 requests for 16 keys covering 12 pages. A warm retry of a recent
-key before compaction takes one GET. The historical comparisons below
-predate the archive generation check and shared pages.
+27 requests for 16 keys covering 12 pages before the additional manifest
+read. The [simulation](../tests/simulation.rs) now checks for 28.
+A warm retry of a recent key before compaction takes one GET. The
+historical comparisons below predate the archive generation check and
+shared pages.
 
 In the earlier optimization, a writer went from six requests to four.
 It skips the initial receipt and manifest reads. All four conditional
@@ -1725,8 +1731,8 @@ runs overlapped a build. New-key p50 was lower in two pairs and higher
 in two. Even the unchanged ordinary append ranged from 16.59 to 61.77 ms.
 
 A recent retry uses one receipt GET. Without a local hint, the writer
-tries a conditional create before reading the existing receipt. Idle
-writers and `MultiWriter` also refresh the manifest before a claim.
+refreshes the manifest and tries a conditional create before reading
+the existing receipt.
 Snapshots, contention and interrupted writes can add requests.
 See [retry semantics](../docs/operations.md#retry-a-write-safely).
 

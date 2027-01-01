@@ -268,17 +268,14 @@ pending. Only a different verified upload at the reserved position permits
 a move. Ordinary appends keep their usual batching and make no receipt
 requests.
 
-An active `Latency` or `Throughput` writer with a new or current cached page
-normally uses four conditional PUTs and one conditional manifest GET for
-a fresh key. After creating the receipt, the writer checks the manifest
-for a newer archive or a peer's publication. If the proposed slot has
-already been published, the writer reconciles the claim without
-attempting to recreate that fragment.
-After a second of inactivity it reads a fresh manifest before claiming
-a key. Choose `MultiWriter` for independent writers sharing a log. This
-profile always refreshes the manifest before a claim, at the cost of one
-additional GET. Whenever that read reveals a newer archive, the writer
-checks it before writing any claim for the key.
+Every profile reads a fresh manifest before proposing a new claim.
+This keeps a writer that was idle during collection from reserving an
+already retired slot. If the archive changed, the writer checks for a
+completed key before writing the claim. A fresh single key normally
+takes four conditional PUTs and two manifest GETs. The second GET is
+conditional and checks for compaction or a peer's publication during
+the claim. If a peer took the slot, the writer verifies the winning
+fragment before moving the claim.
 
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
@@ -382,9 +379,10 @@ can still finish the receipt if it knows publication succeeded. Retry with
 the same key and bytes to check for that completion. Reconcile with
 application state before issuing a replacement operation under a new key.
 
-Keep records long enough to finish outstanding retries. A stale writer
-can claim a collected slot even on a first attempt. Exclude receipts
-from bucket expiration rules and keep them intact when restoring a log.
+Keep records long enough to finish outstanding retries. Collection can
+advance between the initial manifest read and claim completion, even
+on a first attempt. Exclude receipts from bucket expiration rules and
+keep them intact when restoring a log.
 Copying records to a different prefix starts a new key namespace.
 
 ### Batch retries
@@ -424,21 +422,20 @@ identical pair returns the same position twice. Conflicting uses of a
 key within one call are rejected before writing. Both APIs reject empty
 batches.
 
-On an active, uncontended `Latency` writer, one batch key takes four PUTs
-and one conditional GET. For fresh independent keys touching `p` new
-or current primary pages, the cost includes one manifest GET, the
-fragment PUT, the manifest PUT and the following receipt writes.
+On an uncontended `Latency` writer, one batch key takes four PUTs
+and two manifest GETs. For fresh independent keys touching `p` new
+or current primary pages, budget for the manifest reads below plus
+the following PUTs, including the fragment and manifest.
 
 | First-attempt publication without rollover | Receipt writes | Total PUTs |
 | --- | --- | --- |
 | 17 to 4,096 candidates touching at least 16 primary pages | One claim per page and one shared completion | `p + 3` |
 | Other fresh batches | One claim and one completion per page | `2p + 2` |
 
-With up to 16 distinct keys left to claim, the writer normally checks
-the manifest after claiming. Larger batches read it first so a stale
-writer can [resolve archived keys without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
-If every primary page accepts all its keys on the first conditional
-write without a page read, that [one manifest read suffices](../benchmarks/results.md#manifest-reads-for-new-batches).
+With up to 16 distinct keys left to claim, the writer checks the
+manifest before and after claiming. Larger batches can skip the second
+GET if every primary page accepts all its keys on the first conditional
+write without a page read. See [when one manifest read suffices](recovery.md#independently-keyed-batches).
 Cold pages and conflicts add requests. The writer can still share
 completion after a reload if every primary inserts all its proposed
 rows and the batch wins its original slot. An existing row, overflow
@@ -637,9 +634,10 @@ you can recognize it after a restart.
 | `Contended(Retryable)` | Retry the append after checking any position requirement. |
 | `Contended(Indeterminate)` | Reopen the log to recover unpublished fragments. Check for your operation ID before deciding whether to retry. |
 
-A timeout or a missing object on the first read can leave the outcome
-uncertain. A delayed request can still succeed. Retrying blindly can
-duplicate a record.
+If all three ordinary append attempts lose confirmed slot races, the
+writer returns `Retryable`. A timeout or a missing object on the first
+read can leave the outcome uncertain. A delayed request can still
+succeed. Retrying blindly can duplicate a record.
 
 ### How publication is confirmed
 
@@ -716,6 +714,15 @@ Cursor updates retry conditional conflicts with unrelated readers up to
 eight attempts. On `Error::Backoff`, retry with backoff. If another writer
 changed the same cursor, reload its witness before deciding whether to
 advance it.
+
+To retire a consumer, stop it first. Load its current witness and call
+`cursors.remove(&name, &witness).await?` on its `CursorStore`. Collection
+can then advance past that consumer's checkpoint. A missing cursor or
+changed revision returns a storage precondition error. After an uncertain
+response, reload the cursor and check whether it still belongs to the
+stopped consumer before retrying. Removing the last cursor prevents new
+collection until a cursor registers again. An existing reservation can
+still commit.
 
 Cursor names must contain at least one character and use only ASCII
 letters, digits and underscores. Deserialization follows the same rules as
@@ -901,6 +908,9 @@ The optional `receipt_archive` field holds the digest of the
 The optional `gc_plan_digest` identifies the last committed collection.
 The collector reads all reader checkpoints and the current reservation
 from `cursor/REGISTRY` in one GET. It does not list the cursor prefix.
+After a removal the registry also stores a fresh UUID in the optional
+`last_removal` field. This prevents a delayed registration PUT from
+matching an old content-based ETag when the same set of readers remains.
 
 Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed

@@ -102,14 +102,15 @@ uses a caller-supplied key scoped to the log prefix.
 Each writer allocates its keyed queue, admission history and receipt
 caches on first use. Ordinary appends and replay can leave them absent.
 
-1. Reserve a row in a [claim page](../src/writer/once/hot.rs) with a
+1. Read the current manifest to choose a slot and check for archived
+   keys. Reserve a row in a [claim page](../src/writer/once/hot.rs) with a
    conditional PUT. The row fixes the payload digest, proposed position,
    fragment number, timestamp and upload ID. A member of an independent
    batch also carries the group upload ID and its index in the fragment.
-2. Check the archive generation and proposed slot against a fresh
-   manifest. Large batches can use a read taken before step 1 under
-   the conditions below. If another writer took the slot, verify the
-   winning upload before moving the claim.
+2. Recheck the archive generation and proposed slot after claiming.
+   Large batches can reuse the read from step 1 under the conditions
+   below. If another writer took the slot, verify the winning upload
+   before moving the claim.
 3. After publication, store the payload digest and final position in
    the claim page or a shared batch receipt. If the writer stopped
    earlier, a retry can recover the upload from a retained fragment.
@@ -211,9 +212,9 @@ neighboring rows, including claims added after the scan. A crash can
 leave published rows in both locations. A later compaction can retire
 them. A fresh manifest read before claiming lets the writer resolve
 archived keys before changing any pages. Batches with more than 16
-remaining candidates always take this read. They can skip the second
-manifest GET if every primary page accepts all its keys on the first
-conditional write, using a create or an ETag cached before the read.
+remaining candidates can skip the second manifest GET if every primary
+page accepts all its keys on the first conditional write, using a
+create or an ETag cached before the read.
 Each write removing rows increments the counter so retirement cannot
 restore an earlier ETag by restoring the same rows. The
 [recovery argument](recovery.md#independently-keyed-batches) explains
@@ -358,7 +359,7 @@ An empty slot can mean either cancellation or completed deletion. A retry
 of a prepared plan needs the persisted manifest to confirm the same digest
 and retained range before reporting success.
 
-Reader registration, rollback and GC use conditional writes to the
+Reader registration, rollback, removal and GC use conditional writes to the
 [same registry](../src/cursors.rs). If the reader wins, the collector
 must respect the new position. If the collector wins, a reader requesting
 older records must retry. The reservation identifies the manifest ETag
@@ -375,7 +376,9 @@ cursor cannot restore records the manifest has already retired.
 Each cursor update reads and rewrites the registry. Readers on the same
 log contend for this write, and the object grows with the number of
 readers. A witness tracks a single reader's revision, so another reader's
-update does not invalidate it.
+update does not invalidate it. Removing a reader requires its current
+witness and preserves any GC reservation. A fresh removal UUID keeps
+the registry from returning to an earlier content-based ETag.
 
 Every writer, collector and receipt compactor for a prefix publishes
 through the same manifest. A shared writer batches concurrent appends,
@@ -399,8 +402,8 @@ each prefix separately. There is no ordering across prefixes.
 
 For retry-heavy workloads, measure requests per committed record as well as
 latency. A warm, uncontended `Latency` writer typically uses two PUTs for
-an ordinary fragment. A fresh key adds two receipt PUTs and a conditional
-manifest GET. An atomic batch shares one receipt. An uncontended batch
+an ordinary fragment. A fresh key adds two receipt PUTs and two
+manifest GETs. An atomic batch shares one receipt. An uncontended batch
 of independent keys needs one claim PUT per page, then one completion
 PUT per page or [one for the batch](../benchmarks/results.md#sharing-batch-completion).
 

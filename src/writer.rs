@@ -703,7 +703,9 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
                 }
             }
         }
-        Err(Error::LogContentionFailure)
+        // Only a confirmed retryable conflict continues the loop. Exhausting
+        // the budget does not make the last attempt ambiguous.
+        Err(Error::LogContentionRetry)
     }
 
     async fn confirm_publication(&self, uploaded: &Fragment) -> Result<(), Error> {

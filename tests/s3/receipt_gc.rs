@@ -1215,6 +1215,121 @@ async fn registration_wins_against_a_delayed_gc_reservation() {
 }
 
 #[tokio::test]
+async fn cursor_removal_rechecks_the_witness_and_preserves_other_readers() {
+    use s3wal::{Cursor, CursorName, CursorStore};
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 4).await;
+    let cursors = CursorStore::new(
+        Default::default(),
+        store.clone(),
+        PREFIX.into(),
+        "test".into(),
+    );
+    let name = CursorName::new("slow").unwrap();
+    let first = cursors.init(&name, Cursor::default()).await.unwrap();
+    let delayed = gate
+        .hold(At::BeforeRegistry, cursors.remove(&name, &first))
+        .await;
+    let next = Cursor {
+        position: pos(2),
+        ..Default::default()
+    };
+    let saved = cursors.save(&name, &next, &first).await.unwrap();
+    gate.resume.notify_one();
+    assert!(matches!(delayed.await,
+        Err(s3wal::Error::StorageError(e)) if matches!(&*e, Error::Precondition { .. })
+    ));
+    assert_eq!(cursors.load(&name).await.unwrap(), Some(saved.clone()));
+    writer
+        .garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(replay(&store, 2).await, [2, 3, 4]);
+
+    // An unrelated cursor changes the registry ETag. Retry the removal
+    // against that revision without losing the new reader's protection.
+    let delayed = gate
+        .hold(At::BeforeRegistry, cursors.remove(&name, &saved))
+        .await;
+    advance_cursor(&writer, 3).await;
+    gate.resume.notify_one();
+    delayed.await.unwrap();
+    assert_eq!(cursors.load(&name).await.unwrap(), None);
+    writer
+        .garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(replay(&store, 3).await, [3, 4]);
+}
+
+#[tokio::test]
+async fn cursor_removal_cannot_restore_an_earlier_registry_etag() {
+    use s3wal::{Cursor, CursorName, CursorStore};
+    let (_, store) = network();
+    let cursors = CursorStore::new(
+        Default::default(),
+        store.clone(),
+        PREFIX.into(),
+        "test".into(),
+    );
+    let name = CursorName::new("temporary").unwrap();
+    let path = format!("{PREFIX}/cursor/REGISTRY");
+    let mut previous = None;
+    for _ in 0..2 {
+        let witness = cursors.init(&name, Cursor::default()).await.unwrap();
+        cursors.remove(&name, &witness).await.unwrap();
+        assert!(matches!(cursors.remove(&name, &witness).await,
+            Err(s3wal::Error::StorageError(e)) if matches!(&*e, Error::Precondition { .. })
+        ));
+        // InMemory assigns unique ETags. Compare bytes for stores that derive
+        // their ETags from the contents of the otherwise empty registry.
+        let bytes = store.get(&path).await.unwrap();
+        assert_ne!(previous.as_ref(), Some(&bytes));
+        previous = Some(bytes);
+    }
+}
+
+#[tokio::test]
+async fn removing_the_last_cursor_preserves_the_gc_reservation() {
+    use s3wal::{Cursor, CursorName, CursorStore};
+    let (gate, store) = network();
+    let writer = crate::gc_recovery::seed(&store, 4).await;
+    let cursors = CursorStore::new(
+        Default::default(),
+        store.clone(),
+        PREFIX.into(),
+        "test".into(),
+    );
+    let name = CursorName::new("reader").unwrap();
+    let old = cursors.load(&name).await.unwrap().unwrap();
+    let gc = Default::default();
+    let pending = gate
+        .hold(At::BeforeManifest, writer.garbage_collect(&gc, None))
+        .await;
+    cursors.remove(&name, &old).await.unwrap();
+    assert!(cursors.list().await.unwrap().is_empty());
+    assert!(matches!(
+        cursors.init(&name, Cursor::default()).await,
+        Err(s3wal::Error::Backoff)
+    ));
+    gate.resume.notify_one();
+    pending.await.unwrap();
+    assert!(matches!(
+        writer.garbage_collect(&gc, None).await,
+        Err(s3wal::Error::NoSuchCursor(_))
+    ));
+    assert!(matches!(
+        cursors.init(&name, Cursor::default()).await,
+        Err(s3wal::Error::GarbageCollected)
+    ));
+    let registered = cursors.init(&name, old.cursor.clone()).await.unwrap();
+    assert!(matches!(cursors.remove(&name, &old).await,
+        Err(s3wal::Error::StorageError(e)) if matches!(&*e, Error::Precondition { .. })
+    ));
+    assert_eq!(cursors.load(&name).await.unwrap(), Some(registered));
+}
+
+#[tokio::test]
 async fn delayed_registration_rechecks_the_committed_boundary() {
     let (gate, store) = network();
     let writer = crate::gc_recovery::seed(&store, 8).await;

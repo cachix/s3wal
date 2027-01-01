@@ -110,6 +110,10 @@ pub(crate) const REGISTRY_PATH: &str = "cursor/REGISTRY";
 struct Registry {
     cursors: BTreeMap<CursorName<'static>, CursorWitness>,
     reservation: Option<Reservation>,
+    // Removing a cursor must not restore a previous content-based ETag.
+    // Otherwise a delayed retry of its registration could recreate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_removal: Option<String>,
 }
 
 // A collector can only publish against this exact manifest ETag. Any
@@ -217,19 +221,41 @@ impl CursorStore {
         self.put(name, cursor.clone(), Some(witness)).await
     }
 
+    /// Deregister a stopped reader, releasing its retention requirement.
+    /// A missing cursor or a different revision fails with a storage
+    /// precondition error. Removing the last cursor disables new collection
+    /// until a reader registers again. An existing GC reservation still applies.
+    pub async fn remove(
+        &self,
+        name: &CursorName<'_>,
+        witness: &CursorWitness,
+    ) -> Result<(), Error> {
+        self.update(name, Some(witness), None).await
+    }
+
     async fn put(
         &self,
         name: &CursorName<'_>,
         mut cursor: Cursor,
         expected: Option<&CursorWitness>,
     ) -> Result<CursorWitness, Error> {
-        let _permit = self.semaphore.acquire().await.unwrap();
-        let name = CursorName(Cow::Owned(name.0.to_string()));
         cursor.writer = self.writer.clone();
         let next = CursorWitness {
             revision: uuid::Uuid::new_v4().to_string(),
             cursor,
         };
+        self.update(name, expected, Some(&next)).await?;
+        Ok(next)
+    }
+
+    async fn update(
+        &self,
+        name: &CursorName<'_>,
+        expected: Option<&CursorWitness>,
+        next: Option<&CursorWitness>,
+    ) -> Result<(), Error> {
+        let _permit = self.semaphore.acquire().await.unwrap();
+        let name = CursorName(Cow::Owned(name.0.to_string()));
         for _ in 0..8 {
             let (mut registry, tag) = self.read().await?;
             let current = registry.cursors.get(&name);
@@ -248,32 +274,45 @@ impl CursorStore {
                 };
                 return Err(Arc::new(error).into());
             }
-            // Forward progress is always safe. For a new reader or a
-            // rollback, check both committed and in-flight retirements.
-            if current.is_none_or(|old| next.cursor.position < old.cursor.position) {
-                if let Some((manifest, witness)) = crate::interfaces::s3::manifest_load(
-                    &Default::default(),
-                    &self.storage,
-                    &self.prefix,
-                )
-                .await?
-                {
-                    if next.cursor.position < manifest.oldest_timestamp() {
-                        return Err(Error::GarbageCollected);
-                    }
-                    if registry.reservation.as_ref().is_some_and(|r| {
-                        r.manifest == witness && next.cursor.position < r.first_to_keep
-                    }) {
-                        return Err(Error::Backoff);
-                    }
+            if let Some(next) = next {
+                let position = next.cursor.position;
+                if current.is_none_or(|old| position < old.cursor.position) {
+                    self.check_retention(&registry, position).await?;
                 }
+                registry.cursors.insert(name.clone(), next.clone());
+            } else {
+                registry.cursors.remove(&name);
+                registry.last_removal = Some(uuid::Uuid::new_v4().to_string());
             }
-            registry.cursors.insert(name.clone(), next.clone());
             if self.write(&registry, tag.as_ref()).await? {
-                return Ok(next);
+                return Ok(());
             }
         }
         Err(Error::Backoff)
+    }
+
+    // New readers and rollbacks must respect committed and in-flight retirements.
+    async fn check_retention(
+        &self,
+        registry: &Registry,
+        position: LogPosition,
+    ) -> Result<(), Error> {
+        if let Some((manifest, witness)) =
+            crate::interfaces::s3::manifest_load(&Default::default(), &self.storage, &self.prefix)
+                .await?
+        {
+            if position < manifest.oldest_timestamp() {
+                return Err(Error::GarbageCollected);
+            }
+            if registry
+                .reservation
+                .as_ref()
+                .is_some_and(|r| r.manifest == witness && position < r.first_to_keep)
+            {
+                return Err(Error::Backoff);
+            }
+        }
+        Ok(())
     }
 
     pub async fn list(&self) -> Result<Vec<CursorName<'_>>, Error> {

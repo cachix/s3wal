@@ -413,10 +413,19 @@ async fn delayed_create_after_collection_cannot_resurrect_a_slot() {
     );
 }
 
+const NEW_KEY_REQUESTS: [Request; 6] = [
+    Request::Get,
+    Request::Put(Write::Claim),
+    Request::Get,
+    Request::Put(Write::Fragment),
+    Request::Put(Write::Manifest),
+    Request::Put(Write::Commit),
+];
+
 #[tokio::test]
 async fn uncontended_claims_need_four_puts_and_recent_retries_only_read() {
     use Request::{Get, Put};
-    use Write::{Claim, Commit, Fragment, Manifest};
+    use Write::Claim;
     let store = Arc::new(Network::default());
     let take = || std::mem::take(&mut *store.requests.lock().unwrap());
     let writer = open(store.clone(), "log").await.unwrap();
@@ -425,10 +434,7 @@ async fn uncontended_claims_need_four_puts_and_recent_retries_only_read() {
         let key = format!("order-{i}");
         let at = writer.append_once(&key, vec![i as u8]).await.unwrap();
         assert_eq!(at, pos(i));
-        assert_eq!(
-            take(),
-            [Put(Claim), Get, Put(Fragment), Put(Manifest), Put(Commit)]
-        );
+        assert_eq!(take(), NEW_KEY_REQUESTS);
         assert_eq!(writer.append_once(&key, vec![i as u8]).await.unwrap(), at);
         assert_eq!(take(), [Get]);
     }
@@ -439,17 +445,14 @@ async fn uncontended_claims_need_four_puts_and_recent_retries_only_read() {
         reopened.append_once("order-1", vec![1]).await.unwrap(),
         pos(1)
     );
-    assert_eq!(take(), [Put(Claim), Get]);
+    assert_eq!(take(), [Get, Put(Claim), Get]);
     assert!(matches!(
         reopened.append_once("order-1", vec![4]).await,
         Err(s3wal::Error::IdempotencyConflict)
     ));
     assert_eq!(take(), [Get]);
     assert_eq!(reopened.append_once("next", vec![4]).await.unwrap(), pos(4));
-    assert_eq!(
-        take(),
-        [Put(Claim), Get, Put(Fragment), Put(Manifest), Put(Commit)]
-    );
+    assert_eq!(take(), NEW_KEY_REQUESTS);
 }
 
 #[tokio::test]
@@ -503,7 +506,7 @@ async fn stale_view_reconciles_with_published_batch_and_refreshes_for_next_key()
     assert_eq!(stale.append_once("fresh", vec![42]).await.unwrap(), pos(3));
     store.requests.lock().unwrap().clear();
     assert_eq!(stale.append_once("other", vec![8]).await.unwrap(), pos(4));
-    assert_eq!(store.requests.lock().unwrap().len(), 5);
+    assert_eq!(*store.requests.lock().unwrap(), NEW_KEY_REQUESTS);
     let records = stale
         .replay_from(pos(1))
         .try_collect::<Vec<_>>()
@@ -516,60 +519,83 @@ async fn stale_view_reconciles_with_published_batch_and_refreshes_for_next_key()
 }
 
 #[tokio::test]
-async fn stale_view_after_gc_fails_closed_and_refreshes_the_writer() {
-    let store = Arc::new(Network::default());
-    let stale = open(store.clone(), "log").await.unwrap();
-    let other = open(store.clone(), "log").await.unwrap();
-    other.append(vec![42]).await.unwrap();
-    other.append(vec![7]).await.unwrap();
-    collect(&other, 2).await;
-    for _ in 0..2 {
-        assert!(matches!(
-            stale.append_once("late", vec![42]).await,
-            Err(s3wal::Error::IdempotencyExpired)
-        ));
+async fn every_profile_refreshes_before_claiming_new_keys_after_gc() {
+    use s3wal::Profile::{Latency, MultiWriter, Throughput};
+
+    for profile in [Latency, Throughput, MultiWriter] {
+        let store = Arc::new(Network::default());
+        let client = || s3wal::open_with_profile(store.clone(), "log", "peer", profile);
+        let single = client().await.unwrap();
+        let atomic = client().await.unwrap();
+        let batch = client().await.unwrap();
+        let other = open(store.clone(), "log").await.unwrap();
+        other.append(vec![42]).await.unwrap();
+        other.append(vec![7]).await.unwrap();
+        collect(&other, 2).await;
+        store.requests.lock().unwrap().clear();
+
+        assert_eq!(single.append_once("new", vec![42]).await.unwrap(), pos(3));
+        assert_eq!(
+            *store.requests.lock().unwrap(),
+            NEW_KEY_REQUESTS,
+            "{profile:?}"
+        );
+        let records = vec![vec![3], vec![4]];
+        let entries = vec![("a", vec![5]), ("b", vec![6])];
+        assert_eq!(
+            atomic
+                .append_many_once("pair", records.clone())
+                .await
+                .unwrap(),
+            pos(4)
+        );
+        assert_eq!(
+            batch.append_keyed(entries.clone()).await.unwrap(),
+            [pos(6), pos(7)]
+        );
+        let audit = open(store, "log").await.unwrap();
+        assert_eq!(audit.append_once("new", vec![42]).await.unwrap(), pos(3));
+        assert_eq!(
+            audit.append_many_once("pair", records).await.unwrap(),
+            pos(4)
+        );
+        assert_eq!(audit.append_keyed(entries).await.unwrap(), [pos(6), pos(7)]);
+        assert_eq!(audit.append(vec![8]).await.unwrap(), pos(8));
+        assert_eq!(audit.cleanup_retired_fragments().await.unwrap(), 0);
+        let retained = audit
+            .replay_from(pos(2))
+            .map_ok(|r| r.data[0])
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(retained, [7, 42, 3, 4, 5, 6, 8]);
     }
-    assert_eq!(stale.append_once("other", vec![8]).await.unwrap(), pos(3));
-    // The post-claim manifest read already saw retention advance.
-    assert_eq!(other.cleanup_retired_fragments().await.unwrap(), 0);
-    let records = stale
-        .replay_from(pos(2))
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        records.into_iter().map(|r| r.data).collect::<Vec<_>>(),
-        [vec![7], vec![8]]
-    );
 }
 
 #[tokio::test]
-async fn multi_writer_refreshes_before_claiming_a_key_after_gc() {
+async fn losing_every_fragment_race_is_still_retryable() {
     let store = Arc::new(Network::default());
-    let writer =
-        s3wal::open_with_profile(store.clone(), "log", "peer", s3wal::Profile::MultiWriter)
-            .await
-            .unwrap();
-    let other = open(store.clone(), "log").await.unwrap();
-    other.append(vec![42]).await.unwrap();
-    other.append(vec![7]).await.unwrap();
-    collect(&other, 2).await;
-    store.requests.lock().unwrap().clear();
-    assert_eq!(writer.append_once("new", vec![42]).await.unwrap(), pos(3));
-    use Request::{Get, Put};
-    use Write::{Claim, Commit, Fragment, Manifest};
+    let writer = open(store.clone(), "log").await.unwrap();
+    let peer = open(store.disk.clone(), "log").await.unwrap();
+    let mut append = Box::pin(writer.append_with_options_outcome(vec![4], None));
+    for n in 1..=3 {
+        *store.cut.lock().unwrap() = Some(Cut {
+            write: Write::Fragment,
+            after: false,
+            timeout: false,
+        });
+        tokio::select! {
+            result = &mut append => panic!("missed race {n}: {result:?}"),
+            _ = store.paused.notified() => {}
+        }
+        assert_eq!(peer.append(vec![n]).await.unwrap(), pos(n as usize));
+        store.resume.notify_one();
+    }
     assert_eq!(
-        *store.requests.lock().unwrap(),
-        [
-            Get,
-            Put(Claim),
-            Get,
-            Put(Fragment),
-            Put(Manifest),
-            Put(Commit)
-        ]
+        append.await.unwrap(),
+        s3wal::AppendOutcome::Contended(s3wal::AppendContention::Retryable)
     );
-    assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 0);
+    assert_eq!(writer.append(vec![4]).await.unwrap(), pos(4));
 }
 
 #[tokio::test]
@@ -581,7 +607,10 @@ async fn evicted_key_still_uses_the_durable_receipt() {
         store.requests.lock().unwrap().clear();
     }
     assert_eq!(writer.append_once("0", vec![1]).await.unwrap(), pos(1));
-    assert_eq!(*store.requests.lock().unwrap(), [Request::Get]);
+    assert_eq!(
+        *store.requests.lock().unwrap(),
+        [Request::Get, Request::Get]
+    );
 }
 
 #[tokio::test]
@@ -600,10 +629,7 @@ async fn atomic_and_independent_batches_have_distinct_request_costs() {
     );
     use Request::{Get, Put};
     use Write::{Claim, Commit, Fragment, Manifest};
-    assert_eq!(
-        take(),
-        [Put(Claim), Get, Put(Fragment), Put(Manifest), Put(Commit)]
-    );
+    assert_eq!(take(), NEW_KEY_REQUESTS);
     let entries: Vec<_> = data
         .into_iter()
         .enumerate()
@@ -613,12 +639,19 @@ async fn atomic_and_independent_batches_have_distinct_request_costs() {
     assert_eq!(positions, (17..33).map(pos).collect::<Vec<_>>());
     let ops = take();
     // The sixteen keys occupy twelve distinct digest pages.
-    assert_eq!(ops.len(), 27);
+    assert_eq!(ops.len(), 28);
+    assert_eq!(ops[0], Get);
     // One claim updates the page already occupied by the atomic batch.
-    assert_eq!(ops[..12].iter().filter(|op| **op == Put(Claim)).count(), 11);
-    assert_eq!(ops[..12].iter().filter(|op| **op == Put(Commit)).count(), 1);
-    assert_eq!(ops[12..15], [Get, Put(Fragment), Put(Manifest)]);
-    assert!(ops[15..].iter().all(|op| *op == Put(Commit)));
+    assert_eq!(
+        ops[1..13].iter().filter(|op| **op == Put(Claim)).count(),
+        11
+    );
+    assert_eq!(
+        ops[1..13].iter().filter(|op| **op == Put(Commit)).count(),
+        1
+    );
+    assert_eq!(ops[13..16], [Get, Put(Fragment), Put(Manifest)]);
+    assert!(ops[16..].iter().all(|op| *op == Put(Commit)));
     assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
     assert_eq!(take().len(), 12);
 }
@@ -828,14 +861,14 @@ async fn mixed_batches_only_publish_fresh_distinct_keys() {
         let ops = take();
         let count = |op| ops.iter().filter(|o| **o == op).count();
         // Seven old pages, eight new pages, one shared by both sets.
-        assert_eq!(count(Get), 8);
+        assert_eq!(count(Get), 9);
         assert_eq!(count(Put(Claim)), if reopen { 14 } else { 7 });
         // After reopening, each new key follows an unexpected existing key.
         // Each shifted index must be persisted before the fragment PUT.
         assert_eq!(count(Put(Commit)), if reopen { 17 } else { 9 });
         assert_eq!(count(Put(Fragment)), 1);
         assert_eq!(count(Put(Manifest)), 1);
-        assert_eq!(ops.len(), if reopen { 41 } else { 26 });
+        assert_eq!(ops.len(), if reopen { 42 } else { 27 });
 
         assert_eq!(writer.append_keyed(mixed).await.unwrap(), expected);
         let reads = take();
@@ -967,10 +1000,10 @@ async fn frequent_retries_stay_recent_as_new_keys_arrive() {
         let requests = store.requests.lock().unwrap();
         assert_eq!(
             requests.iter().filter(|r| **r == Request::Get).count(),
-            2,
+            3,
             "batch {i}"
         );
-        assert!(requests.len() <= 20, "batch {i}");
+        assert!(requests.len() <= 21, "batch {i}");
     }
 }
 
@@ -1231,7 +1264,7 @@ async fn retry_after_many_collection_generations_cannot_reissue_a_key() {
 }
 
 #[tokio::test]
-async fn conflicting_batch_clears_all_recreated_archived_claims() {
+async fn conflicting_batch_detects_archived_keys_before_claiming() {
     let store = Arc::new(InMemory::new());
     let storage = s3wal::Storage::new(store.clone());
     let stale = open(store.clone(), "log").await.unwrap();
@@ -1257,22 +1290,39 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
     let stale = open(network.clone(), "log").await.unwrap();
     let writer = open(network.clone(), "log").await.unwrap();
     let at = writer.append_once("old", vec![1]).await.unwrap();
+    // Pause after the pre-claim manifest read. Compaction retires the old
+    // row while this writer still believes the archive is empty.
+    *network.cut.lock().unwrap() = Some(Cut {
+        write: Write::Claim,
+        after: false,
+        timeout: false,
+    });
+    let mut delayed = Box::pin(stale.append_once("old", vec![2]));
+    tokio::select! {
+        _ = network.paused.notified() => (),
+        result = &mut delayed => panic!("missed initial claim {result:?}"),
+    }
     assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
-    for key in ["old", "new"] {
-        *network.cut.lock().unwrap() = Some(Cut {
-            // The retired page is reused with an ETag update.
-            write: if key == "old" {
-                Write::Commit
-            } else {
-                Write::Claim
-            },
-            after: true,
-            timeout: false,
-        });
-        tokio::select! {
-            _ = network.paused.notified() => (),
-            result = stale.append_once(key, vec![2]) => panic!("missed claim {result:?}"),
-        }
+    // The failed create reloads the retired page and uses an ETag update.
+    *network.cut.lock().unwrap() = Some(Cut {
+        write: Write::Commit,
+        after: true,
+        timeout: false,
+    });
+    network.resume.notify_one();
+    tokio::select! {
+        _ = network.paused.notified() => (),
+        result = &mut delayed => panic!("missed recreated claim {result:?}"),
+    }
+    drop(delayed);
+    *network.cut.lock().unwrap() = Some(Cut {
+        write: Write::Claim,
+        after: true,
+        timeout: false,
+    });
+    tokio::select! {
+        _ = network.paused.notified() => (),
+        result = stale.append_once("new", vec![2]) => panic!("missed new claim {result:?}"),
     }
     assert_eq!(live_receipts(&storage, "log").await, 2);
     assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
