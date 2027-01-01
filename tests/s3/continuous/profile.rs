@@ -1,4 +1,4 @@
-//! Attribute only the work inside garbage_collect, excluding opens and producers.
+//! Keep collection and writer measurements local to the task being profiled.
 use std::{
     cell::RefCell,
     sync::Once,
@@ -30,10 +30,66 @@ struct Totals {
     preconditions: usize,
 }
 
-// Shared callsites can first fire on a producer thread. Register the
-// subscriber once for this test binary, but only measure the collector task.
+// Shared callsites can first fire on any worker thread.
+fn install() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(Phases)).unwrap()
+    });
+}
+
 tokio::task_local! {
     static CURRENT: RefCell<Totals>;
+    static WRITER: RefCell<Admission>;
+}
+
+#[derive(Default)]
+pub(super) struct Admission {
+    pub waits: usize,
+    pub elapsed: Duration,
+    // Duration first so max() selects the interval and writer together.
+    pub longest: Option<(Duration, Instant, tokio::task::Id)>,
+    pub expired: usize,
+    pub bypassed: usize,
+}
+
+pub(super) async fn measure_writer<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, Admission) {
+    install();
+    WRITER
+        .scope(RefCell::default(), async {
+            (work.await, WRITER.with(RefCell::take))
+        })
+        .await
+}
+
+// Only the admission timer has both kind="admission" and an f64 value.
+// Queue depth samples with the same kind are integers.
+#[derive(Default)]
+struct Metric {
+    admission: bool,
+    seconds: Option<f64>,
+    expired: bool,
+    bypassed: bool,
+}
+
+impl tracing::field::Visit for Metric {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "kind" {
+            self.admission = value == "admission";
+            self.expired = value == "ticket_timeout";
+            self.bypassed = value == "admission_timeout";
+        }
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        if field.name() == "value" {
+            self.seconds = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 }
 
 fn record(f: impl FnOnce(&mut Totals)) {
@@ -44,20 +100,21 @@ struct Phases;
 
 impl Layer<Registry> for Phases {
     fn enabled(&self, meta: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
-        matches!(
-            meta.name(),
-            PREPARE
-                | UPDATE
-                | DELETE
-                | "gc_delete_objects"
-                | "gc_reset"
-                | "gc_refresh"
-                | "snapshot_get"
-                | "snapshot_put"
-                | "gc_reuse"
-                | "gc_replan"
-                | "manifest_conflict"
-        )
+        meta.target() == "s3wal::metrics"
+            || matches!(
+                meta.name(),
+                PREPARE
+                    | UPDATE
+                    | DELETE
+                    | "gc_delete_objects"
+                    | "gc_reset"
+                    | "gc_refresh"
+                    | "snapshot_get"
+                    | "snapshot_put"
+                    | "gc_reuse"
+                    | "gc_replan"
+                    | "manifest_conflict"
+            )
     }
 
     fn on_new_span(&self, _: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, Registry>) {
@@ -82,6 +139,25 @@ impl Layer<Registry> for Phases {
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, Registry>) {
+        if event.metadata().target() == "s3wal::metrics" {
+            let _ = WRITER.try_with(|current| {
+                let mut metric = Metric::default();
+                event.record(&mut metric);
+                let mut totals = current.borrow_mut();
+                totals.expired += usize::from(metric.expired);
+                totals.bypassed += usize::from(metric.bypassed);
+                if let (true, Some(seconds)) = (metric.admission, metric.seconds) {
+                    let elapsed = Duration::from_secs_f64(seconds);
+                    totals.waits += 1;
+                    totals.elapsed += elapsed;
+                    totals.longest =
+                        totals
+                            .longest
+                            .max(Some((elapsed, Instant::now(), tokio::task::id())));
+                }
+            });
+            return;
+        }
         // Recovery can also try to publish a manifest after a conflict.
         // Count only conditional writes made in phase two.
         let Some(phase) = ctx.lookup_current() else {
@@ -105,10 +181,7 @@ pub(super) struct Profile {
 
 impl Profile {
     pub fn new() -> Self {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            tracing::subscriber::set_global_default(Registry::default().with(Phases)).unwrap()
-        });
+        install();
         Self {
             success: Totals::default(),
             retry: Totals::default(),
@@ -172,30 +245,20 @@ impl Profile {
 }
 
 #[tokio::test]
-async fn refresh_rejects_an_invalidated_split_before_publication() {
+async fn refresh_plans_from_a_peers_new_snapshot_layout() {
     use crate::gc_recovery::{open, replay, seed};
     let storage = std::sync::Arc::new(crate::support::storage());
     let mut profile = Profile::new();
     let writer = seed(&storage, 5).await;
     let stale = open(&storage, "stale").await;
-    // The sixth append folds two leaves into a parent. The stale
-    // collector still plans to split the second leaf at position 4.
+    // The sixth append folds two leaves into a parent. Refresh before
+    // planning so no stale split has to be rejected or reset.
     writer.append(vec![6]).await.unwrap();
     let cutoff = LogPosition::from_offset(4);
-    assert!(matches!(
-        profile.collect(&stale, cutoff).await,
-        Err(Error::GarbageCollectionPrecondition(_))
-    ));
-    assert_eq!(profile.retry.conflicts, 0);
-    assert_eq!(profile.retry.preconditions, 1);
-    assert_eq!(profile.retry.refreshes, 1);
-    assert_eq!(profile.retry.reads, 2);
-    assert_eq!(profile.retry.writes, 1);
-    assert_eq!(profile.retry.delete, Duration::ZERO);
-
-    let fresh = open(&storage, "fresh").await;
-    profile.collect(&fresh, cutoff).await.unwrap();
-    assert_eq!(profile.success.replans, 1);
+    profile.collect(&stale, cutoff).await.unwrap();
+    assert_eq!(profile.success.refreshes, 2);
+    assert_eq!(profile.success.preconditions, 0);
+    assert_eq!(profile.success.replans, 0);
     assert_eq!(profile.success.reused, 0);
     assert_eq!(profile.success.conflicts, 0);
     assert_eq!(replay(&storage, 4).await, [4, 5, 6]);
@@ -211,7 +274,8 @@ async fn resumed_plan_skips_snapshot_work() {
     assert!(writer
         .garbage_collect_phase1_compute_garbage(&Default::default(), Some(cutoff))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     let fresh = open(&storage, "fresh").await;
     profile.collect(&fresh, cutoff).await.unwrap();
     assert_eq!(profile.success.reused, 1);
@@ -240,18 +304,18 @@ async fn refreshed_split_preserves_a_concurrent_append() {
 }
 
 #[tokio::test]
-async fn fragment_only_plan_still_counts_conflicts() {
+async fn refresh_sees_a_peer_rollover_after_a_fragment_only_view() {
     use crate::gc_recovery::{open, seed};
     let storage = std::sync::Arc::new(crate::support::storage());
     let mut profile = Profile::new();
     let writer = seed(&storage, 2).await;
     let stale = open(&storage, "stale").await;
     writer.append(vec![3]).await.unwrap();
-    assert!(matches!(
-        profile.collect(&stale, LogPosition::from_offset(2)).await,
-        Err(Error::LogContentionFailure)
-    ));
-    assert_eq!(profile.retry.conflicts, 1);
-    assert_eq!(profile.retry.refreshes, 0);
-    assert_eq!(profile.retry.delete, Duration::ZERO);
+    profile
+        .collect(&stale, LogPosition::from_offset(2))
+        .await
+        .unwrap();
+    assert_eq!(profile.success.refreshes, 2);
+    assert_eq!(profile.success.conflicts, 0);
+    assert_eq!(super::super::gc_recovery::replay(&storage, 2).await, [2, 3]);
 }

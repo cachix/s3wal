@@ -73,7 +73,7 @@ impl Write {
             ]),
             Self::Group => {
                 log.append_keyed(vec![
-                    ("old", vec![7]),
+                    ("earlier", vec![7]),
                     ("a", vec![7]),
                     ("b", vec![7]),
                     ("a", vec![7]),
@@ -98,8 +98,7 @@ fn pos(n: u64) -> LogPosition {
 
 fn receipt_path(key: &str) -> String {
     let hash = digest(&SHA256, key.as_bytes());
-    let hex: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    format!("orders/idempotency/v1/{hex}")
+    format!("orders/idempotency/claims/{:02x}", hash.as_ref()[0] >> 2)
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +167,7 @@ impl HttpService for Client {
                 if *stop == 0 {
                     process::exit(CRASH);
                 }
-                let receipt = path.contains("/orders/idempotency/v1/");
+                let receipt = path.contains("/orders/idempotency/claims/");
                 let fragment = path.ends_with(".s3wal");
                 let manifest = path.ends_with(MANIFEST);
                 let response = self.http.execute(request).await?;
@@ -215,7 +214,11 @@ async fn receipt(storage: &Storage, key: &str) -> Option<(serde_json::Value, ETa
     };
     let (body, crc) = bytes.split_last_chunk::<4>().unwrap();
     assert_eq!(crc32fast::hash(body), u32::from_be_bytes(*crc));
-    Some((serde_json::from_slice(body).unwrap(), tag.unwrap()))
+    let page: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let key = hex::encode(digest(&SHA256, key.as_bytes()).as_ref());
+    page["rows"]
+        .get(&key)
+        .map(|row| (row.clone(), tag.unwrap()))
 }
 
 // Check the actual state before any open can repair an orphan. Return a
@@ -250,12 +253,13 @@ async fn inspect(
             continue;
         };
         claimed += 1;
-        if value["committed"].as_bool().unwrap() {
+        if let Some(row) = value.get("committed") {
             committed += 1;
             let position = if key == "b" { 3 } else { seq };
-            assert_eq!(value["position"]["offset"], position);
-            assert!(value.get("member").is_none());
+            assert_eq!(row[1]["offset"], position);
+            assert_eq!(row.as_array().unwrap().len(), 2);
         } else {
+            let value = &value["pending"];
             pending = Some((key, tag));
             let slot = 2 + count(Step::Move) as u64;
             assert_eq!(value["slot"], slot);
@@ -316,9 +320,8 @@ async fn race(
         }
         // Check before close or another retry could finish the receipt.
         let (receipt, _) = receipt(storage, member).await.unwrap();
-        assert_eq!(receipt["committed"], true);
-        assert_eq!(receipt["position"]["offset"], positions[index].offset());
-        assert!(receipt.get("member").is_none());
+        assert_eq!(receipt["committed"][1]["offset"], positions[index].offset());
+        assert!(receipt.get("pending").is_none());
     }
     left.close().await.unwrap();
     right.close().await.unwrap();
@@ -334,7 +337,7 @@ async fn exercise(endpoint: &str, write: Write, stop: usize) {
     );
     let storage = Storage::new(store.clone());
     let seed = open(store.clone(), "orders").await.unwrap();
-    assert_eq!(seed.append_once("old", vec![7]).await.unwrap(), pos(1));
+    assert_eq!(seed.append_once("earlier", vec![7]).await.unwrap(), pos(1));
     if write == Write::Relocate {
         // Leave an uncommitted claim at 2. A different upload wins that
         // slot with identical bytes. Recovery must move the claim to 3.

@@ -1,0 +1,5 @@
+trial,storage,api,tickets,attempts,http_us,syncs,prepare_us,marker_us,directory_us,cleanup_us,directory_p50_us,directory_p95_us,directory_max_us,ticket_timeouts,outside_cpu_pct,io_some_pct
+trace1,btrfs,DeleteObjects,16,17,6855688,112,748534,98137,3659201,272912,43386,1227610,1227610,1,65.5,37.4
+trace2,tmpfs,DELETE,58,58,924749,406,9921,2775,1289,1228,17,59,75,0,37.0,42.2
+trace3,tmpfs,DeleteObjects,78,78,1091417,546,7413,1513,1320,1230,15,26,41,0,16.6,45.2
+trace4,btrfs,DELETE,19,20,4385585,133,594489,148497,2991581,132929,46319,1689548,1689548,1,40.4,38.5

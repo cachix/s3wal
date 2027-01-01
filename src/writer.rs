@@ -1,11 +1,19 @@
 mod coalesce;
 mod once;
-pub use once::archive::{cleanup_receipt_archive, compact_receipts};
-pub(crate) use once::{archive::valid_hash, hash, turn::valid_ticket};
+pub use once::archive::{
+    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options,
+    ReceiptCompactionOptions,
+};
+pub(crate) use once::{
+    archive::{valid_group, valid_hash},
+    hash,
+    hot::valid_page,
+    turn::valid_ticket,
+};
 
 use std::future::Future;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::{StreamExt, TryStreamExt};
@@ -20,6 +28,7 @@ use crate::interfaces::{
     ManifestManagerFactory, ManifestPublisher,
 };
 use crate::storage::ETag;
+use crate::PreparedGarbage;
 use crate::{
     classify_append_result, AppendOptions, AppendOutcome, AppendWork, BatchManager, CursorStore,
     CursorStoreOptions, Error, ExponentialBackoff, Fragment, FragmentPin, FragmentSeqNo, Garbage,
@@ -33,8 +42,8 @@ pub(crate) const DELETE_BATCH_SIZE: usize = 1_000;
 // Only the published lower bound proves a slot can never be recovered.
 // The setsum covers records but not initial_seq_no. Cross-check it with
 // the first retained fragment, following the left edge of the tree.
-async fn first_retained_seq_no<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+async fn first_retained_seq_no(
+    publisher: &dyn ManifestPublisher,
     manifest: &Manifest,
 ) -> Result<FragmentSeqNo, Error> {
     let limit = manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
@@ -60,8 +69,8 @@ async fn first_retained_seq_no<P: FragmentPointer>(
 // A delayed create can land after the collector has deleted this slot.
 // Only use a checked, persisted manifest. Cleanup must never decide the
 // caller's append outcome or remove an upload still eligible for recovery.
-async fn cleanup_retired_fragment<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+async fn cleanup_retired_fragment(
+    publisher: &dyn ManifestPublisher,
     manifest: &Manifest,
     seq: FragmentSeqNo,
 ) {
@@ -89,30 +98,22 @@ async fn cleanup_retired_fragment<P: FragmentPointer>(
 /// created and checked before creating a new writer.
 #[derive(Clone)]
 pub struct EpochWriter<
-    P: FragmentPointer = (FragmentSeqNo, LogPosition),
-    FP: FragmentPublisher<FragmentPointer = P> = BatchManager<P, S3FragmentUploader>,
-    MP: ManifestPublisher<P> = ManifestManager,
+    FP: FragmentPublisher = BatchManager<S3FragmentUploader>,
+    MP: ManifestPublisher = ManifestManager,
 > {
     epoch: u64,
     closed: bool,
-    // These hashes only decide whether to try GET or conditional PUT first.
-    recent_keys: std::collections::VecDeque<String>,
-    writer: Option<Arc<OnceLogWriter<P, FP, MP>>>,
-    admission: once::Admission,
+    writer: Option<Arc<OnceLogWriter<FP, MP>>>,
     // A publisher that confirmed an upload but still needs tail recovery.
     pending: Option<Arc<MP>>,
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
-    Default for EpochWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> Default for EpochWriter<FP, MP> {
     fn default() -> Self {
         Self {
             epoch: 0,
             closed: false,
-            recent_keys: Default::default(),
             writer: None,
-            admission: Default::default(),
             pending: None,
         }
     }
@@ -160,26 +161,53 @@ enum ContentionPolicy {
     Pinned(u64),
 }
 
-pub struct LogWriter<
-    P: FragmentPointer,
-    FP: FragmentManagerFactory<FragmentPointer = P>,
-    MP: ManifestManagerFactory<FragmentPointer = P>,
-> {
+pub struct LogWriter<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
     options: LogWriterOptions,
     writer: String,
     new_fragment_publisher: FP,
     new_manifest_publisher: MP,
-    _phantom_p: std::marker::PhantomData<P>,
-    inner: Mutex<EpochWriter<P, FP::Publisher, MP::Publisher>>,
-    archive: once::archive::Archive,
+    inner: Mutex<EpochWriter<FP::Publisher, MP::Publisher>>,
     snapshots: Arc<crate::snapshot_cache::RecentSnapshots>,
-    keyed: coalesce::Keyed,
+    keyed: OnceLock<Box<once::Keyed>>,
     lifecycle: Arc<tokio::sync::RwLock<()>>,
     reopen_protection: tokio::sync::Mutex<()>,
     fragment_attributes: Option<Attributes>,
 }
 
 impl crate::S3LogWriter {
+    /// Archive completed idempotency keys for this log. See [crate::compact_receipts].
+    pub async fn compact_receipts(&self) -> Result<usize, Error> {
+        self.compact_receipts_with_options(ReceiptCompactionOptions::default())
+            .await
+    }
+
+    /// Archive completed keys with a per-call limit on concurrent page operations.
+    /// See [crate::compact_receipts_with_options] for retry behavior.
+    ///
+    /// ```no_run
+    /// # async fn compact(log: &s3wal::S3LogWriter) -> Result<(), s3wal::Error> {
+    /// use std::num::NonZeroUsize;
+    /// let options = s3wal::ReceiptCompactionOptions::default()
+    ///     .with_page_concurrency(NonZeroUsize::new(16).unwrap());
+    /// let retired = log.compact_receipts_with_options(options).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn compact_receipts_with_options(
+        &self,
+        options: ReceiptCompactionOptions,
+    ) -> Result<usize, Error> {
+        let _permit = self.admit().await?;
+        let (store, prefix) = self.new_manifest_publisher.manifest_target();
+        once::archive::compact_with_cache(store, prefix, Some(self.keyed()), options).await
+    }
+
+    /// Reclaim abandoned receipt pages for this log. See [crate::cleanup_receipt_archive].
+    pub async fn cleanup_receipt_archive(&self) -> Result<usize, Error> {
+        let _permit = self.admit().await?;
+        let (store, prefix) = self.new_manifest_publisher.manifest_target();
+        cleanup_receipt_archive(store, prefix).await
+    }
+
     // Both factories have already validated the prefix when opening this
     // writer. The stream can own a reader without borrowing the writer.
     pub(crate) fn stream_reader(&self) -> LogReader {
@@ -194,20 +222,38 @@ impl crate::S3LogWriter {
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
     pub async fn initialize(new_manifest_publisher: &MP, writer: &str) -> Result<(), Error> {
         new_manifest_publisher
             .init_manifest(&Manifest::new_empty(writer))
             .await
     }
 
+    fn from_factories(
+        options: LogWriterOptions,
+        writer: &str,
+        new_fragment_publisher: FP,
+        new_manifest_publisher: MP,
+        fragment_attributes: Option<Attributes>,
+    ) -> Self {
+        let inner = EpochWriter::default();
+        let writer = writer.to_string();
+        let reopen_protection = tokio::sync::Mutex::new(());
+        Self {
+            options,
+            writer,
+            new_fragment_publisher,
+            new_manifest_publisher,
+            inner: Mutex::new(inner),
+            snapshots: Default::default(),
+            keyed: Default::default(),
+            lifecycle: Default::default(),
+            reopen_protection,
+            fragment_attributes,
+        }
+    }
+
     /// Open the log, possibly writing a new manifest to recover it.
-    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         options: LogWriterOptions,
         writer: &str,
@@ -215,29 +261,18 @@ impl<
         new_manifest_publisher: MP,
         fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
-        let inner = EpochWriter::default();
-        let writer = writer.to_string();
-        let reopen_protection = tokio::sync::Mutex::new(());
-        let this = Self {
+        let this = Self::from_factories(
             options,
             writer,
             new_fragment_publisher,
             new_manifest_publisher,
-            _phantom_p: std::marker::PhantomData,
-            inner: Mutex::new(inner),
-            archive: Default::default(),
-            snapshots: Default::default(),
-            keyed: Default::default(),
-            lifecycle: Default::default(),
-            reopen_protection,
             fragment_attributes,
-        };
+        );
         this.ensure_open().await?;
         Ok(this)
     }
 
     /// Open or try once to initialize the log.
-    #[allow(clippy::too_many_arguments)]
     pub async fn open_or_initialize(
         options: LogWriterOptions,
         writer: &str,
@@ -245,23 +280,13 @@ impl<
         new_manifest_publisher: MP,
         fragment_attributes: Option<Attributes>,
     ) -> Result<Self, Error> {
-        let inner = EpochWriter::default();
-        let writer = writer.to_string();
-        let reopen_protection = tokio::sync::Mutex::new(());
-        let this = Self {
+        let this = Self::from_factories(
             options,
             writer,
             new_fragment_publisher,
             new_manifest_publisher,
-            _phantom_p: std::marker::PhantomData,
-            inner: Mutex::new(inner),
-            archive: Default::default(),
-            snapshots: Default::default(),
-            keyed: Default::default(),
-            lifecycle: Default::default(),
-            reopen_protection,
             fragment_attributes,
-        };
+        );
         let mut last_err = None;
         for _ in 0..3 {
             match this.ensure_open().await {
@@ -316,7 +341,7 @@ impl<
                 &fragment_publisher,
             )
             .await?;
-            let pointer = P::bootstrap(first_record_offset);
+            let pointer = (FragmentSeqNo::BEGIN, first_record_offset);
             let epoch_micros = now_micros();
             let upload_result = fragment_publisher
                 .upload_fragment(&pointer, messages, fragment_attributes, epoch_micros)
@@ -325,7 +350,7 @@ impl<
             let num_bytes = upload_result.num_bytes as u64;
             let frag = Fragment {
                 path: upload_result.path,
-                seq_no: pointer.identifier(),
+                seq_no: pointer.0,
                 start,
                 limit,
                 num_bytes,
@@ -405,7 +430,11 @@ impl<
         }
     }
 
-    /// Append a message to a log.
+    /// Append one record and return its position in the log.
+    ///
+    /// Repeating a call can append the same bytes twice. Check
+    /// [Error::retry_advice] if the outcome is uncertain. For retries
+    /// across restarts, use [crate::S3LogWriter::append_once].
     pub async fn append(&self, message: Vec<u8>) -> Result<LogPosition, Error> {
         self.append_with_options(message, None).await
     }
@@ -429,6 +458,9 @@ impl<
         classify_append_result(self.append_with_options(message, options).await)
     }
 
+    /// Append a nonempty batch atomically and return the first position.
+    /// Records occupy consecutive positions in input order. For retries
+    /// with a stable key, use [crate::S3LogWriter::append_many_once].
     #[tracing::instrument(skip(self, messages))]
     pub async fn append_many(&self, messages: Vec<Vec<u8>>) -> Result<LogPosition, Error> {
         self.append_many_with_options(messages, None, None).await
@@ -469,15 +501,13 @@ impl<
             (self.admit().await?, policy)
         };
         let mut pin = pin;
-        let once_log_append_many =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let messages = messages.clone();
-                let options = options.clone();
-                let pin = pin.take();
-                let log = Arc::clone(log);
-                let permit = permit.clone();
-                async move { log.append(messages, options, pin, permit).await }
-            };
+        let once_log_append_many = move |log: Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>| {
+            let messages = messages.clone();
+            let options = options.clone();
+            let pin = pin.take();
+            let permit = permit.clone();
+            async move { log.append(messages, options, pin, permit).await }
+        };
         self.handle_errors_and_contention(once_log_append_many, policy)
             .await
     }
@@ -509,7 +539,7 @@ impl<
     pub async fn reader(
         &self,
         options: LogReaderOptions,
-    ) -> Result<LogReader<P, FP::Consumer, MP::Consumer>, Error> {
+    ) -> Result<LogReader<FP::Consumer, MP::Consumer>, Error> {
         let fragment_consumer = self.new_fragment_publisher.make_consumer().await?;
         // A custom factory could redirect both consumers to the same wrong log.
         crate::interfaces::validate_target_pair(
@@ -537,79 +567,71 @@ impl<
         }
     }
 
+    /// Prepare a collection for later publication. Prefer [Self::garbage_collect]
+    /// when the three phases can run together.
     pub async fn garbage_collect_phase1_compute_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<PreparedGarbage>, Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase1_compute_garbage(&options, keep_at_least)
-                        .await
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move { log.prepare_garbage(options, keep_at_least).await },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
-    /// Publish the saved plan after rechecking reader cursors. If a new
-    /// cursor requires an earlier record, retry from phase 1 with the
-    /// original retention bound on [`Error::GarbageCollectionPrecondition`].
+    /// Publish this exact plan after rechecking reader cursors. Repeat phase
+    /// one with the original bound if another collector replaced the plan.
     pub async fn garbage_collect_phase2_update_manifest(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase2_update_manifest(&options, None)
-                        .await
-                        .map(|_| ())
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move {
+                log.garbage_collect_phase2_update_manifest(options, prepared)
+                    .await
+                    .map(|_| ())
+            },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
+    /// Delete only the committed plan for which the caller waited. After a
+    /// restart, repeat preparation, publication and any reader grace period.
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move {
-                    log.garbage_collect_phase3_delete_garbage(&options, None)
-                        .await
-                }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move {
+                log.garbage_collect_phase3_delete_garbage(options, prepared, None)
+                    .await
+            },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
+    /// Retire complete fragments before the earliest cursor and optional
+    /// retention bound. Repeat with the same bound after interruption.
     pub async fn garbage_collect(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
         let _timer = crate::metrics::timer("gc");
-        let once_log_garbage_collect =
-            move |log: &Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>| {
-                let options = options.clone();
-                let log = Arc::clone(log);
-                async move { log.garbage_collect(&options, keep_at_least).await }
-            };
-        self.handle_errors_and_contention(once_log_garbage_collect, ContentionPolicy::Retry)
-            .await
+        self.handle_errors_and_contention(
+            |log| async move { log.garbage_collect(options, keep_at_least).await },
+            ContentionPolicy::Retry,
+        )
+        .await
     }
 
     /// Sweep stale uploads below the persisted retention boundary. This can
@@ -625,7 +647,7 @@ impl<
 
     async fn handle_errors_and_contention<O, F: Future<Output = Result<O, Error>>>(
         &self,
-        mut f: impl FnMut(&Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>) -> F,
+        mut f: impl FnMut(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>) -> F,
         policy: ContentionPolicy,
     ) -> Result<O, Error> {
         for _ in 0..3 {
@@ -644,7 +666,7 @@ impl<
             } else {
                 self.ensure_open().await?
             };
-            match f(&writer).await {
+            match f(writer).await {
                 Ok(out) => {
                     return Ok(out);
                 }
@@ -738,7 +760,7 @@ impl<
 
     async fn ensure_open(
         &self,
-    ) -> Result<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64), Error> {
+    ) -> Result<(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>, u64), Error> {
         self.open_unless_published(None)
             .await?
             .ok_or_else(|| Error::internal(file!(), line!()))
@@ -751,7 +773,7 @@ impl<
     async fn open_unless_published(
         &self,
         uploaded: Option<&Fragment>,
-    ) -> Result<Option<(Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>, u64)>, Error> {
+    ) -> Result<Option<(Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>, u64)>, Error> {
         let _guard = self.reopen_protection.lock().await;
         if self.inner.lock().unwrap().closed {
             return Err(Error::LogClosed);
@@ -828,12 +850,7 @@ impl<
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > std::fmt::Debug for LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> std::fmt::Debug for LogWriter<FP, MP> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogWriter")
             .field("writer", &self.writer)
@@ -841,12 +858,7 @@ impl<
     }
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > Drop for LogWriter<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> Drop for LogWriter<FP, MP> {
     fn drop(&mut self) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(writer) = inner.writer.as_mut() {
@@ -863,9 +875,8 @@ impl<
 /// both.  That code path can then be well-tested because any contention state gets exercised from
 /// the perspective of initialization.
 pub(crate) struct OnceLogWriter<
-    P: FragmentPointer = (FragmentSeqNo, LogPosition),
-    FP: FragmentPublisher<FragmentPointer = P> = BatchManager<P, S3FragmentUploader>,
-    MP: ManifestPublisher<P> = ManifestManager,
+    FP: FragmentPublisher = BatchManager<S3FragmentUploader>,
+    MP: ManifestPublisher = ManifestManager,
 > {
     /// LogWriterOptions are fixed at log creation time.
     /// LogWriter is intentionally cheap to construct and destroy.
@@ -883,9 +894,7 @@ pub(crate) struct OnceLogWriter<
     fragment_attributes: Option<Attributes>,
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>>
-    OnceLogWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
     async fn open(
         options: LogWriterOptions,
         batch_manager: FP,
@@ -1021,7 +1030,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
 
     async fn append_batch(
         self: Arc<Self>,
-        pointer: P,
+        pointer: FragmentPointer,
         required_fragment_start: Option<LogPosition>,
         work: Vec<AppendWork>,
     ) {
@@ -1077,7 +1086,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     #[tracing::instrument(skip(self, pointer, messages))]
     async fn append_batch_internal(
         &self,
-        pointer: P,
+        pointer: FragmentPointer,
         required_fragment_start: Option<LogPosition>,
         messages: Vec<Vec<u8>>,
     ) -> Result<LogPosition, Error> {
@@ -1174,27 +1183,6 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             .await
     }
 
-    /// Perform phase 1 of garbage collection.
-    ///
-    /// Pre-condition:  manifest/MANIFEST exists.
-    ///
-    /// Post-condition:
-    /// - gc/GARBAGE exists as a non-empty file.
-    /// - snapshots created by gc/GARBAGE get created.
-    ///
-    /// Returns true if there is garbage to collect.
-    #[tracing::instrument(skip(self, options))]
-    pub(crate) async fn garbage_collect_phase1_compute_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
-        Ok(self
-            .prepare_garbage(options, keep_at_least)
-            .await?
-            .is_some())
-    }
-
     async fn checked_manifest(&self) -> Result<Manifest, Error> {
         let (manifest, _) = self
             .manifest_manager
@@ -1248,13 +1236,13 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         manifest.garbage_applied(garbage)
     }
 
-    /// Return the actual retention boundary of the plan we agreed to publish.
+    /// Capture the plan identity before giving other collectors a chance to replace it.
     #[tracing::instrument(level = "debug", skip_all)]
-    async fn prepare_garbage(
+    pub(crate) async fn prepare_garbage(
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<Option<LogPosition>, Error> {
+    ) -> Result<Option<PreparedGarbage>, Error> {
         let cutoff = self.garbage_collection_cutoff().await?;
         let cutoff = if let Some(keep_at_least) = keep_at_least {
             keep_at_least.min(cutoff)
@@ -1268,10 +1256,16 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 return Err(Error::LogContentionFailure);
             }
             let e_tag =
-                match Garbage::load(&self.options.throttle_manifest, &self.batch_manager).await? {
+                match Garbage::load_stored(&self.options.throttle_manifest, &self.batch_manager)
+                    .await?
+                {
                     None => None,
-                    Some((garbage, tag)) if garbage.is_empty() => tag,
-                    Some((garbage, tag)) => {
+                    Some((stored, tag)) if stored.plan.is_empty() => tag,
+                    Some((stored, tag)) => {
+                        let garbage = stored.plan;
+                        let tag = tag.ok_or_else(|| {
+                            Error::CorruptGarbage("non-empty garbage without ETag".into())
+                        })?;
                         // A previous plan may predate a stricter cursor or keep_at_least.
                         // Finish its deletes only if its manifest update already committed.
                         let reusable = if garbage.first_to_keep > cutoff {
@@ -1283,11 +1277,22 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                         };
                         if reusable {
                             tracing::debug!(name: "gc_reuse", "resuming saved GC plan");
-                            return Ok(Some(garbage.first_to_keep));
+                            // Fence an interrupted reset before issuing the token.
+                            // Both later phases must observe the restored ETag.
+                            let tag = if stored.resetting.is_some() {
+                                self.batch_manager
+                                    .write_garbage(
+                                        &self.options.throttle_manifest,
+                                        Some(&tag),
+                                        &garbage,
+                                    )
+                                    .await?
+                            } else {
+                                Some(tag)
+                            };
+                            return PreparedGarbage::new(&self.batch_manager, &garbage, tag)
+                                .map(Some);
                         }
-                        let tag = tag.ok_or_else(|| {
-                            Error::GarbageCollection("non-empty garbage without ETag".into())
-                        })?;
                         tracing::info!(name: "gc_replan", "recomputing stale GC plan");
                         self.reset_unpublished_plan(garbage, &tag).await?;
                         continue;
@@ -1309,7 +1314,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
                 )
                 .await
             {
-                Ok(_) => return Ok(Some(garbage.first_to_keep)),
+                Ok(tag) => {
+                    return PreparedGarbage::new(&self.batch_manager, &garbage, tag).map(Some)
+                }
                 Err(Error::LogContentionFailure)
                 | Err(Error::LogContentionRetry)
                 | Err(Error::LogContentionDurable) => {}
@@ -1321,26 +1328,22 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         }
     }
 
-    async fn pending_garbage(&self) -> Result<Option<(Garbage, ETag)>, Error> {
+    async fn pending_garbage(
+        &self,
+        prepared: &PreparedGarbage,
+    ) -> Result<Option<(Garbage, ETag)>, Error> {
+        prepared.check_target(&self.batch_manager)?;
         let options = &self.options.throttle_manifest;
-        let Some((stored, tag)) = Garbage::load_stored(options, &self.batch_manager).await? else {
+        let Some((garbage, tag)) = Garbage::load(options, &self.batch_manager)
+            .await?
+            .filter(|(plan, _)| !plan.is_empty())
+        else {
+            prepared.check_committed(&self.checked_manifest().await?)?;
             return Ok(None);
         };
-        let garbage = stored.plan;
-        if garbage.is_empty() {
-            return Ok(None);
-        }
-        let mut tag =
+        let tag =
             tag.ok_or_else(|| Error::GarbageCollection("loaded garbage without e_tag".into()))?;
-        if stored.resetting.is_some() {
-            // Recover a cancelled reset by restoring the exact saved plan.
-            // Changing its ETag also fences the original resetter.
-            tag = self
-                .batch_manager
-                .write_garbage(options, Some(&tag), &garbage)
-                .await?
-                .ok_or_else(|| Error::CorruptGarbage("missing restored plan ETag".into()))?;
-        }
+        prepared.check(&garbage, &tag)?;
         Ok(Some((garbage, tag)))
     }
 
@@ -1352,21 +1355,20 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     ///
     /// Post-condition:
     /// - contents of gc/GARBAGE are removed from manifest/MANIFEST.
-    #[tracing::instrument(skip(self, _options))]
+    #[tracing::instrument(skip_all)]
     async fn garbage_collect_phase2_update_manifest(
         &self,
         _options: &GarbageCollectionOptions,
-        prepared_bound: Option<LogPosition>,
+        prepared: &PreparedGarbage,
     ) -> Result<Option<(Garbage, ETag)>, Error> {
-        let Some((garbage, tag)) = self.pending_garbage().await? else {
+        let Some((garbage, tag)) = self.pending_garbage(prepared).await? else {
             return Ok(None);
         };
         // Another collector may have replaced our plan, or a reader may
         // have registered during planning or downtime. A stricter cursor
         // cannot undo a retirement already committed to the manifest.
-        if prepared_bound.is_some_and(|bound| garbage.first_to_keep > bound)
-            || (garbage.first_to_keep > self.garbage_collection_cutoff().await?
-                && !self.garbage_already_applied(&garbage).await?)
+        if garbage.first_to_keep > self.garbage_collection_cutoff().await?
+            && !self.garbage_already_applied(&garbage).await?
         {
             return Err(Error::GarbageCollectionPrecondition(
                 garbage.fragments_to_drop_limit.into(),
@@ -1397,6 +1399,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     pub(crate) async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
         applied: Option<(Garbage, ETag)>,
     ) -> Result<(), Error> {
         let exp_backoff: ExponentialBackoff = options.throttle.into();
@@ -1410,9 +1413,9 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
             manifest.scrub()?;
             (garbage, tag, manifest)
         } else {
-            // On restart a successor may have staged an unpublished plan.
-            // Check the persisted bounds for the exact deletion list we read.
-            let Some((garbage, tag)) = self.pending_garbage().await? else {
+            // A successor may already have published a new plan while
+            // this collector waited for readers of the old one.
+            let Some((garbage, tag)) = self.pending_garbage(prepared).await? else {
                 return Ok(());
             };
             (garbage, tag, self.checked_manifest().await?)
@@ -1479,14 +1482,14 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
     ) -> Result<(), Error> {
-        let Some(bound) = self.prepare_garbage(options, keep_at_least).await? else {
+        let Some(prepared) = self.prepare_garbage(options, keep_at_least).await? else {
             return Ok(());
         };
         if let Some(plan) = self
-            .garbage_collect_phase2_update_manifest(options, Some(bound))
+            .garbage_collect_phase2_update_manifest(options, &prepared)
             .await?
         {
-            self.garbage_collect_phase3_delete_garbage(options, Some(plan))
+            self.garbage_collect_phase3_delete_garbage(options, &prepared, Some(plan))
                 .await?;
         }
         Ok(())
@@ -1520,9 +1523,7 @@ impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: Manifes
     }
 }
 
-impl<P: FragmentPointer, FP: FragmentPublisher<FragmentPointer = P>, MP: ManifestPublisher<P>> Drop
-    for OnceLogWriter<P, FP, MP>
-{
+impl<FP: FragmentPublisher, MP: ManifestPublisher> Drop for OnceLogWriter<FP, MP> {
     fn drop(&mut self) {
         self.shutdown();
         self.closed.notify_one();
@@ -1542,6 +1543,19 @@ mod tests {
     use super::*;
     use crate::{Setsum, Snapshot, SnapshotPointer};
     use std::collections::VecDeque;
+
+    #[tokio::test]
+    async fn ordinary_appends_do_not_create_keyed_state() {
+        let store = Arc::new(crate::object_store::memory::InMemory::new());
+        let writer = crate::open(store, "lazy").await.unwrap();
+        writer.append(vec![0]).await.unwrap();
+        writer.flush().await.unwrap();
+        assert!(writer.keyed.get().is_none());
+        let at = writer.append_once("key", vec![1]).await.unwrap();
+        assert!(writer.keyed.get().is_some());
+        assert_eq!(writer.append_once("key", vec![1]).await.unwrap(), at);
+        writer.close().await.unwrap();
+    }
 
     struct TestManifestFactory {
         storage: Arc<crate::Storage>,
@@ -1566,7 +1580,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::ManifestManagerFactory for TestManifestFactory {
-        type FragmentPointer = (FragmentSeqNo, LogPosition);
         type Publisher = TestManifestPublisher;
         type Consumer = crate::ManifestReader;
 
@@ -1597,7 +1610,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::ManifestPublisher<(FragmentSeqNo, LogPosition)> for TestManifestPublisher {
+    impl crate::ManifestPublisher for TestManifestPublisher {
         async fn recover(&mut self) -> Result<(), Error> {
             self.recover_results
                 .lock()

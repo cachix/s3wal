@@ -8,10 +8,10 @@ use crate::storage::{ETag, Storage};
 use object_store::Attributes;
 
 use crate::{
-    reader::Limits, AppendOptions, CursorWitness, Error, Fragment, FragmentIdentifier,
-    FragmentSeqNo, Garbage, GarbageCollectionOptions, LogPosition, LogWriterOptions, Manifest,
-    ManifestAndWitness, ManifestBounds, ManifestBoundsAndWitness, ManifestRefresh, Snapshot,
-    SnapshotPointer, ThrottleOptions,
+    reader::Limits, AppendOptions, CursorWitness, Error, Fragment, FragmentSeqNo, Garbage,
+    GarbageCollectionOptions, LogPosition, LogWriterOptions, Manifest, ManifestAndWitness,
+    ManifestBounds, ManifestBoundsAndWitness, ManifestRefresh, Snapshot, SnapshotPointer,
+    ThrottleOptions,
 };
 
 pub mod batch_manager;
@@ -22,43 +22,16 @@ pub use batch_manager::{BatchManager, FragmentPin};
 
 ////////////////////////////////////////// FragmentPointer /////////////////////////////////////////
 
-pub trait FragmentPointer: Clone + Send + Sync + 'static {
-    fn try_create(ident: FragmentIdentifier, pos: LogPosition) -> Option<Self>;
-    fn identifier(&self) -> FragmentIdentifier;
-    fn fragment_start(&self) -> Option<LogPosition> {
-        None
-    }
-    fn bootstrap(position: LogPosition) -> Self
-    where
-        Self: Sized;
-}
-
-impl FragmentPointer for (FragmentSeqNo, LogPosition) {
-    fn try_create(ident: FragmentIdentifier, pos: LogPosition) -> Option<Self> {
-        Some((ident, pos))
-    }
-
-    fn identifier(&self) -> FragmentIdentifier {
-        self.0
-    }
-
-    fn fragment_start(&self) -> Option<LogPosition> {
-        Some(self.1)
-    }
-
-    fn bootstrap(position: LogPosition) -> Self {
-        (FragmentSeqNo::BEGIN, position)
-    }
-}
+/// The next fragment number and the first record position in that fragment.
+pub type FragmentPointer = (FragmentSeqNo, LogPosition);
 
 ////////////////////////////////////// FragmentManagerFactory //////////////////////////////////////
 
 #[async_trait::async_trait]
 pub trait FragmentManagerFactory {
-    type FragmentPointer: FragmentPointer;
-    type Publisher: FragmentPublisher<FragmentPointer = Self::FragmentPointer>;
+    type Publisher: FragmentPublisher;
     type Consumer: FragmentConsumer;
-    type Uploader: FragmentUploader<Self::FragmentPointer>;
+    type Uploader: FragmentUploader;
 
     async fn make_publisher(&self) -> Result<Self::Publisher, Error>;
     async fn make_consumer(&self) -> Result<Self::Consumer, Error>;
@@ -87,14 +60,11 @@ pub struct UploadResult {
 }
 
 impl UploadResult {
-    pub(crate) fn publication_pending(self, pointer: &impl FragmentPointer, count: usize) -> Error {
-        let Some(start) = pointer.fragment_start() else {
-            // Without the assigned range we cannot confirm this upload.
-            return Error::LogContentionFailure;
-        };
+    pub(crate) fn publication_pending(self, pointer: &FragmentPointer, count: usize) -> Error {
+        let (seq_no, start) = *pointer;
         Error::PublicationPending(Arc::new(Fragment {
             path: self.path,
-            seq_no: pointer.identifier(),
+            seq_no,
             start,
             limit: start + count,
             num_bytes: self.num_bytes as u64,
@@ -104,11 +74,11 @@ impl UploadResult {
 }
 
 #[async_trait::async_trait]
-pub trait FragmentUploader<FP: FragmentPointer>: Send + Sync + 'static {
+pub trait FragmentUploader: Send + Sync + 'static {
     /// upload a fragment
     async fn upload_fragment(
         &self,
-        pointer: &FP,
+        pointer: &FragmentPointer,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
@@ -182,8 +152,6 @@ impl std::fmt::Debug for AppendWork {
 
 #[async_trait::async_trait]
 pub trait FragmentPublisher: Send + Sync + 'static {
-    type FragmentPointer: FragmentPointer;
-
     /// Keep the next fragment generation open while an append is prepared.
     ///
     /// `reserved_bytes` counts toward the fragment size limit until the pin is submitted or
@@ -200,8 +168,8 @@ pub trait FragmentPublisher: Send + Sync + 'static {
     /// Take enqueued work to be published.
     async fn take_work(
         &self,
-        manifest_manager: &(dyn ManifestPublisher<Self::FragmentPointer> + Sync),
-    ) -> Result<Option<(Self::FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error>;
+        manifest_manager: &(dyn ManifestPublisher + Sync),
+    ) -> Result<Option<(FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error>;
     /// Finish the previous call to take_work.
     async fn finish_write(&self);
 
@@ -213,7 +181,7 @@ pub trait FragmentPublisher: Send + Sync + 'static {
     /// upload a fragment
     async fn upload_fragment(
         &self,
-        pointer: &Self::FragmentPointer,
+        pointer: &FragmentPointer,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
@@ -283,12 +251,16 @@ pub trait FragmentConsumer: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait ManifestManagerFactory {
-    type FragmentPointer: FragmentPointer;
-    type Publisher: ManifestPublisher<Self::FragmentPointer>;
-    type Consumer: ManifestConsumer<Self::FragmentPointer>;
+    type Publisher: ManifestPublisher;
+    type Consumer: ManifestConsumer;
 
     /// The store and prefix used for initialization and every publisher.
     fn manifest_target(&self) -> (&Storage, &str);
+
+    /// Rollover policy for building a destination manifest during import.
+    fn snapshot_options(&self) -> crate::SnapshotOptions {
+        crate::SnapshotOptions::default()
+    }
 
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error>;
     async fn open_publisher(&self) -> Result<Self::Publisher, Error>;
@@ -325,7 +297,7 @@ pub type ManifestWitness = ETag;
 ///////////////////////////////////////// ManifestPublisher ////////////////////////////////////////
 
 #[async_trait::async_trait]
-pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
+pub trait ManifestPublisher: Send + Sync + 'static {
     /// Recover the manifest so that it can do work.
     async fn recover(&mut self) -> Result<(), Error>;
     /// Return a possibly-stale version of the manifest.
@@ -339,7 +311,7 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
             .next_write_timestamp())
     }
     /// Assign a timestamp for the next fragment that's going to be published on this manifest.
-    fn assign_timestamp(&self, record_count: usize) -> Option<FP>;
+    fn assign_timestamp(&self, record_count: usize) -> Option<FragmentPointer>;
     /// Reserve a fragment only if it can start at the requested position.
     /// Publishers with a mutable allocation cursor must override this method
     /// and check the condition before advancing the cursor.
@@ -347,12 +319,10 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
         &self,
         record_count: usize,
         required_start: Option<LogPosition>,
-    ) -> Result<FP, Error> {
+    ) -> Result<FragmentPointer, Error> {
         let pointer = self.assign_timestamp(record_count).ok_or(Error::LogFull)?;
-        if let (Some(required), Some(assigned)) = (required_start, pointer.fragment_start()) {
-            if required != assigned {
-                return Err(Error::LogContentionRetry);
-            }
+        if required_start.is_some_and(|required| required != pointer.1) {
+            return Err(Error::LogContentionRetry);
         }
         Ok(pointer)
     }
@@ -360,7 +330,7 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
     /// Publish a fragment previously assigned a timestamp using assign_timestamp.
     async fn publish_fragment(
         &self,
-        pointer: &FP,
+        pointer: &FragmentPointer,
         path: &str,
         messages_len: u64,
         num_bytes: u64,
@@ -410,7 +380,7 @@ pub trait ManifestPublisher<FP: FragmentPointer>: Send + Sync + 'static {
 ///////////////////////////////////////// ManifestConsumer /////////////////////////////////////////
 
 #[async_trait::async_trait]
-pub trait ManifestConsumer<FP: FragmentPointer>: Send + Sync + 'static {
+pub trait ManifestConsumer: Send + Sync + 'static {
     /// The store and prefix used for metadata reads and cursor updates.
     fn manifest_target(&self) -> (&Storage, &str);
 
@@ -521,7 +491,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl FragmentUploader<(FragmentSeqNo, LogPosition)> for RecordingUploader {
+    impl FragmentUploader for RecordingUploader {
         async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
@@ -548,8 +518,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FragmentManagerFactory for RecordingFactory {
-        type FragmentPointer = (FragmentSeqNo, LogPosition);
-        type Publisher = BatchManager<Self::FragmentPointer, RecordingUploader>;
+        type Publisher = BatchManager<RecordingUploader>;
         type Consumer = crate::S3FragmentPuller;
         type Uploader = RecordingUploader;
 
@@ -561,7 +530,6 @@ mod tests {
 
         async fn make_consumer(&self) -> Result<Self::Consumer, Error> {
             Ok(crate::S3FragmentPuller::new(
-                Default::default(),
                 Arc::new(self.storage.clone()),
                 "prefix".into(),
             ))

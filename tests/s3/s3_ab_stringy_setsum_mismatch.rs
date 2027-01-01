@@ -135,16 +135,15 @@ async fn test_ab_stringy_setsum_mismatch() {
         Condition::Fragment(fragment4.clone()),
     ];
     assert_conditions(&fragment_publisher, &postconditions).await;
-    assert!(
-        log.garbage_collect_phase1_compute_garbage(
+    let prepared = log
+        .garbage_collect_phase1_compute_garbage(
             &GarbageCollectionOptions::default(),
             Some(position2),
         )
         .await
-        .unwrap(),
-        "should have garbage"
-    );
-    log.garbage_collect_phase2_update_manifest(&GarbageCollectionOptions::default())
+        .unwrap()
+        .expect("expected a collection plan");
+    log.garbage_collect_phase2_update_manifest(&GarbageCollectionOptions::default(), &prepared)
         .await
         .unwrap();
     let postconditions = [
@@ -208,7 +207,7 @@ async fn test_ab_stringy_setsum_mismatch() {
         Condition::Fragment(fragment4.clone()),
     ];
     assert_conditions(&fragment_publisher, &postconditions).await;
-    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default())
+    log.garbage_collect_phase3_delete_garbage(&GarbageCollectionOptions::default(), &prepared)
         .await
         .unwrap();
 }

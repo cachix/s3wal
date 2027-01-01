@@ -15,6 +15,9 @@ use s3wal::{
 
 mod cleanup;
 mod contention;
+#[path = "../tests/s3/meter.rs"]
+mod meter;
+mod rollover;
 
 // Use the same isolated prefixes and optional S3 endpoint as the S3 tests.
 #[path = "../tests/s3/requests.rs"]
@@ -426,6 +429,8 @@ const PRODUCER_WORKERS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Workload {
     Standard,
+    Rollover,
+    RolloverTrace,
     Idempotency,
     Cleanup,
     Contention,
@@ -440,6 +445,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut modes = std::env::args().filter_map(|arg| match arg.as_str() {
         "--idempotency" => Some(Workload::Idempotency),
+        "--rollover-trace" => Some(Workload::RolloverTrace),
+        "--rollover" => Some(Workload::Rollover),
         "--cleanup" => Some(Workload::Cleanup),
         "--contention" => Some(Workload::Contention),
         "--sustained" => Some(Workload::Sustained),
@@ -449,7 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = modes.next().unwrap_or(Workload::Standard);
     if modes.next().is_some() {
         return Err(
-            "select only one of --idempotency, --cleanup, --contention, --sustained or --mixed"
+            "select only one of --idempotency, --rollover, --rollover-trace, --cleanup, --contention, --sustained or --mixed"
                 .into(),
         );
     }
@@ -467,12 +474,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
     let quick = std::env::args().any(|arg| arg == "--quick");
     let contention = mode == Workload::Contention;
+    if std::env::var_os("S3WAL_BENCH_TRACE").is_some() && mode != Workload::RolloverTrace {
+        return Err("S3WAL_BENCH_TRACE requires --rollover-trace".into());
+    }
+    for option in ["S3WAL_BENCH_TRIALS", "S3WAL_BENCH_ROLLOVER"] {
+        if std::env::var_os(option).is_some()
+            && !matches!(mode, Workload::Rollover | Workload::RolloverTrace)
+        {
+            return Err(format!("{option} requires --rollover or --rollover-trace").into());
+        }
+    }
     if !matches!(
         mode,
-        Workload::Contention | Workload::Mixed | Workload::Idempotency
+        Workload::Contention
+            | Workload::Mixed
+            | Workload::Idempotency
+            | Workload::Rollover
+            | Workload::RolloverTrace
     ) && std::env::var_os("S3WAL_BENCH_RTT_MS").is_some()
     {
-        return Err("S3WAL_BENCH_RTT_MS requires --contention, --mixed or --idempotency".into());
+        return Err(
+            "S3WAL_BENCH_RTT_MS requires --contention, --mixed, --rollover, --rollover-trace or --idempotency".into(),
+        );
     }
     if !contention && std::env::var_os("S3WAL_BENCH_WRITERS").is_some() {
         return Err("S3WAL_BENCH_WRITERS requires --contention".into());
@@ -499,6 +522,8 @@ async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
     let (quick_samples, full_samples) = match mode {
         Workload::Standard | Workload::Idempotency => (5, 100),
         Workload::Cleanup => (3, 20),
+        Workload::Rollover => (257, 2049),
+        Workload::RolloverTrace => (1, 2),
         Workload::Contention => (32, 256),
         Workload::Sustained => (128, 2048),
         Workload::Mixed => (3, 24),
@@ -548,6 +573,9 @@ async fn benchmark(mode: Workload) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "memory"
     };
+    if matches!(mode, Workload::Rollover | Workload::RolloverTrace) {
+        return suite.rollover(mode == Workload::RolloverTrace).await;
+    }
     if mode == Workload::Mixed {
         return suite.mixed(backend, if quick { 1 } else { 2 }).await;
     }

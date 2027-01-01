@@ -8,8 +8,8 @@ fn main() {
         eprintln!("USAGE: s3wal-construct-garbage-from-manifest MANIFEST FRAG_SEQ_NO OFFSET");
         std::process::exit(13);
     }
-    let manifest_json = std::fs::read(&args[0]).unwrap();
-    let manifest = s3wal::interfaces::s3::decode_manifest(&manifest_json).unwrap();
+    let manifest_bytes = std::fs::read(&args[0]).unwrap();
+    let manifest = s3wal::Manifest::decode(&manifest_bytes).unwrap();
     let seq_no = u64::from_str(&args[1]).unwrap();
     let offset = u64::from_str(&args[2]).unwrap();
     eprintln!("{manifest:#?}");

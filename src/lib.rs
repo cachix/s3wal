@@ -25,11 +25,11 @@ mod snapshot_cache;
 pub mod storage;
 mod writer;
 
-pub use backoff::ExponentialBackoff;
+use backoff::ExponentialBackoff;
 pub use copy::copy;
 pub use cursors::{Cursor, CursorName, CursorStore, CursorWitness, INTRINSIC_CURSOR};
 pub use destroy::destroy;
-pub use gc::{Garbage, GarbageCollector};
+pub use gc::{Garbage, GarbageCollector, PreparedGarbage};
 #[doc(hidden)]
 pub use interfaces::s3::{
     create_s3_factories, upload_fragment, ManifestManager, ManifestReader,
@@ -57,11 +57,16 @@ pub use reader::{scan_from_manifest, Limits, LogReader};
 pub use replay::{Record, RecordStream};
 pub use snapshot_cache::SnapshotCache;
 pub use storage::{ETag, Storage, StorageError};
-pub use writer::{cleanup_receipt_archive, compact_receipts, now_micros, LogWriter, MarkDirty};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use writer::now_micros;
+pub use writer::{
+    cleanup_receipt_archive, compact_receipts, compact_receipts_with_options, LogWriter, MarkDirty,
+    ReceiptCompactionOptions,
+};
 
 /// A writer backed by one S3-compatible bucket.
-pub type S3LogWriter =
-    LogWriter<(FragmentSeqNo, LogPosition), S3FragmentManagerFactory, S3ManifestManagerFactory>;
+pub type S3LogWriter = LogWriter<S3FragmentManagerFactory, S3ManifestManagerFactory>;
 
 /// Open a read-only handle to an existing log without initializing it or
 /// recovering orphan uploads. No write permission is needed for replay.
@@ -125,12 +130,13 @@ pub async fn open_with_profile(
 
 /////////////////////////////////////////////// Error //////////////////////////////////////////////
 
-/// Error captures the different error conditions that can occur when interacting with the log.
-#[derive(Clone, Debug, Default, thiserror::Error)]
+/// A log operation failed or returned an uncertain outcome.
+///
+/// For append failures, use [Error::retry_advice] before resubmitting
+/// records. Some errors report writes that are already durable.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[default]
-    #[error("success")]
-    Success,
     #[error("invalid log prefix {0:?}, expected a nonempty relative object path without a trailing slash")]
     InvalidPrefix(String),
     #[error("uninitialized log")]
@@ -139,7 +145,7 @@ pub enum Error {
     AlreadyInitialized,
     #[error("log initialization is incomplete")]
     InitializationIncomplete,
-    #[error("fragment and manifest destinations must use the same store and prefix")]
+    #[error("log targets must use the same object store client and prefix")]
     MismatchedLogTarget,
     #[error("scanned region is garbage collected")]
     GarbageCollected,
@@ -187,7 +193,7 @@ pub enum Error {
     NoSuchCursor(String),
     #[error("garbage collection: {0}")]
     GarbageCollection(String),
-    #[error("garbage collection precondition failed: manifest missing this: {0}")]
+    #[error("garbage collection precondition failed ({0})")]
     GarbageCollectionPrecondition(SnapshotPointerOrFragmentIdentifier),
     #[error("scrub error: {0}")]
     ScrubError(#[from] Box<ScrubError>),
@@ -359,8 +365,7 @@ pub enum ScrubError {
 
 //////////////////////////////////////////// LogPosition ///////////////////////////////////////////
 
-/// A log position is a pair of an offset and a timestamp.  Every record has a unique log position.
-/// A LogPosition only implements equality, which checks both offset and timestamp_us.
+/// The offset of a record or checkpoint within one log.
 #[derive(
     Clone,
     Copy,
@@ -375,8 +380,6 @@ pub enum ScrubError {
     serde::Serialize,
 )]
 pub struct LogPosition {
-    /// The offset field of a LogPosition is a strictly increasing timestamp.  It has no gaps and
-    /// spans [0, u64::MAX).
     offset: u64,
 }
 
@@ -506,34 +509,21 @@ impl From<ThrottleOptions> for ExponentialBackoff {
 
 /// SnapshotOptions control the size of snapshots and manifests.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct SnapshotOptions {
-    /// The maximum number of outbound snapshot pointers to embed in a snapshot or manifest.
-    #[serde(default = "SnapshotOptions::default_snapshot_rollover_threshold")]
+    /// Group this many consecutive pointers of the same depth into a parent.
     pub snapshot_rollover_threshold: usize,
-    /// The maximum number of fragment pointers to embed in a snapshot or manifest.
-    #[serde(default = "SnapshotOptions::default_fragment_rollover_threshold")]
+    /// Group this many direct fragments into a leaf, leaving a nonempty tail.
     pub fragment_rollover_threshold: usize,
-}
-
-impl SnapshotOptions {
-    /// Corresponds to [SnapshotOptions::snapshot_rollover_threshold], or the number of snapshot
-    /// pointers to embed in a snapshot or manifest.
-    fn default_snapshot_rollover_threshold() -> usize {
-        (1 << 18) / SnapshotPointer::JSON_SIZE_ESTIMATE
-    }
-
-    /// Corresponds to [SnapshotOptions::fragment_rollover_threshold], or the number of fragment
-    /// pointers to embed in a snapshot or manifest.
-    fn default_fragment_rollover_threshold() -> usize {
-        (1 << 19) / Fragment::JSON_SIZE_ESTIMATE
-    }
 }
 
 impl Default for SnapshotOptions {
     fn default() -> Self {
-        SnapshotOptions {
-            snapshot_rollover_threshold: Self::default_snapshot_rollover_threshold(),
-            fragment_rollover_threshold: Self::default_fragment_rollover_threshold(),
+        // About 6 KiB per full level in the binary root. Smaller groups
+        // lower write traffic but increase cold scan and snapshot requests.
+        Self {
+            snapshot_rollover_threshold: 128,
+            fragment_rollover_threshold: 128,
         }
     }
 }
@@ -647,7 +637,10 @@ pub enum Profile {
     /// Periodically let competing writers catch up after a burst of writes.
     /// Refresh the manifest before claiming an idempotency key. After a
     /// keyed slot conflict, briefly wait and check for publication before
-    /// attempting recovery. Under contention, use short-lived advisory tickets.
+    /// attempting recovery. Check admission for wide keyed batches
+    /// (more than 16 candidates) and for smaller writes under contention.
+    /// A returning wide writer can skip ticket writes when the queue
+    /// is empty and the log still ends at its last publication.
     MultiWriter,
 }
 
@@ -837,9 +830,6 @@ pub struct Fragment {
 }
 
 impl Fragment {
-    /// An estimate on the number of bytes required to serialize this object as JSON.
-    pub const JSON_SIZE_ESTIMATE: usize = 256;
-
     pub fn possibly_contains_position(&self, position: LogPosition) -> bool {
         LogPosition::contains_offset(self.start, self.limit, position.offset)
     }
@@ -928,94 +918,6 @@ pub fn fragment_path(prefix: &str, path: &str) -> String {
     format!("{prefix}/{path}")
 }
 
-////////////////////////////////////////// LogWriterTrait //////////////////////////////////////////
-
-/// Trait that provides a type-erased interface to LogWriter.
-#[async_trait::async_trait]
-pub trait LogWriterTrait: std::fmt::Debug + Send + Sync + 'static {
-    /// Keep the next fragment open while an append is prepared.  Waits for the active fragment
-    /// to publish and for the reservation to fit in the open generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the writer cannot open or is shutting down.
-    async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error>;
-
-    /// Append a single message with options and preserve typed contention semantics.
-    async fn append_with_options_outcome(
-        &self,
-        message: Vec<u8>,
-        options: Option<AppendOptions>,
-    ) -> Result<AppendOutcome, Error> {
-        classify_append_result(self.append_with_options(message, options).await)
-    }
-
-    /// Append a single message to the log.
-    async fn append(&self, message: Vec<u8>) -> Result<LogPosition, Error> {
-        self.append_with_options(message, None).await
-    }
-
-    /// Append a single message to the log with options.
-    async fn append_with_options(
-        &self,
-        message: Vec<u8>,
-        options: Option<AppendOptions>,
-    ) -> Result<LogPosition, Error>;
-
-    /// Append multiple messages to the log atomically.
-    async fn append_many(&self, messages: Vec<Vec<u8>>) -> Result<LogPosition, Error> {
-        self.append_many_with_options(messages, None, None).await
-    }
-
-    /// Append multiple messages atomically, optionally to a pinned fragment generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the append is invalid, rejected, throttled, or cannot be made
-    /// durable.
-    async fn append_many_with_options(
-        &self,
-        messages: Vec<Vec<u8>>,
-        options: Option<AppendOptions>,
-        pin: Option<FragmentPin>,
-    ) -> Result<LogPosition, Error>;
-
-    /// Returns a possibly-stale copy of the manifest with a witness for verification.
-    async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error>;
-
-    /// Returns a reader for this log writer.
-    async fn reader(&self, options: LogReaderOptions) -> Result<Arc<dyn LogReaderTrait>, Error>;
-
-    /// Perform phase 1 of garbage collection: compute garbage.
-    ///
-    /// Returns true if there is garbage to collect.
-    async fn garbage_collect_phase1_compute_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error>;
-
-    /// Perform phase 2 of garbage collection: update the manifest.
-    async fn garbage_collect_phase2_update_manifest(
-        &self,
-        options: &GarbageCollectionOptions,
-    ) -> Result<(), Error>;
-
-    /// Perform phase 3 of garbage collection: delete garbage files.
-    ///
-    async fn garbage_collect_phase3_delete_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-    ) -> Result<(), Error>;
-
-    /// Perform all three phases of garbage collection in sequence.
-    async fn garbage_collect(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<(), Error>;
-}
-
 fn classify_append_result(result: Result<LogPosition, Error>) -> Result<AppendOutcome, Error> {
     match result {
         Ok(position) => Ok(AppendOutcome::Committed(position)),
@@ -1025,271 +927,6 @@ fn classify_append_result(result: Result<LogPosition, Error>) -> Result<AppendOu
             Ok(AppendOutcome::Contended(AppendContention::Indeterminate))
         }
         Err(error) => Err(error),
-    }
-}
-
-#[async_trait::async_trait]
-impl<
-        P: interfaces::FragmentPointer,
-        FP: interfaces::FragmentManagerFactory<FragmentPointer = P> + Send + Sync + 'static,
-        MP: interfaces::ManifestManagerFactory<FragmentPointer = P> + Send + Sync + 'static,
-    > LogWriterTrait for LogWriter<P, FP, MP>
-where
-    FP::Consumer: 'static,
-    MP::Consumer: 'static,
-{
-    async fn append_with_options(
-        &self,
-        message: Vec<u8>,
-        options: Option<AppendOptions>,
-    ) -> Result<LogPosition, Error> {
-        LogWriter::append_with_options(self, message, options).await
-    }
-
-    async fn append_many_with_options(
-        &self,
-        messages: Vec<Vec<u8>>,
-        options: Option<AppendOptions>,
-        pin: Option<FragmentPin>,
-    ) -> Result<LogPosition, Error> {
-        LogWriter::append_many_with_options(self, messages, options, pin).await
-    }
-
-    async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
-        LogWriter::acquire_fragment_pin(self, reserved_bytes).await
-    }
-
-    async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error> {
-        LogWriter::manifest_and_witness(self).await
-    }
-
-    async fn reader(&self, options: LogReaderOptions) -> Result<Arc<dyn LogReaderTrait>, Error> {
-        let reader = LogWriter::reader(self, options).await?;
-        Ok(Arc::new(reader))
-    }
-
-    async fn garbage_collect_phase1_compute_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
-        LogWriter::garbage_collect_phase1_compute_garbage(self, options, keep_at_least).await
-    }
-
-    async fn garbage_collect_phase2_update_manifest(
-        &self,
-        options: &GarbageCollectionOptions,
-    ) -> Result<(), Error> {
-        LogWriter::garbage_collect_phase2_update_manifest(self, options).await
-    }
-
-    async fn garbage_collect_phase3_delete_garbage(
-        &self,
-        options: &GarbageCollectionOptions,
-    ) -> Result<(), Error> {
-        LogWriter::garbage_collect_phase3_delete_garbage(self, options).await
-    }
-
-    async fn garbage_collect(
-        &self,
-        options: &GarbageCollectionOptions,
-        keep_at_least: Option<LogPosition>,
-    ) -> Result<(), Error> {
-        LogWriter::garbage_collect(self, options, keep_at_least).await
-    }
-}
-
-////////////////////////////////////////// LogReaderTrait //////////////////////////////////////////
-
-/// Trait that provides a type-erased interface to LogReader.
-#[async_trait::async_trait]
-pub trait LogReaderTrait: std::fmt::Debug + Send + Sync + 'static {
-    /// Verify that the reader would read the same manifest as the one provided in
-    /// manifest_and_witness, but do it in a way that doesn't load the whole manifest.
-    async fn verify(&self, manifest_and_witness: &ManifestAndWitness) -> Result<bool, Error>;
-
-    /// Load and return the manifest.
-    async fn manifest(&self) -> Result<Option<Manifest>, Error>;
-
-    /// Load and return the manifest with its witness.
-    async fn manifest_and_witness(&self) -> Result<Option<ManifestAndWitness>, Error>;
-
-    /// Load and return manifest bounds with their witness.
-    async fn manifest_bounds_and_witness(&self) -> Result<Option<ManifestBoundsAndWitness>, Error>;
-
-    /// Return the oldest timestamp in the log.
-    async fn oldest_timestamp(&self) -> Result<LogPosition, Error>;
-
-    /// Return the next write timestamp (the position where the next write will be placed).
-    async fn next_write_timestamp(&self) -> Result<LogPosition, Error>;
-
-    /// Scan fragments from a given position with limits.
-    async fn scan(&self, from: LogPosition, limits: reader::Limits)
-        -> Result<Vec<Fragment>, Error>;
-
-    /// Scan fragments from a given position using a backend-specific partial path when available.
-    async fn scan_partial(
-        &self,
-        from: LogPosition,
-        limits: reader::Limits,
-    ) -> Result<Option<Vec<Fragment>>, Error>;
-
-    /// Scan fragments using a cached manifest.
-    ///
-    /// This differs from scan in that it takes a loaded manifest.
-    async fn scan_with_cache(
-        &self,
-        manifest: &Manifest,
-        from: LogPosition,
-        limits: reader::Limits,
-        short_read: &mut bool,
-    ) -> Result<Vec<Fragment>, Error>;
-
-    /// Read a fragment and return its contents.
-    async fn read_records(
-        &self,
-        fragment: &Fragment,
-    ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
-
-    /// Read bytes from the fragment.
-    async fn read_bytes(&self, fragment: &Fragment) -> Result<Arc<Vec<u8>>, Error>;
-
-    /// Parse fragment bytes previously returned by read_bytes.
-    async fn parse_records(
-        &self,
-        bytes: &[u8],
-        starting_log_position: LogPosition,
-    ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
-
-    /// Parse fragment bytes previously returned by read_bytes, skipping setsum computation.
-    async fn parse_records_fast(
-        &self,
-        bytes: &[u8],
-        starting_log_position: LogPosition,
-    ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error>;
-
-    /// Scrub the log to verify its integrity.
-    async fn scrub(&self, limits: reader::Limits) -> Result<ScrubSuccess, Vec<Error>>;
-
-    /// Load the intrinsic cursor position.
-    ///
-    /// Returns `Ok(Some(position))` if an intrinsic cursor has been set, or `Ok(None)` if no
-    /// intrinsic cursor exists yet.
-    async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error>;
-
-    /// Update the intrinsic cursor using an init-or-swap pattern.
-    ///
-    /// When `allow_rollback` is false and the existing cursor is already ahead of `position`, the
-    /// update is skipped and `Ok(None)` is returned.  Otherwise returns `Ok(Some(witness))`.
-    async fn update_intrinsic_cursor(
-        &self,
-        position: LogPosition,
-        epoch_us: u64,
-        writer: &str,
-        allow_rollback: bool,
-    ) -> Result<Option<CursorWitness>, Error>;
-}
-
-#[async_trait::async_trait]
-impl<
-        P: interfaces::FragmentPointer,
-        FC: interfaces::FragmentConsumer,
-        MC: interfaces::ManifestConsumer<P>,
-    > LogReaderTrait for LogReader<P, FC, MC>
-{
-    async fn verify(&self, manifest_and_witness: &ManifestAndWitness) -> Result<bool, Error> {
-        LogReader::verify(self, manifest_and_witness).await
-    }
-
-    async fn manifest(&self) -> Result<Option<Manifest>, Error> {
-        LogReader::manifest(self).await
-    }
-
-    async fn manifest_and_witness(&self) -> Result<Option<ManifestAndWitness>, Error> {
-        LogReader::manifest_and_witness(self).await
-    }
-
-    async fn manifest_bounds_and_witness(&self) -> Result<Option<ManifestBoundsAndWitness>, Error> {
-        LogReader::manifest_bounds_and_witness(self).await
-    }
-
-    async fn oldest_timestamp(&self) -> Result<LogPosition, Error> {
-        LogReader::oldest_timestamp(self).await
-    }
-
-    async fn next_write_timestamp(&self) -> Result<LogPosition, Error> {
-        LogReader::next_write_timestamp(self).await
-    }
-
-    async fn scan(
-        &self,
-        from: LogPosition,
-        limits: reader::Limits,
-    ) -> Result<Vec<Fragment>, Error> {
-        LogReader::scan(self, from, limits).await
-    }
-
-    async fn scan_partial(
-        &self,
-        from: LogPosition,
-        limits: reader::Limits,
-    ) -> Result<Option<Vec<Fragment>>, Error> {
-        LogReader::scan_partial(self, from, limits).await
-    }
-
-    async fn scan_with_cache(
-        &self,
-        manifest: &Manifest,
-        from: LogPosition,
-        limits: reader::Limits,
-        short_read: &mut bool,
-    ) -> Result<Vec<Fragment>, Error> {
-        LogReader::scan_with_cache(self, manifest, from, limits, short_read).await
-    }
-
-    async fn read_records(
-        &self,
-        fragment: &Fragment,
-    ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::read_records(self, fragment).await
-    }
-
-    async fn read_bytes(&self, fragment: &Fragment) -> Result<Arc<Vec<u8>>, Error> {
-        LogReader::read_bytes(self, fragment).await
-    }
-
-    async fn parse_records(
-        &self,
-        bytes: &[u8],
-        starting_log_position: LogPosition,
-    ) -> Result<(Setsum, Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::parse_records(self, bytes, starting_log_position).await
-    }
-
-    async fn parse_records_fast(
-        &self,
-        bytes: &[u8],
-        starting_log_position: LogPosition,
-    ) -> Result<(Vec<(LogPosition, Vec<u8>)>, u64, u64), Error> {
-        LogReader::parse_records_fast(self, bytes, starting_log_position).await
-    }
-
-    async fn scrub(&self, limits: reader::Limits) -> Result<ScrubSuccess, Vec<Error>> {
-        LogReader::scrub(self, limits).await
-    }
-
-    async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
-        LogReader::load_intrinsic_cursor(self).await
-    }
-
-    async fn update_intrinsic_cursor(
-        &self,
-        position: LogPosition,
-        epoch_us: u64,
-        writer: &str,
-        allow_rollback: bool,
-    ) -> Result<Option<CursorWitness>, Error> {
-        LogReader::update_intrinsic_cursor(self, position, epoch_us, writer, allow_rollback).await
     }
 }
 

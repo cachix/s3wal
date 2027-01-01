@@ -240,3 +240,27 @@ async fn resource_plateau() {
     }
     log.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn maintenance_uses_the_open_log_and_respects_shutdown() {
+    let store = Arc::new(InMemory::new());
+    let orders = s3wal::open(store.clone(), "orders").await.unwrap();
+    let other = s3wal::open(store, "other").await.unwrap();
+    let first = orders.append_once("a", vec![1]).await.unwrap();
+    other.append_once("a", vec![2]).await.unwrap();
+    assert_eq!(orders.compact_receipts().await.unwrap(), 1);
+    assert_eq!(orders.compact_receipts().await.unwrap(), 0);
+    assert_eq!(orders.cleanup_receipt_archive().await.unwrap(), 0);
+    assert_eq!(orders.append_once("a", vec![1]).await.unwrap(), first);
+    assert_eq!(other.compact_receipts().await.unwrap(), 1);
+    orders.shutdown().await.unwrap();
+    assert!(matches!(
+        orders.compact_receipts().await,
+        Err(s3wal::Error::LogClosed)
+    ));
+    assert!(matches!(
+        orders.cleanup_receipt_archive().await,
+        Err(s3wal::Error::LogClosed)
+    ));
+    other.close().await.unwrap();
+}

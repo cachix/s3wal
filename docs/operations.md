@@ -53,7 +53,10 @@ you need. Use `Limits` to bound work on long logs. A record limit of zero
 selects no fragments. A positive limit includes the whole fragment
 containing the last requested record. Pass a flag initialized to `false`
 to `scan_with_cache`. It sets `short_read` if a limit leaves any later
-fragments unread.
+fragments unread. A file limit of zero skips all snapshot reads. A byte
+limit still returns the first matching fragment if it alone exceeds the
+budget. The reader stops traversing the tree once the limit is satisfied.
+Use an unlimited scrub to verify the entire retained range.
 
 Use `s3wal::open_reader(store, prefix).await?` for replay with read-only
 credentials. It returns `Error::UninitializedLog` for a missing manifest.
@@ -65,10 +68,18 @@ An initialized empty log is a valid copy source. If the source manifest
 is missing, `copy` returns `Error::UninitializedLog` and leaves the destination
 untouched. Retry with the same destination once the source is available.
 
+Copy reads one fixed source manifest and includes the whole fragment
+containing the requested offset. Keep a cursor at that offset until copy
+finishes if collection can run concurrently. Copy reads up to 256 fragment
+descriptors per page and transfers up to eight fragments or 4 MiB of
+encoded data per batch. A larger fragment travels alone. Decoded records
+and upload buffers add to memory use. The importer builds snapshots using
+the destination rollover settings before publishing the root.
+
 Use a fresh destination prefix and the paired factories returned by
 `create_s3_factories`. For a nonempty import, `copy` and
 `LogWriter::bootstrap` reserve the destination by creating
-`manifest/MANIFEST` with a unique `s3wal-initializing` marker. If the
+`manifest/MANIFEST` with a unique binary reservation marker. If the
 key already exists, the import returns `Error::AlreadyInitialized`
 before uploading any fragments. Empty imports create the final manifest
 directly.
@@ -242,9 +253,12 @@ log prefix. A different payload returns `Error::IdempotencyConflict`.
 Empty keys are rejected. A key protects one append. Consumers still need
 to checkpoint their own side effects.
 
-Each new key uses a small persistent receipt stored under
-`idempotency/v1/<SHA-256 of key>`. The writer creates the receipt
-conditionally before uploading, then updates it by ETag after publication.
+Each key has a receipt row in a [shared page](DESIGN.md#retry-identity-and-receipts)
+under `idempotency/claims/`. The writer claims the row before uploading.
+After publication it stores the answer in that page or in an immutable
+[batch receipt](#compact-completed-receipts) under `idempotency/groups/`.
+Compaction moves both forms of completion to the archive.
+
 A pending receipt fixes the payload digest, position, sequence number,
 timestamp and upload ID. A retry can reconstruct the exact upload. Before
 completing or moving a pending claim based on a published fragment, the
@@ -254,15 +268,17 @@ pending. Only a different verified upload at the reserved position permits
 a move. Ordinary appends keep their usual batching and make no receipt
 requests.
 
-An active `Latency` or `Throughput` writer normally uses four conditional
-PUTs and one conditional manifest GET for a new key. After creating the
-receipt, the writer checks the manifest for a newer archive or a peer's
-publication. If the proposed slot has already been published, the writer
-reconciles the claim without attempting to recreate that fragment.
+An active `Latency` or `Throughput` writer with a new or current cached page
+normally uses four conditional PUTs and one conditional manifest GET for
+a fresh key. After creating the receipt, the writer checks the manifest
+for a newer archive or a peer's publication. If the proposed slot has
+already been published, the writer reconciles the claim without
+attempting to recreate that fragment.
 After a second of inactivity it reads a fresh manifest before claiming
 a key. Choose `MultiWriter` for independent writers sharing a log. This
 profile always refreshes the manifest before a claim, at the cost of one
-additional GET.
+additional GET. Whenever that read reveals a newer archive, the writer
+checks it before writing any claim for the key.
 
 If another upload occupies the same slot, `MultiWriter` gives the owner
 time to publish a snapshot and manifest. It waits twice the duration of
@@ -281,12 +297,36 @@ additional move doubles the window up to 16 times the PUT duration,
 with a ceiling of 250 ms per pause. The first conflict and recovery
 of an orphan with an unchanged ETag incur no extra delay.
 
-Under contention, `MultiWriter` creates short-lived tickets under
-`admission/`. Writers use LIST to find their place in the queue.
+### Admission for keyed writers
+
+`MultiWriter` uses short-lived tickets under `admission/`. With more
+than 16 candidates left to claim, the first wide batch joins the queue
+before claiming pages. This [reduces competition at startup](../benchmarks/results.md#queueing-before-wide-claims).
+Smaller writes use tickets after signs of contention. For a single
+producer, use `Latency` to avoid ticket requests.
+
+After a solo wide batch succeeds on its first attempt, the same handle
+can [skip the next ticket PUT and DELETE](../benchmarks/results.md#checking-for-an-idle-queue).
+It lists the queue in parallel with its fresh manifest GET. The queue
+must be empty and the tail must still equal the end of its own batch.
+If either check fails, the writer discards the reads, takes a ticket
+and reads the manifest again after admission. A new writer can still
+arrive after the check. If it wins the slot, the original writer can
+queue before moving its claims.
+
+Writers use LIST to find their place in the queue.
 As they move forward, they estimate how long a turn takes and space
 out checks based on the number of tickets ahead. A writer with just
-one ticket ahead polls that ticket with HEAD, then checks the order
-again with LIST before advancing or clearing a stalled ticket.
+one ticket ahead waits 2 ms before each HEAD of that ticket. This
+[increased throughput in local tests](../benchmarks/results.md#separating-conditional-reads-and-ticket-polling)
+at the cost of more requests. The writer rechecks the order with LIST
+before advancing or clearing a stalled ticket.
+
+All HEAD requests for that predecessor share a two-second deadline
+from the first LIST that returned it. If a HEAD is still pending then,
+the writer cancels the read and lists the queue again. The timeout
+alone never triggers a prefetch or ticket deletion. The following
+LIST can still take longer than two seconds.
 
 When HEAD reports that the ticket is gone, the waiting writer can
 fetch the manifest and check receipts during that final LIST. If an
@@ -299,8 +339,11 @@ before acknowledging the caller. A retry can finish the same receipt.
 Tickets are advisory. A failed request, abandoned ticket, clock skew
 or an unusually slow writer can reduce fairness. Writers can skip the
 queue after 15 seconds without improving their position or after
-60 seconds overall. They can remove an unchanged head after two
-seconds, then check which ticket is next.
+60 seconds overall. The immediate successor can remove an unchanged
+head after two seconds. Writers farther back wait four seconds so the
+successor has time to remove it. This also lets them recover if the
+successor stopped. A confirming LIST must start after the applicable
+interval. Writers check the order again after removing a ticket.
 A cancelled caller may leave a ticket until further contention or log
 destruction. Fragment creation and manifest ETags still decide ownership.
 
@@ -312,17 +355,24 @@ proves a proposed batch slot has already been published also saves a
 failed upload.
 
 The writer remembers up to 256 recent key hashes to decide whether to read
-the receipt first. Each retry refreshes the key's place in that history.
-Before compaction, the stored receipt always determines the result. A recent completed key
-takes one GET. After reopening or eviction, a retry
-usually tries to create the receipt first, then reads it on conflict.
-See the [request counts](../benchmarks/results.md#idempotent-writes).
+the page first. A recent retry typically takes one GET before compaction.
+The writer caches up to 64 primary pages and 256 empty first-level
+overflow pages for conditional reads and writes. Calling
+`compact_receipts` on the same handle can [save a failed PUT and a GET
+per reused page](../benchmarks/results.md#reusing-claim-pages-after-compaction).
+Compaction skips the cache update if a keyed writer is busy. A separate
+maintenance process cannot update the writer's cache.
+A conditional GET avoids transferring and decoding unchanged pages.
+A cold writer can try to create a page that already exists.
+A stale page can fail its ETag check. Both cases require a fresh GET.
+Retries always check durable state before returning a position.
 
 ### When collection overtakes a retry
 
 A completed receipt returns the original position even after garbage
-collection removes the record. A pending receipt needs the fragment to
-verify which upload won. Once the manifest retires that fragment, retries
+collection removes the record. A pending row can reference a completed
+batch. Without a durable answer a retry needs the fragment to verify
+which upload won. Once the manifest retires that fragment, retries
 can no longer use it, even if the object is still in the bucket. The writer
 checks whether another writer completed the receipt or moved the claim
 before returning `Error::IdempotencyExpired`.
@@ -374,18 +424,53 @@ identical pair returns the same position twice. Conflicting uses of a
 key within one call are rejected before writing. Both APIs reject empty
 batches.
 
-For an active, uncontended latency writer, one batch key takes four PUTs
-and one conditional GET. With
-`n` fresh independent keys, the writer claims each key, publishes one
-fragment and its manifest, then completes each receipt. That takes
-`2n + 2` PUTs and one conditional GET. See the [RustFS measurements](../benchmarks/results.md#batching-keyed-writes).
+On an active, uncontended `Latency` writer, one batch key takes four PUTs
+and one conditional GET. For fresh independent keys touching `p` new
+or current primary pages, the cost includes one manifest GET, the
+fragment PUT, the manifest PUT and the following receipt writes.
+
+| First-attempt publication without rollover | Receipt writes | Total PUTs |
+| --- | --- | --- |
+| 17 to 4,096 candidates touching at least 16 primary pages | One claim per page and one shared completion | `p + 3` |
+| Other fresh batches | One claim and one completion per page | `2p + 2` |
+
+With up to 16 distinct keys left to claim, the writer normally checks
+the manifest after claiming. Larger batches read it first so a stale
+writer can [resolve archived keys without writing claim pages](../benchmarks/results.md#checking-the-archive-before-claiming).
+If every primary page accepts all its keys on the first conditional
+write without a page read, that [one manifest read suffices](../benchmarks/results.md#manifest-reads-for-new-batches).
+Cold pages and conflicts add requests. The writer can still share
+completion after a reload if every primary inserts all its proposed
+rows and the batch wins its original slot. An existing row, overflow
+or a move requires page completion. Sharing the receipt reduced
+the first 128-key batch from 120 to 62 PUTs in the
+[local RustFS comparison](../benchmarks/results.md#sharing-batch-completion).
+Budget for more receipt bytes until compaction and an extra GET on a
+cold retry of a member whose answer is still in a batch receipt.
+
+For wide batches on one log, distinct keys can still compete for the
+same claim pages. In the [local 128-key trials](../benchmarks/results.md#queueing-before-wide-claims),
+early ticket admission let four writers share completion on all 48
+batches. A single writer had the lowest p95 latency. Budget for page
+completion and larger pending rows when several writers append
+concurrently. A writer can shorten a pending member on its next
+conditional PUT when the key, payload and position match a cached
+answer and no rows were retired. This [reduced receipt bytes by 32%](../benchmarks/results.md#reusing-completed-rows-on-reload)
+before compaction with two alternating writers.
+
+After waiting behind a ticket, a `MultiWriter` batch eligible for shared
+completion [reads primary pages before writing](../benchmarks/results.md#mixed-batch-sizes)
+if the latest fragment contains at least 48 records. Budget for one
+GET per unsealed primary and a manifest recheck. This avoids many
+failed PUTs when the previous writer changed most pages. It can cost
+extra reads when the batches touch different pages.
 
 With `MultiWriter`, losing a slot can trigger a [group retry](../benchmarks/results.md#keyed-writer-fairness).
 The writer checks the published fragment against the batch upload ID and
 every member's individual upload ID. Only an unrelated winner lets it
-move the group. Every moved receipt must pass its ETag check before the
-new upload. If only some receipts move, each key remains independently
-recoverable. The writer can also finish a pending shared key separately
+move the group. Each moved row must match the original claim under a page
+ETag check before the new upload. If only some receipts move, each key
+remains independently recoverable. The writer can also finish a pending shared key separately
 while keeping other new records together.
 
 Each pending key in a shared fragment identifies the upload and its
@@ -397,35 +482,107 @@ expired even when they shared the same fragment.
 
 Run `compact_receipts` alongside appends, readers and garbage collection.
 It keeps completed keys indefinitely, even after collection removes the
-original data. It preserves pending claims unless the key is already in
-the archive. This clears redundant claims left by interrupted writers.
+original data. It retires a pending row only after the archive holds
+the answer, including answers from a shared batch receipt.
 
 ```rust
-let storage = s3wal::Storage::new(store.clone());
-let retired = s3wal::compact_receipts(&storage, "orders").await?;
+let retired = log.compact_receipts().await?;
 ```
 
+The writer methods use the log's existing store and prefix. For separate
+maintenance jobs, the free functions `s3wal::compact_receipts` and
+`s3wal::cleanup_receipt_archive` take a `&Storage` and a prefix.
+
 The compactor needs list, read, conditional write and delete access.
-It streams individual receipts in groups of up to 8,192 keys to retire.
-It rewrites affected pages and their parent directories. The manifest
-ETag update commits each group. Its archive digest identifies the new
-generation. A writer checks the generation after creating a claim and
-before uploading, so a delayed claim cannot reuse an archived key.
+It lists `idempotency/groups/` on each pass and reads each batch
+receipt once. It combines up to 8,192 entries at a time with rows from
+claim pages. A manifest ETag update publishes the changed archive before
+the compactor deletes batch receipts or removes rows from claim pages.
+Removing rows advances a counter stored on each affected page.
+Unless the first conditional writes [prove the keys were absent](recovery.md#independently-keyed-batches)
+at the pre-claim read, the writer checks for a newer archive after
+claiming and before uploading. A delayed claim cannot reuse an archived
+key. When a batch finds archived keys at this check, the writer groups their
+removal by claim page and preserves pending neighbors. If cleanup is
+interrupted, a later compaction can finish it.
+
+Each primary page holds up to 128 rows. A full page seals on overflow
+and subsequent new keys use child pages. Empty pages remain in the
+store. An unsealed page can accept new rows. A sealed page routes
+future writers to its children. **Keep these objects even when empty.**
+A scan pays one GET per page, including empty pages. The number of
+pages can grow after large bursts between compactions. A shared page
+also means unrelated keys can compete for the same ETag.
+
+The default limit is 32 concurrent claim page GETs during scanning
+and 32 conditional page updates during retirement. These phases run
+sequentially and share the storage handle's request limit with writers.
+If appends slow down, try a lower limit and measure both append latency
+and the number of receipts retired per second.
+
+```rust
+let limit = std::num::NonZeroUsize::new(16).unwrap();
+let options = s3wal::ReceiptCompactionOptions::default().with_page_concurrency(limit);
+let retired = log.compact_receipts_with_options(options).await?;
+```
+
+The same limit applies through
+`s3wal::compact_receipts_with_options(&store, prefix, options).await?`.
+Values above 32 use 32. The limit applies only to this call. Obsolete
+archive objects and archived batch receipts use serial delete batches
+of up to 1,000 paths.
+If retirement stops after publication, retries of archived keys still
+return their original positions. Repeat compaction to finish retirement.
+
+With no pending runs, the compactor updates the tree directly if it has
+at most two leaves or every incoming key exceeds the tree's largest
+key. Other updates accumulate in immutable sorted runs. At 65,536 keys
+the compactor merges the runs into the tree. A shallow tree with at
+most 16 leaves finishes in one step. Larger trees merge one sorted
+range immediately and the remaining seven over subsequent groups.
+
+Keep the job on its regular schedule. A call that finds no new receipts
+checks the manifest and any archive root, advances one pending range
+if present, and can return zero even when it rewrites pages. If writes
+stop just after the merge starts, up to seven further calls finish it.
+All keys remain searchable between calls. A single call that processes
+many groups can advance multiple ranges. The [measured I/O per step](../benchmarks/results.md#distributed-receipt-updates)
+depends on the distribution of keys and the size of the tree.
+
+Each compactor can retain up to 64 verified objects totaling at most
+8 MiB of buffer capacity during a merge proposal. This saves repeat
+GETs after duplicate checks. Those checks can read four sibling objects
+at once. Budget separately for these reads, decoded entries, the incoming
+group and the writer's lookup cache.
 
 Concurrent merges are safe. Prefer one scheduled job to limit duplicate
-work. The return value counts receipts submitted for deletion. Overlapping
+work. The return value counts logical rows submitted for retirement. Overlapping
 runs can count a key twice. Repeat after interruption or contention to
 finish retiring published receipts. A crash or an ambiguous publication
 can strand unreferenced archive objects. Reclaim them with
 [`cleanup_receipt_archive`](#reclaim-abandoned-archive-objects).
 
-Each SHA-256 verified leaf holds up to 4,096 entries. A directory has up to
-16 children, with Bloom filters above the leaves to skip most absent keys.
-Each writer caches up to 16 directories and four leaves. See the
-[archive benchmark](../benchmarks/results.md#incremental-receipt-archive).
+Each SHA-256 verified leaf holds up to 4,096 entries. Below the root,
+directories group up to eight leaves with their Bloom filters.
+Shallow roots can hold 16 leaves. Higher levels
+route to up to 64 directories each. This reduces the bytes a cold writer
+reads but can add directory requests to small merges and cleanup.
+Each writer caches one root, up to 32 other directories, four leaves
+and four batch receipts.
+Repeated calls to `log.compact_receipts()` can reuse unchanged directories
+from that cache for duplicate checks. The free function shares directories
+only across groups in the same call. The first cold group still pays for
+loading them. A working set larger than 32 can evict entries before reuse.
 
-Always restore the manifest, archive, individual receipts, cursors, fragments
-and snapshots from the same point in time. Restoring an older manifest
+The root holds the run filters. Full run pages can use smaller XOR
+filters alongside Bloom filters. A false positive costs a page read
+unless the page is already cached. Reuse an open writer across retries to
+amortize the first root read. See the
+[cold lookup measurements](../benchmarks/results.md#cold-receipt-lookups).
+
+Always restore the manifest, archive, claim pages, batch receipts,
+cursors, fragments and snapshots from the same point in time.
+Restoring an older manifest
 alone can discard idempotency history. A record-only copy starts a fresh
 key namespace. Do not apply a TTL to receipts. Bounded retention would allow
 a late retry to create a second record.
@@ -438,11 +595,11 @@ as [online compaction](#compact-completed-receipts). Writers, collectors
 and other compactors can stay online.
 
 ```rust
-let removed = s3wal::cleanup_receipt_archive(&storage, "orders").await?;
+let removed = log.cleanup_receipt_archive().await?;
 ```
 
 Cleanup lists up to 16,384 names at a time, then walks the current
-directories to exclude live objects. It reads no leaf payloads during
+tree and runs to exclude live objects. It reads no leaf payloads during
 this check. If candidates remain, it publishes a fresh archive root
 before deleting them. A competing publication forces a fresh check.
 A clean pass makes no writes. If the first compaction crashed before
@@ -565,9 +722,32 @@ letters, digits and underscores. Deserialization follows the same rules as
 `CursorName::new`. If an existing cursor has an invalid name, collection
 stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
-When the cutoff exceeds the end of the collector's cached manifest, the
-collector checks the latest manifest before planning or applying a saved
-plan. If a source snapshot disappears during planning, the collector
+Prefer `log.garbage_collect(&options, keep_at_least).await?` for routine
+collection. If readers need time to finish using retired fragments, use
+the split phases on every collector. Retain the `PreparedGarbage` value
+returned by phase one through publication and deletion.
+
+```rust
+if let Some(plan) = log.garbage_collect_phase1_compute_garbage(&options, keep_at_least).await? {
+    log.garbage_collect_phase2_update_manifest(&options, &plan).await?;
+    tokio::time::sleep(reader_grace_period).await;
+    log.garbage_collect_phase3_delete_garbage(&options, &plan).await?;
+}
+```
+
+Both phases require the same object store client and prefix. Handles can
+share a cloned client. A different target returns `MismatchedLogTarget`.
+If another collector replaces or cancels the plan, publication and deletion
+return `GarbageCollectionPrecondition`. If the plan is already cleared, a
+retry succeeds only when the persisted manifest confirms its bounds and
+digest. After a restart or a precondition failure, start again with the
+original retention bound and wait the full grace period after publication.
+Routine collection and `cleanup_retired_fragments` do not wait for readers.
+
+Before planning from an empty slot, the collector conditionally refreshes
+the manifest even if the cutoff falls inside its cached range. Another
+collector can advance the oldest retained position without moving the tail.
+If a source snapshot disappears during planning, the collector
 retries once when it can verify that the retention boundary advanced.
 If an active append prevents adoption of the required view, retry
 collection after `Error::Backoff`. If a conditional manifest update loses
@@ -693,8 +873,8 @@ fixed set. No prefix, writer ID or application key is attached.
 | `s3wal.store.bytes` | Payload bytes submitted to PUT or received by GET |
 | `s3wal.queue.depth` | Queue samples on enqueue and number of older tickets during admission |
 | `s3wal.reader.lag` | Records remaining in the observed manifest at each scan boundary |
-| `s3wal.maintenance.objects` | Keys in successful GC, receipt retirement and archive cleanup batches |
-| `s3wal.events` | Contention, retries, backpressure, orphan recovery, tail polls, cache hits, misses and Bloom negatives |
+| `s3wal.maintenance.objects` | Objects in successful GC and archive cleanup batches, or rows in receipt retirement groups |
+| `s3wal.events` | Contention, retries, backpressure, orphan recovery, tail polls, cache hits, misses and filter negatives |
 
 Compare `archive_hit` with `archive_miss` for immutable metadata and
 `reader_snapshot_hit` with `reader_snapshot_miss` for replay. A rise in
@@ -704,15 +884,23 @@ retries, pagination and HTTP headers require transport-level measurement.
 
 ## Storage format
 
-Use a fresh prefix within one bucket for each log. The JSON root at
-`manifest/MANIFEST` wraps its fields under `s3wal-v2`. Receipt compaction
-sets the optional `receipt_archive` field to the digest of the archive root.
-The optional `gc_plan_digest` identifies the last committed collection.
+**Use a fresh prefix for each log.** Version 0.1.0 accepts only
+the [v5 binary root](DESIGN.md#binary-manifest) in `manifest/MANIFEST`. Earlier manifests
+fail with `CorruptManifest`. There is no in-place migration. Preserve
+any earlier logs and use their matching build to read them. Use the same
+version for all writers and maintenance jobs. Earlier writers can miss
+completed keys stored under `idempotency/groups/` after collection.
 
-This unreleased format replaces individual `cursor/<name>.json` objects
-with `cursor/REGISTRY`. Use a fresh prefix and upgrade all clients
-together. Collection rejects unexpected objects under `cursor/` with
-`CorruptCursor`. There is no automatic conversion of earlier checkpoints.
+Use `Manifest::decode` to inspect stored bytes and `Manifest::encode`
+to serialize a checked root. Serde JSON is useful for diagnostic output.
+The store accepts only the binary encoding. An outstanding copy or
+bootstrap reservation reports `InitializationIncomplete`.
+
+The optional `receipt_archive` field holds the digest of the
+[packed archive root](DESIGN.md#retry-identity-and-receipts).
+The optional `gc_plan_digest` identifies the last committed collection.
+The collector reads all reader checkpoints and the current reservation
+from `cursor/REGISTRY` in one GET. It does not list the cursor prefix.
 
 Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed

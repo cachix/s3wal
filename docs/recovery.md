@@ -41,7 +41,7 @@ upload identity and a nonempty half-open record range `[start, end)`.
 | --- | --- |
 | `M = (first, next, low, high, root)` | Logical manifest view. Retained fragment numbers are `[first, next)`, retained positions are `[low, high)`, and `root` selects the receipt archive. |
 | `F[s]` | Current object at fragment number `s`, possibly absent. |
-| `R[k]` | Individual receipt for key `k`. Absent, pending with a proposed slot and upload identity, or complete with a position. |
+| `R[k]` | Logical receipt row for key `k`. Absent, pending with a proposed slot and upload identity, or complete with a position. |
 | `A[k]` | Completed key, payload digest and position reachable through `root`, if present. |
 | `G` | Saved collection plan and its ETag, if present. |
 
@@ -67,7 +67,9 @@ crash.
    archived result takes precedence over a recreated individual claim.
 5. **Safe reclamation.** Deletions preserve everything reachable from the
    current manifest and all unresolved claims without an archived result.
-   Readers holding older views can still encounter deleted objects.
+   A batch receipt is deletable only after publication of every answer
+   in the archive. Readers holding older views can still encounter
+   deleted objects.
 
 ## Publication and recovery
 
@@ -118,45 +120,107 @@ The [keyed writer](../src/writer/once.rs) binds a key to its payload
 digest. There are three separate decisions.
 
 1. **Authorize an upload.** Conditionally create a pending receipt or
-   reconcile the existing one. After creation, use the same manifest read
-   to check the archive generation and the proposed slot. Consult a changed
-   archive before uploading. An archived key returns its position for the
-   same payload and conflicts for different bytes.
+   reconcile the existing one. Normally the writer checks the archive
+   generation and proposed slot in one manifest read after creation.
+   [Some batches](#independently-keyed-batches) can use a read taken
+   before creation. An archived key returns its position for the same
+   payload and conflicts for different bytes.
 2. **Identify the winner.** If the proposed slot has already been
    published, read the object and then refresh the retention boundary.
    Only a still-retained, verified fragment can supply new evidence.
    A match authorizes completion. Only a different published winner
    authorizes moving the claim to a later slot. Both changes require
-   the pending receipt's ETag.
+   the exact pending row and its page's current ETag.
 3. **Preserve the result.** A writer with publication evidence can
    finish the receipt even after retirement. A retry lacking that
    evidence checks for a concurrent receipt change before reporting
    `IdempotencyExpired`. Expiry leaves the claim unresolved.
 
 **Why moving a claim is safe.** The previous slot already has a different
-published winner. No delayed request can displace it in `H`. The receipt
-ETag lets only one competing move or completion succeed.
+published winner. No delayed request can displace it in `H`. Two writers
+can read the same claim, but only one can replace the same page version.
+After a conflict the loser reloads the page. It can reapply its change
+only if the original row still matches, including the upload identities
+and member index. Unrelated row changes cannot authorize a move.
+
+A full page must be sealed before a new key can descend. A sealed page
+never admits a new row and its routing marker survives retirement.
+Together these rules keep a live claim on one path. The bounded models
+use logical rows. The [storage tests](../tests/s3/receipt_gc.rs) also
+exercise conflicts between different keys sharing a page.
 
 [Compaction](../src/writer/once/archive.rs) publishes a new immutable
-archive through a manifest ETag update before deleting individual
-receipts. Future generations preserve existing answers. Cleanup excludes
-reachable pages and publishes a fresh root before deleting candidates.
+archive through a manifest ETag update before removing the archived
+rows by conditional page update. Future generations preserve existing
+answers. Cleanup excludes reachable pages and publishes a fresh root
+before deleting candidates.
 An uncertain root update cannot authorize cleanup.
 
 ### Independently keyed batches
 
+**When one manifest read suffices.** With more than 16 candidates the
+writer reads the manifest before claiming. The handle serializes keyed
+writes and groups each primary page once. Compaction must acquire the
+same lock to cache a retired page and skips that step when the lock is
+busy. Each cached primary used without a refresh therefore predates the
+manifest read. If the writer uses no page reads and every first
+conditional write inserts all its keys into the primary page, none of
+those keys was live there at the read.
+
+- A successful create proves the page never existed. Even empty pages
+  survive retirement.
+- A successful update uses the cached ETag of an unsealed page missing
+  those keys. Sealing is permanent. Adding and then removing a key
+  would increment the page's retirement counter, changing the bytes
+  even on stores that compute the ETag from the contents.
+
+The archive at that read already accounts for all earlier retirements.
+The conditional fragment create still arbitrates a race for the slot,
+and the manifest update still checks the publication boundary. If a
+claim needs a page read, finds an existing key or descends to a child,
+the writer rechecks the manifest before uploading new claims. This
+includes a [refresh after waiting](DESIGN.md#retry-identity-and-receipts)
+even when the first PUT succeeds. Compaction could have archived the
+key and emptied the page between the manifest GET and the page GET.
+
 For `append_keyed`, publishing a fragment makes all its records visible
-together. The [writer](../src/writer/once/batch.rs) updates receipts one
-key at a time or in parallel. Each conditional update can succeed or fail
-independently. A crash can leave a different subset of keys pending at
-each stage.
+together. The [writer](../src/writer/once/batch.rs) can complete the keys
+by page or by one immutable batch receipt. A crash can leave a different
+subset of keys pending at each stage.
 
 | Stage | What a retry must respect |
 | --- | --- |
 | Claim | A pending member has an individual upload ID and a group upload ID with an index. A solo retry competes at the same slot. |
-| Correct indices | Removing already completed keys shifts later indices. Persist each correction before uploading. A retry holding a provisional index must still pass its receipt ETag check. |
+| Correct indices | Removing already completed keys shifts later indices. Persist each correction before uploading. A retry holding a provisional index must still match the original row under a page ETag check. |
 | Move | Verify that neither the group nor any individual member won the old slot. Each member must accept its new group identity and index. A failed update prevents the group upload. |
 | Complete | Resolve each key to its own record. A completed key can move into the archive while another key in the same fragment still needs publication evidence. |
+
+**Shared completion.** Each primary must insert all its proposed rows
+in one successful conditional write. A failed write followed by a
+reload can still meet this condition. After a reload, the writer
+rechecks the manifest, resolves any newly archived keys and abandons the
+original group if any of its keys were archived. An unrelated archive
+update preserves the group's membership. A peer taking the slot forces
+the writer to reconcile or move the group.
+
+If publication succeeds on the first attempt, each original member
+index matches the record at that index in the fragment. The writer
+can persist these answers together under the group upload ID,
+even if a peer has already completed an individual member. The writer
+acknowledges the group only after a successful create or an exact
+readback. A pending row with a matching group answer represents a
+completed logical receipt. A later page write may store the same
+answer directly under the original ETag.
+
+The compactor publishes the answers in the archive before deleting
+the group or retiring the claim rows. Concurrent compactors can repeat
+the same answers. A retry that missed completion before reading the
+fragment must check the group again before reporting expiry, even if
+the claim page is unchanged. If the group has disappeared, a subsequent
+manifest read observes any archive publication that allowed its removal.
+The [batch receipt tests](../tests/s3/receipt_gc/groups.rs) pause retries
+and compactors across these transitions. The two-key model below
+exercises the page completion path.
 
 For example, suppose an unrelated writer wins slot 1. A solo retry moves
 `a` to slot 2 and stops before uploading. The group moves `b` to slot 2
@@ -239,7 +303,7 @@ Three more negative controls change only the batch model.
 | --- | --- | --- |
 | Individual upload IDs | A member wins alone and is published again after a group move. | `displaced_batch_never_moves_a_member_that_won_alone` |
 | Every member update succeeded | A group publishes with only one matching receipt. The other member retries at a new position. | `partial_move_with_a_free_slot_requires_individual_recovery` |
-| Receipt ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |
+| Exact claim and page ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |
 
 The batch model treats archival as a single transition and assumes
 conditional creation and manifest publication. It omits archive page

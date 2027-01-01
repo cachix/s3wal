@@ -1,4 +1,8 @@
 //! Hold an actual retry across collection, on either InMemory or RustFS.
+mod groups;
+mod idle;
+mod refresh;
+
 use std::{
     future::Future,
     pin::Pin,
@@ -21,6 +25,10 @@ use crate::gc_recovery::{open, replay, PREFIX};
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum At {
     BeforeClaim,
+    BeforeGroup,
+    GroupStored,
+    BeforeGroupRead,
+    GroupRead,
     Claimed,
     Updated,
     Published,
@@ -29,6 +37,7 @@ enum At {
     BeforeSnapshot,
     BeforeSnapshotPut,
     BeforeManifest,
+    ManifestRead,
     BeforeRegistry,
     PlanStored,
     BeforeReceiptUpdate,
@@ -47,6 +56,9 @@ pub(super) struct Gate {
     reads: AtomicUsize,
     manifest_puts: AtomicUsize,
     maintenance_reads: AtomicUsize,
+    ticket_lists: AtomicUsize,
+    ticket_puts: AtomicUsize,
+    fail_next_ticket_list: AtomicBool,
     fail_next_snapshot: AtomicBool,
     snapshot_puts: AtomicUsize,
     snapshot_creates: AtomicUsize,
@@ -56,6 +68,23 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    // Let a peer run while the caller owns a ticket but has not yet
+    // attempted its fragment. Await the returned future to resume.
+    pub(super) async fn hold_before_create<'a, F>(
+        &'a self,
+        work: F,
+    ) -> impl Future<Output = F::Output> + 'a
+    where
+        F: Future + 'a,
+        F::Output: std::fmt::Debug,
+    {
+        let held = self.hold(At::BeforeCreate, work).await;
+        async move {
+            self.resume.notify_one();
+            held.await
+        }
+    }
+
     pub(super) fn report(clients: &[Arc<Gate>]) {
         let total = |counter: fn(&Gate) -> &AtomicUsize| {
             clients
@@ -109,6 +138,9 @@ impl std::fmt::Display for Gate {
 impl ObjectStore for Gate {
     async fn put_opts(&self, path: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
         self.puts.fetch_add(1, Ordering::Relaxed);
+        if path.as_ref().contains("/admission/") {
+            self.ticket_puts.fetch_add(1, Ordering::Relaxed);
+        }
         if path.as_ref().ends_with("/MANIFEST") {
             self.manifest_puts.fetch_add(1, Ordering::Relaxed);
             self.pause(At::BeforeManifest).await;
@@ -120,7 +152,10 @@ impl ObjectStore for Gate {
             self.pause(At::BeforeCreate).await;
         }
         let create = matches!(opts.mode, PutMode::Create);
-        if create && path.as_ref().contains("/idempotency/v1/") {
+        if path.as_ref().contains("/idempotency/groups/") {
+            self.pause(At::BeforeGroup).await;
+        }
+        if create && path.as_ref().contains("/idempotency/claims/") {
             self.pause(At::BeforeClaim).await;
         }
         if !create && path.as_ref().contains("/idempotency/") {
@@ -146,11 +181,14 @@ impl ObjectStore for Gate {
         ) {
             if path.as_ref().ends_with("/MANIFEST") {
                 self.manifest_conflicts.fetch_add(1, Ordering::Relaxed);
-            } else if !create && path.as_ref().contains("/idempotency/v1/") {
+            } else if !create && path.as_ref().contains("/idempotency/claims/") {
                 self.pause(At::ReceiptConflict).await;
             }
         }
         let result = result?;
+        if path.as_ref().contains("/idempotency/groups/") {
+            self.pause(At::GroupStored).await;
+        }
         if path.as_ref().ends_with("/gc/GARBAGE") {
             self.pause(At::PlanStored).await;
         }
@@ -185,8 +223,16 @@ impl ObjectStore for Gate {
         } else if key.ends_with(".s3wal") {
             self.pause(At::BeforeFragment).await;
         }
+        let group = key.contains("/idempotency/groups/");
+        if group {
+            self.pause(At::BeforeGroupRead).await;
+        }
         let result = self.disk.get_opts(path, opts).await?;
-        if key.contains("/idempotency/") {
+        if key.ends_with("/manifest/MANIFEST") {
+            self.pause(At::ManifestRead).await;
+        } else if group {
+            self.pause(At::GroupRead).await;
+        } else if key.contains("/idempotency/") {
             self.pause(At::ReceiptRead).await;
         } else if key.ends_with(".s3wal") {
             self.pause(At::FragmentRead).await;
@@ -210,6 +256,16 @@ impl ObjectStore for Gate {
     fn list(&self, path: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let entries = self.disk.list(path);
         if path.is_some_and(|p| p.as_ref().ends_with("/admission")) {
+            self.ticket_lists.fetch_add(1, Ordering::Relaxed);
+            if self.fail_next_ticket_list.swap(false, Ordering::Relaxed) {
+                return futures::stream::once(async {
+                    Err(Error::Generic {
+                        store: "gate",
+                        source: "injected ticket LIST failure".into(),
+                    })
+                })
+                .boxed();
+            }
             if let Some(barrier) = self.handoff.lock().unwrap().clone() {
                 return futures::stream::once(async move {
                     barrier.wait().await;
@@ -253,6 +309,283 @@ fn network() -> (Arc<Gate>, Arc<Storage>) {
     measured(crate::support::store())
 }
 
+#[tokio::test]
+async fn limited_compaction_leaves_the_writer_available() {
+    let (gate, store) = network();
+    let writer = open(&store, "compact").await;
+    let records = vec![("a", vec![1]), ("b", vec![2]), ("c", vec![3])];
+    let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let reads = gate.reads.load(Ordering::Relaxed);
+    let options = s3wal::ReceiptCompactionOptions::default()
+        .with_page_concurrency(std::num::NonZeroUsize::MIN);
+    let compact = gate
+        .hold(
+            At::ReceiptRead,
+            writer.compact_receipts_with_options(options),
+        )
+        .await;
+    // With a single slot, no other receipt can start while this one is held.
+    assert_eq!(gate.reads.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(writer.append(vec![4]).await.unwrap(), pos(4));
+    gate.resume.notify_one();
+    assert_eq!(compact.await.unwrap(), records.len());
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn shared_receipt_pages_bound_claims_and_retire_by_conditional_put() {
+    let requests = crate::requests::Requests::default();
+    let (disk, counts) =
+        crate::meter::metered(crate::support::store_with_connector(requests.clone()));
+    let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+    let store = Storage::new(disk.clone());
+    for round in 0..2 {
+        let records: Vec<_> = (0..513usize)
+            .map(|i| (format!("group-{round}-{i}"), i.to_be_bytes().to_vec()))
+            .collect();
+        counts.puts.store(0, Ordering::Relaxed);
+        counts.claim_gets.store(0, Ordering::Relaxed);
+        counts.claim_puts.store(0, Ordering::Relaxed);
+        counts.claim_bytes.store(0, Ordering::Relaxed);
+        requests.take();
+        let positions = writer.append_keyed(records.clone()).await.unwrap();
+        let [_, _, _, writes] = requests.take();
+        let gets = counts.claim_gets.load(Ordering::Relaxed);
+        let puts = counts.claim_puts.load(Ordering::Relaxed);
+        let bytes = counts.claim_bytes.load(Ordering::Relaxed);
+        eprintln!(
+            "claims phase=cycle start={} batches=1 width=513 gets={gets} puts={puts} bytes={bytes}",
+            round * 513
+        );
+        assert_eq!(gets, 0);
+        assert!(puts <= 64);
+        let pages = store
+            .list_prefix(&format!("{PREFIX}/idempotency/claims"))
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(puts, pages);
+        assert_eq!(counts.puts.load(Ordering::Relaxed), pages + 3);
+        assert!(writes <= 64 + 3);
+        assert_eq!(
+            crate::receipts::live_receipts(&store, PREFIX).await,
+            records.len()
+        );
+        requests.take();
+        assert_eq!(writer.compact_receipts().await.unwrap(), records.len());
+        let [_, _, deletes, _] = requests.take();
+        if std::env::var_os("S3WAL_TEST_ENDPOINT").is_some() {
+            // Both retire one group. Only the second also replaces an archive.
+            assert_eq!(deletes, round + 1);
+        }
+        assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+        // Verify from a separate handle so the retry cannot refresh the
+        // producer's cached pages before its next append.
+        let audit = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        assert_eq!(audit.append_keyed(records).await.unwrap(), positions);
+    }
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn compacted_overflow_pages_can_be_reused_without_a_failed_create() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+    // All keys route to primary 00 and then child 000 once 00 seals.
+    let mut keys = (0..)
+        .map(|n| n.to_string())
+        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] == 0);
+    let first = keys.by_ref().take(129).map(|key| (key, vec![1])).collect();
+    writer.append_keyed(first).await.unwrap();
+    assert_eq!(writer.compact_receipts().await.unwrap(), 129);
+
+    counts.claim_gets.store(0, Ordering::Relaxed);
+    counts.claim_puts.store(0, Ordering::Relaxed);
+    let second: Vec<_> = keys.take(17).map(|key| (key, vec![2])).collect();
+    let positions = writer.append_keyed(second.clone()).await.unwrap();
+    assert_eq!(counts.claim_gets.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.claim_puts.load(Ordering::Relaxed), 2);
+    assert_eq!(positions, (130..147).map(pos).collect::<Vec<_>>());
+    let audit = s3wal::open(disk, PREFIX).await.unwrap();
+    assert_eq!(audit.append_keyed(second).await.unwrap(), positions);
+}
+
+#[tokio::test]
+async fn compaction_preserves_the_page_versions_of_an_active_batch() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    let (gate, store, owner, peer) = competing_writers().await;
+    // The last page is claimed after the first 16 parallel writes.
+    let mut keys = std::collections::BTreeMap::new();
+    for i in 0.. {
+        let key = i.to_string();
+        let shard = digest(&SHA256, key.as_bytes()).as_ref()[0] >> 2;
+        keys.entry(shard).or_insert(key);
+        if keys.len() == 17 {
+            break;
+        }
+    }
+    let last = keys.last_key_value().unwrap().1.clone();
+    owner.append_once(&last, vec![1]).await.unwrap();
+    let entries = keys.into_values().map(|key| (key, vec![2])).collect();
+    let batch = gate.hold(At::BeforeClaim, peer.append_keyed(entries)).await;
+    // The batch already read the manifest. Installing a new ETag on the
+    // same handle now would let it miss the newly archived last key.
+    assert_eq!(peer.compact_receipts().await.unwrap(), 1);
+    gate.resume.notify_one();
+    assert!(matches!(
+        batch.await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(replay(&store, 1).await, [1]);
+}
+
+#[tokio::test]
+async fn stale_batch_retires_only_archived_rows_on_a_shared_page() {
+    let (gate, store) = network();
+    let stale = open(&store, "stale").await;
+    let writer = open(&store, "writer").await;
+    // These three keys all route to primary page 00.
+    let entries = vec![("51", vec![1]), ("55", vec![2])];
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    // A conflicting first key must not strand the other archived key
+    // or remove the new pending key in between them.
+    let retry = vec![("51", vec![9]), ("178", vec![3]), ("55", vec![2])];
+    let retry = gate.hold(At::BeforeClaim, stale.append_keyed(retry)).await;
+    assert_eq!(writer.compact_receipts().await.unwrap(), 2);
+    gate.resume.notify_one();
+    assert!(matches!(
+        retry.await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 1);
+    assert!(matches!(
+        stale.append_once("178", vec![4]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(stale.append_once("178", vec![3]).await.unwrap(), pos(3));
+    assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3]);
+}
+
+fn same_page_keys() -> impl Iterator<Item = String> {
+    use aws_lc_rs::digest::{digest, SHA256};
+    (0..)
+        .map(|n| n.to_string())
+        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
+}
+
+#[tokio::test]
+async fn wide_retry_rechecks_compaction_after_the_first_manifest_read() {
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let (gate, store) = measured(disk);
+    let writer = open(&store, "writer").await;
+    let entries: Vec<_> = same_page_keys()
+        .take(32)
+        .map(|key| (key, vec![23]))
+        .collect();
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    let stale = open(&store, "retry").await;
+    let retry = gate
+        .hold(At::BeforeClaim, stale.append_keyed(entries))
+        .await;
+    assert_eq!(writer.compact_receipts().await.unwrap(), 32);
+    counts.claim_puts.store(0, Ordering::Relaxed);
+    counts.claim_gets.store(0, Ordering::Relaxed);
+    counts.manifest_gets.store(0, Ordering::Relaxed);
+    gate.resume.notify_one();
+    assert_eq!(retry.await.unwrap(), positions);
+    assert_eq!(counts.manifest_gets.load(Ordering::Relaxed), 1);
+    // The paused create loses. One read, one claim and one retirement
+    // suffice even though compaction raced the pre-claim lookup.
+    assert_eq!(counts.claim_gets.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.claim_puts.load(Ordering::Relaxed), 3);
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+    assert_eq!(replay(&store, 1).await, [23; 32]);
+}
+
+#[tokio::test]
+async fn wide_batch_rechecks_the_manifest_on_overflow() {
+    let (disk, counts) = crate::meter::metered(crate::support::store());
+    let writer = s3wal::open(disk.clone(), "overflow").await.unwrap();
+    // Reach enough primaries for a shared receipt, but force one child.
+    let entries = same_page_keys()
+        .take(129)
+        .chain((0..64).map(|i| format!("other-{i}")))
+        .map(|key| (key, vec![1]))
+        .collect();
+    counts.manifest_gets.store(0, Ordering::Relaxed);
+    assert_eq!(writer.append_keyed(entries).await.unwrap().len(), 193);
+    assert_eq!(counts.manifest_gets.load(Ordering::Relaxed), 2);
+    assert!(Storage::new(disk)
+        .list_prefix("overflow/idempotency/groups")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn retiring_a_key_cannot_restore_a_cached_claim_page() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let mut keys = same_page_keys();
+    let neighbor = keys.next().unwrap();
+    // Keep an unrelated pending row on the page and its ETag in the peer's cache.
+    drop(
+        gate.hold(At::BeforeCreate, peer.append_once(&neighbor, vec![1]))
+            .await,
+    );
+    let path = format!("{PREFIX}/idempotency/claims/00");
+    let cached = store.get(&path).await.unwrap();
+    let entries: Vec<_> = keys.take(32).map(|key| (key, vec![2])).collect();
+    let key = entries[0].0.clone();
+    assert_eq!(owner.append_once(&key, vec![3]).await.unwrap(), pos(1));
+    let paused = gate
+        .hold(At::BeforeReceiptUpdate, peer.append_keyed(entries))
+        .await;
+    assert_eq!(owner.compact_receipts().await.unwrap(), 1);
+    // A content-based ETag must change even when the remaining rows are identical.
+    assert_ne!(store.get(&path).await.unwrap(), cached);
+    gate.resume.notify_one();
+    assert!(matches!(
+        paused.await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(owner.append_once(&key, vec![3]).await.unwrap(), pos(1));
+    assert_eq!(replay(&store, 1).await, [3]);
+}
+
+#[tokio::test]
+async fn compaction_refills_reads_while_a_receipt_is_slow() {
+    let (gate, store) = network();
+    let writer = open(&store, "compact").await;
+    let records: Vec<_> = (0..128).map(|i| (format!("order-{i}"), vec![i])).collect();
+    let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let pages = store
+        .list_prefix(&format!("{PREFIX}/idempotency/claims"))
+        .await
+        .unwrap()
+        .len();
+    assert!(pages > 32);
+    let reads = gate.reads.load(Ordering::Relaxed);
+    let puts = gate.manifest_puts.load(Ordering::Relaxed);
+    let mut compact = gate.hold(At::ReceiptRead, writer.compact_receipts()).await;
+    // Keep one GET outstanding. The second window must start before
+    // this read finishes, but the manifest must remain unchanged.
+    tokio::select! {
+        result = &mut compact => panic!("published before the last read: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while gate.reads.load(Ordering::Relaxed) < reads + pages {
+                tokio::task::yield_now().await;
+            }
+        }) => result.expect("a slow GET blocked the rest of the group"),
+    }
+    assert_eq!(gate.manifest_puts.load(Ordering::Relaxed), puts);
+    gate.resume.notify_one();
+    assert_eq!(compact.await.unwrap(), records.len());
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+}
+
 pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) {
     let gate = Arc::new(Gate {
         disk,
@@ -262,6 +595,9 @@ pub(super) fn measured(disk: Arc<dyn ObjectStore>) -> (Arc<Gate>, Arc<Storage>) 
         reads: AtomicUsize::new(0),
         manifest_puts: AtomicUsize::new(0),
         maintenance_reads: AtomicUsize::new(0),
+        ticket_lists: AtomicUsize::new(0),
+        ticket_puts: AtomicUsize::new(0),
+        fail_next_ticket_list: AtomicBool::new(false),
         fail_next_snapshot: AtomicBool::new(false),
         snapshot_puts: AtomicUsize::new(0),
         snapshot_creates: AtomicUsize::new(0),
@@ -557,7 +893,7 @@ async fn check_pending_fragment(
 ) {
     let mut pending = Vec::new();
     for path in store
-        .list_prefix(&format!("{PREFIX}/idempotency/v1"))
+        .list_prefix(&format!("{PREFIX}/idempotency/claims"))
         .await
         .unwrap()
     {
@@ -566,20 +902,16 @@ async fn check_pending_fragment(
     assert!(!pending.is_empty());
     let root = format!("{PREFIX}/manifest/MANIFEST");
     let saved = store.get(&root).await.unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    let entry = &mut json["s3wal-v2"]["fragments"][0];
-    // Both changes leave the object, CRC and logical record checksum intact.
+    let mut manifest = s3wal::Manifest::decode(&saved).unwrap();
+    let entry = &mut manifest.fragments[0];
+    // Both changes keep the fragment, its CRC and the logical checksum intact.
     if wrong_size {
-        entry["num_bytes"] = (entry["num_bytes"].as_u64().unwrap() - 1).into();
+        entry.num_bytes -= 1;
     } else {
-        entry["limit"]["offset"] = 2.into();
+        entry.limit = pos(2);
     }
     store
-        .put_bytes(
-            &root,
-            serde_json::to_vec(&json).unwrap(),
-            Default::default(),
-        )
+        .put_bytes(&root, manifest.encode().unwrap(), Default::default())
         .await
         .unwrap();
     let retry = open(store, "retry").await;
@@ -646,20 +978,21 @@ async fn published_retention_boundary_applies_before_physical_deletion() {
         .await;
     let gc = Default::default();
     advance_cursor(&peer, 4).await;
-    assert!(peer
+    let prepared = peer
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     // While only the plan exists, the first member can still be resolved.
     assert_eq!(peer.append_once("a", vec![7]).await.unwrap(), pos(2));
-    peer.garbage_collect_phase2_update_manifest(&gc)
+    peer.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
     let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
     store.get(&path).await.unwrap();
     gate.resume.notify_one();
     assert!(matches!(retry.await, Err(s3wal::Error::IdempotencyExpired)));
-    peer.garbage_collect_phase3_delete_garbage(&gc)
+    peer.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert!(matches!(
@@ -817,7 +1150,8 @@ async fn delayed_reservation_cannot_publish_a_replaced_plan() {
     assert!(peer
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     gate.resume.notify_one();
     assert!(matches!(
         pending.await,
@@ -836,7 +1170,8 @@ async fn cancelled_plan_reset_keeps_the_deletion_list_recoverable() {
     assert!(writer
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     let peer = open(&store, "peer").await;
     drop(
         gate.hold(
@@ -1039,13 +1374,19 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
         .hold(At::Published, writer.garbage_collect(&gc, Some(pos(3))))
         .await;
     let next = open(&store, "next").await;
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    let original = next
+        .garbage_collect_phase1_compute_garbage(&gc, Some(pos(3)))
+        .await
+        .unwrap()
+        .unwrap();
+    next.garbage_collect_phase3_delete_garbage(&gc, &original)
         .await
         .unwrap();
-    assert!(next
+    let prepared = next
         .garbage_collect_phase1_compute_garbage(&gc, Some(pos(6)))
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     let before = gate.maintenance_reads.load(Ordering::Relaxed);
     gate.resume.notify_one();
     pending.await.unwrap();
@@ -1053,10 +1394,10 @@ async fn delayed_cleanup_cannot_reset_a_successors_plan() {
     // manifest that acknowledged it. It must not reload either one.
     assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), before);
     assert_eq!(replay(&store, 3).await, [3, 4, 5, 6, 7, 8]);
-    next.garbage_collect_phase2_update_manifest(&gc)
+    next.garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
-    next.garbage_collect_phase3_delete_garbage(&gc)
+    next.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(replay(&store, 6).await, [6, 7, 8]);
@@ -1214,7 +1555,13 @@ async fn snapshot_uploads_are_isolated_by_client_and_prefix() {
 }
 
 async fn competing_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
-    let (gate, store) = network();
+    competing_on(crate::support::store()).await
+}
+
+async fn competing_on(
+    disk: Arc<dyn ObjectStore>,
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store) = measured(disk);
     let owner = open(&store, "owner").await;
     let peer = crate::gc_recovery::open_with_profile(
         &store,
@@ -1342,18 +1689,23 @@ async fn partial_move_with_a_free_slot_requires_individual_recovery() {
 async fn stale_member_index_cannot_complete_an_identical_neighbor() {
     let (gate, store) = network();
     let seed = open(&store, "seed").await;
-    assert_eq!(seed.append_once("old", vec![7]).await.unwrap(), pos(1));
+    assert_eq!(seed.append_once("earlier", vec![7]).await.unwrap(), pos(1));
     let writer = open(&store, "batch").await;
     let peer = open(&store, "retry").await;
 
-    // Removing "old" shifts "a" from index 1 to 0 and "b" from 2 to 1.
+    // Both new keys share a page. Removing "earlier" shifts their
+    // indices together, from 1 and 2 to 0 and 1.
     // Hold a retry with the provisional receipt.
-    let entries = vec![("old", vec![7]), ("a", vec![7]), ("b", vec![7])];
+    let entries = vec![
+        ("earlier", vec![7]),
+        ("order-10", vec![7]),
+        ("order-19", vec![7]),
+    ];
     let batch = gate
         .hold(At::BeforeReceiptUpdate, writer.append_keyed(entries))
         .await;
     let retry = gate
-        .hold(At::ReceiptRead, peer.append_once("a", vec![7]))
+        .hold(At::ReceiptRead, peer.append_once("order-10", vec![7]))
         .await;
     gate.resume.notify_one();
     // Crash the batch writer after publication. Both records have the
@@ -1364,8 +1716,14 @@ async fn stale_member_index_cannot_complete_an_identical_neighbor() {
     gate.resume.notify_one();
     assert_eq!(retry.await.unwrap(), pos(2));
     let audit = open(&store, "audit").await;
-    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(3));
-    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(
+        audit.append_once("order-19", vec![7]).await.unwrap(),
+        pos(3)
+    );
+    assert_eq!(
+        audit.append_once("order-10", vec![7]).await.unwrap(),
+        pos(2)
+    );
     assert_eq!(audit.append(vec![4]).await.unwrap(), pos(4));
     assert_eq!(replay(&store, 1).await, [7, 7, 7, 4]);
 }
@@ -1472,19 +1830,45 @@ async fn delayed_move_cannot_replace_a_newer_claim_after_collection() {
 }
 
 #[tokio::test]
+async fn wide_batch_reconciles_a_member_published_during_the_claim() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let entries: Vec<_> = same_page_keys()
+        .take(17)
+        .zip(1..)
+        .map(|(key, n)| (key, vec![n]))
+        .collect();
+    let batch = gate
+        .hold(At::Claimed, peer.append_keyed(entries.clone()))
+        .await;
+    // The last member wins the slot alone before the batch sees its PUT succeed.
+    let (key, bytes) = entries.last().unwrap();
+    assert_eq!(owner.append_once(key, bytes.clone()).await.unwrap(), pos(1));
+    assert_eq!(owner.compact_receipts().await.unwrap(), 1);
+    gate.resume.notify_one();
+    let positions = batch.await.unwrap();
+    assert_eq!(positions, (2..=17).chain([1]).map(pos).collect::<Vec<_>>());
+    assert_eq!(owner.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(
+        replay(&store, 1).await,
+        [17].into_iter().chain(1..=16).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn delayed_keyed_writes_leave_no_retired_fragments() {
-    for (pause, grouped) in [
-        (At::Claimed, false),
-        (At::Claimed, true),
-        (At::BeforeCreate, false),
-        (At::BeforeCreate, true),
+    for (pause, width) in [
+        (At::Claimed, None),
+        (At::Claimed, Some(2)),
+        (At::Claimed, Some(17)),
+        (At::BeforeCreate, None),
+        (At::BeforeCreate, Some(2)),
     ] {
         let (gate, store, owner, peer) = competing_writers().await;
         let pending = gate
             .hold(pause, async {
-                if grouped {
-                    peer.append_keyed(vec![("a", vec![2]), ("b", vec![3])])
-                        .await
+                if let Some(width) = width {
+                    let entries = (2..2 + width).map(|n| (n.to_string(), vec![n])).collect();
+                    peer.append_keyed(entries).await
                 } else {
                     peer.append_many_once("batch", vec![vec![2], vec![3]])
                         .await
@@ -1503,7 +1887,7 @@ async fn delayed_keyed_writes_leave_no_retired_fragments() {
         assert_eq!(
             owner.cleanup_retired_fragments().await.unwrap(),
             0,
-            "{pause:?} grouped={grouped}"
+            "{pause:?} width={width:?}"
         );
         assert_eq!(peer.append_once("next", vec![4]).await.unwrap(), pos(2));
         assert_eq!(replay(&store, 2).await, [4]);
@@ -1584,15 +1968,102 @@ async fn unchanged_manifest_still_recovers_an_interrupted_writer() {
 }
 
 async fn queued_writers() -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
-    let (gate, store, owner, peer) = competing_writers().await;
+    queued_on(crate::support::store()).await
+}
+
+pub(super) async fn queued_on(
+    disk: Arc<dyn ObjectStore>,
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    queued_pair(disk, 1, ["owner", "first"]).await
+}
+
+pub(super) async fn queued_pair(
+    disk: Arc<dyn ObjectStore>,
+    offset: u8,
+    [winner, loser]: [&str; 2],
+) -> (Arc<Gate>, Arc<Storage>, S3LogWriter, S3LogWriter) {
+    let (gate, store, owner, peer) = competing_on(disk).await;
     // Lose the first slot to put the independent writer into the queue.
     let first = gate
-        .hold(At::Claimed, peer.append_once("first", vec![2]))
+        .hold(At::Claimed, peer.append_once(loser, vec![offset + 1]))
         .await;
-    assert_eq!(owner.append_once("owner", vec![1]).await.unwrap(), pos(1));
+    assert_eq!(
+        owner.append_once(winner, vec![offset]).await.unwrap(),
+        pos(offset.into())
+    );
     gate.resume.notify_one();
-    assert_eq!(first.await.unwrap(), pos(2));
+    assert_eq!(first.await.unwrap(), pos((offset + 1).into()));
     (gate, store, owner, peer)
+}
+
+#[tokio::test]
+async fn idle_small_batches_and_latency_writers_skip_tickets() {
+    let (gate, _, owner, peer) = competing_writers().await;
+    let entries = |n: u8| (0..n).map(|i| (format!("{n}-{i}"), vec![i])).collect();
+    peer.append_keyed(entries(16)).await.unwrap();
+    owner.append_keyed(entries(17)).await.unwrap();
+    assert_eq!(gate.ticket_lists.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn wide_writer_waits_before_claiming_its_first_batch() {
+    let (gate, store, owner, peer) = competing_writers().await;
+    let queue = format!("{PREFIX}/admission");
+    let predecessor = format!("{queue}/{:048x}", 0);
+    store
+        .put_bytes(&predecessor, vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let entries = (0..17).map(|i| (i.to_string(), vec![i])).collect();
+    let batch = gate
+        .hold(At::BeforeTicketHead, peer.append_keyed(entries))
+        .await;
+    assert_eq!(store.list_prefix(&queue).await.unwrap().len(), 2);
+    assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
+    // The head advances the log. The waiting writer must use the new tail.
+    assert_eq!(owner.append(vec![42]).await.unwrap(), pos(1));
+    store.delete(&predecessor).await.unwrap();
+    gate.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), (2..19).map(pos).collect::<Vec<_>>());
+    assert!(store.list_prefix(&queue).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stalled_ticket_head_rechecks_order_before_advancing() {
+    let (gate, store, _owner, peer) = queued_writers().await;
+    let ticket = |id| format!("{PREFIX}/admission/{id:048x}");
+    store
+        .put_bytes(&ticket(0), vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    let waiting = gate
+        .hold(
+            At::BeforeTicketHead,
+            peer.append_keyed(vec![("a", vec![3]), ("b", vec![4])]),
+        )
+        .await;
+    let lists = gate.ticket_lists.load(Ordering::Relaxed);
+    let reads = gate.maintenance_reads.load(Ordering::Relaxed);
+
+    // Replace the predecessor while the first HEAD is stuck. Never resume
+    // that request. The next HEAD must follow a LIST, without a prefetch.
+    store
+        .put_bytes(&ticket(1), vec![], PutMode::Create.into())
+        .await
+        .unwrap();
+    store.delete(&ticket(0)).await.unwrap();
+    let waiting = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        gate.hold(At::BeforeTicketHead, waiting),
+    )
+    .await
+    .expect("stalled HEAD prevented a fresh ticket listing");
+    assert!(gate.ticket_lists.load(Ordering::Relaxed) > lists);
+    assert_eq!(gate.maintenance_reads.load(Ordering::Relaxed), reads);
+    store.delete(&ticket(1)).await.unwrap();
+    gate.resume.notify_one();
+    assert_eq!(waiting.await.unwrap(), [pos(3), pos(4)]);
+    assert_eq!(replay(&store, 1).await, [1, 2, 3, 4]);
 }
 
 #[tokio::test]

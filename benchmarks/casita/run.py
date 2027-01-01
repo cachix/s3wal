@@ -82,13 +82,25 @@ def adapt_backend():
         let storage = wal3::Storage::new(Arc::new(client));
 """,
     )
-    s = (
-        s.replace("let gc_state = boxed_wal_future(", "boxed_wal_future(")
-        .replace(
-            "            .map_err(wal3_error)?\n            .unwrap_or_default();\n            boxed_wal_future(self.writer.garbage_collect_phase2",
-            "            .map_err(wal3_error)?;\n            boxed_wal_future(self.writer.garbage_collect_phase2",
-        )
-        .replace("&options, &gc_state", "&options")
+    # Keep Casita's reader grace period between publication and deletion.
+    s = cut(
+        s,
+        "            .map_err(wal3_error)?\n            .unwrap_or_default();\n            boxed_wal_future(self.writer.garbage_collect_phase2",
+        "            let live = self.live_shard_paths(&reader).await?;",
+        """            .map_err(wal3_error)?;
+            if let Some(plan) = &gc_state {
+                boxed_wal_future(self.writer.garbage_collect_phase2_update_manifest(&options, plan))
+                    .await
+                    .map_err(wal3_error)?;
+            }
+            tokio::time::sleep(reader_grace_period).await;
+            if let Some(plan) = &gc_state {
+                boxed_wal_future(self.writer.garbage_collect_phase3_delete_garbage(&options, plan))
+                    .await
+                    .map_err(wal3_error)?;
+            }
+
+""",
     )
     s = s.replace(".parse_parquet(", ".parse_records(")
     s = s.replace("options.throttle_fragment.", "options.test_fragment_throttle().")

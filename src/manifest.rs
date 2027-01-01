@@ -3,7 +3,7 @@
 //! A manifest transitively names every file in object storage that is part of the log.
 //!
 //! Snapshots are content-addressable and immutable, while manifests get overwritten.  For that
-//! reason, manifests embed the ETag for conditional writes while snapshots do not.
+//! reason, writers keep the ETag returned with each manifest for conditional updates.
 
 use setsum::Setsum;
 
@@ -150,11 +150,6 @@ pub struct SnapshotPointer {
     pub start: LogPosition,
     pub limit: LogPosition,
     pub num_bytes: u64,
-}
-
-impl SnapshotPointer {
-    /// An estimate on the number of bytes required to serialize this object as JSON.
-    pub const JSON_SIZE_ESTIMATE: usize = 142;
 }
 
 impl From<&Snapshot> for SnapshotPointer {

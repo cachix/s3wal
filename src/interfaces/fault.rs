@@ -57,34 +57,30 @@ impl<F: Clone> Clone for FaultInjectingFragmentManagerFactory<F> {
 ///
 /// This type is public because it is observable through
 /// `FaultInjectingFragmentManagerFactory`'s associated publisher type.
-pub struct FaultInjectingFragmentUploader<FP: FragmentPointer, U: FragmentUploader<FP>> {
+pub struct FaultInjectingFragmentUploader<U: FragmentUploader> {
     inner: U,
     fault_injector: Option<Arc<dyn FragmentUploadFaultInjector>>,
-    _phantom: std::marker::PhantomData<FP>,
 }
 
-impl<FP: FragmentPointer, U: FragmentUploader<FP>> FaultInjectingFragmentUploader<FP, U> {
+impl<U: FragmentUploader> FaultInjectingFragmentUploader<U> {
     fn new(inner: U, fault_injector: Option<Arc<dyn FragmentUploadFaultInjector>>) -> Self {
         Self {
             inner,
             fault_injector,
-            _phantom: std::marker::PhantomData,
         }
     }
 }
 
 #[async_trait::async_trait]
-impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
-    for FaultInjectingFragmentUploader<FP, U>
-{
+impl<U: FragmentUploader> FragmentUploader for FaultInjectingFragmentUploader<U> {
     async fn upload_fragment(
         &self,
-        pointer: &FP,
+        pointer: &FragmentPointer,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
     ) -> Result<UploadResult, Error> {
-        let fragment_identifier = pointer.identifier();
+        let fragment_identifier = pointer.0;
         match self
             .fault_injector
             .as_ref()
@@ -128,24 +124,17 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentUploader<FP>
 ///
 /// This type is public because it is the associated publisher type returned by
 /// `FaultInjectingFragmentManagerFactory`.
-pub enum MaybeFaultInjectingFragmentPublisher<
-    FP: FragmentPointer,
-    P: FragmentPublisher<FragmentPointer = FP>,
-    U: FragmentUploader<FP>,
-> {
+pub enum MaybeFaultInjectingFragmentPublisher<P: FragmentPublisher, U: FragmentUploader> {
     Plain(P),
-    FaultInjecting(Box<BatchManager<FP, FaultInjectingFragmentUploader<FP, U>>>),
+    FaultInjecting(Box<BatchManager<FaultInjectingFragmentUploader<U>>>),
 }
 
 #[async_trait::async_trait]
-impl<FP, P, U> FragmentPublisher for MaybeFaultInjectingFragmentPublisher<FP, P, U>
+impl<P, U> FragmentPublisher for MaybeFaultInjectingFragmentPublisher<P, U>
 where
-    FP: FragmentPointer,
-    P: FragmentPublisher<FragmentPointer = FP>,
-    U: FragmentUploader<FP>,
+    P: FragmentPublisher,
+    U: FragmentUploader,
 {
-    type FragmentPointer = FP;
-
     async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
         match self {
             Self::Plain(publisher) => publisher.acquire_fragment_pin(reserved_bytes).await,
@@ -162,8 +151,8 @@ where
 
     async fn take_work(
         &self,
-        manifest_manager: &(dyn ManifestPublisher<Self::FragmentPointer> + Sync),
-    ) -> Result<Option<(Self::FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error> {
+        manifest_manager: &(dyn ManifestPublisher + Sync),
+    ) -> Result<Option<(FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error> {
         match self {
             Self::Plain(publisher) => publisher.take_work(manifest_manager).await,
             Self::FaultInjecting(publisher) => publisher.take_work(manifest_manager).await,
@@ -193,7 +182,7 @@ where
 
     async fn upload_fragment(
         &self,
-        pointer: &Self::FragmentPointer,
+        pointer: &FragmentPointer,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
@@ -274,17 +263,9 @@ impl<F> FragmentManagerFactory for FaultInjectingFragmentManagerFactory<F>
 where
     F: FragmentManagerFactory + Send + Sync,
 {
-    type FragmentPointer = <F as FragmentManagerFactory>::FragmentPointer;
-    type Publisher = MaybeFaultInjectingFragmentPublisher<
-        Self::FragmentPointer,
-        <F as FragmentManagerFactory>::Publisher,
-        <F as FragmentManagerFactory>::Uploader,
-    >;
-    type Consumer = <F as FragmentManagerFactory>::Consumer;
-    type Uploader = FaultInjectingFragmentUploader<
-        Self::FragmentPointer,
-        <F as FragmentManagerFactory>::Uploader,
-    >;
+    type Publisher = MaybeFaultInjectingFragmentPublisher<F::Publisher, F::Uploader>;
+    type Consumer = F::Consumer;
+    type Uploader = FaultInjectingFragmentUploader<F::Uploader>;
 
     async fn make_publisher(&self) -> Result<Self::Publisher, Error> {
         if let Some(fault_injector) = self.fault_injector.as_ref() {

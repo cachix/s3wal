@@ -1,16 +1,31 @@
 //! Advisory queue for hot prefixes. Tickets never authorize a write.
 //! The fragment create, receipt checks and manifest CAS still fence it.
-use super::{now_micros, Duration, Instant, PutMode, S3LogWriter, StorageError, Uuid};
+use super::{now_micros, Duration, Instant, S3LogWriter, Uuid};
+use crate::storage::{PutMode, StorageError};
+use crate::{LogPosition, ManifestManager, ManifestManagerFactory, ManifestPublisher, Profile};
 use futures::{StreamExt, TryStreamExt};
 
 const STALE_HEAD: Duration = Duration::from_secs(2);
 const MIN_POLL: Duration = Duration::from_millis(2);
+
+// Give the immediate successor one interval to clear the head. Everyone
+// else can still recover the queue if that successor is also gone.
+fn head_expired(ahead: usize, observed: Duration) -> bool {
+    let timeout = if ahead == 1 {
+        STALE_HEAD
+    } else {
+        STALE_HEAD * 2
+    };
+    observed >= timeout
+}
 
 #[derive(Default)]
 pub(in crate::writer) struct Turn {
     path: Option<String>,
     attempted: bool,
     standalone: bool,
+    pub(super) alone: bool,
+    pub(super) waited: bool,
 }
 
 // Do not send all writers back into contention when a long queue
@@ -82,6 +97,39 @@ impl Turn {
         self.join_with(log, losses, || async {}).await;
     }
 
+    // No positions have been reserved on this fresh manager. Read its
+    // next position without cloning the manifest or making another GET.
+    async fn idle_publisher(log: &S3LogWriter, tail: LogPosition) -> Option<ManifestManager> {
+        let factory = &log.new_manifest_publisher;
+        let root = format!("{}/admission/", factory.prefix);
+        let mut tickets = factory.storage.stream_keys(&root).ok()?;
+        let (ticket, manager) = tokio::join!(tickets.try_next(), factory.open_publisher());
+        if ticket.ok()?.is_some() {
+            return None;
+        }
+        let manager = manager.ok()?;
+        (manager.next_fragment_start().await.ok()? == tail).then_some(manager)
+    }
+
+    // The first wide batch takes a ticket. Only the last publisher can
+    // see its own end position at the current tail. Any peer or probe
+    // error discards both reads and sends us through normal admission.
+    pub(super) async fn join_wide(&mut self, log: &S3LogWriter) -> Option<ManifestManager> {
+        if self.attempted || log.options.profile != Profile::MultiWriter {
+            return None;
+        }
+        let last = log.hints().admission.solo_tail.take();
+        if let Some(tail) = last {
+            if let Some(manager) = Self::idle_publisher(log, tail).await {
+                // Leave attempted clear so a slot loss can still queue.
+                self.alone = true;
+                return Some(manager);
+            }
+        }
+        self.wait(log, || async {}).await;
+        None
+    }
+
     // Read only when this call acquired a ticket. Overlap one attempt
     // with the final LIST. A late ticket invalidates the entire result,
     // including errors, so the callback must only perform reads.
@@ -91,11 +139,11 @@ impl Turn {
         losses: usize,
         read: impl Fn() -> F,
     ) -> Option<F::Output> {
-        if self.attempted || log.options.profile != crate::Profile::MultiWriter {
+        if self.attempted || log.options.profile != Profile::MultiWriter {
             return None;
         }
         {
-            let mut state = log.inner.lock().unwrap();
+            let mut state = log.hints();
             if losses >= 1 {
                 state.admission.busy = 8;
             }
@@ -104,6 +152,14 @@ impl Turn {
             }
             state.admission.busy -= 1;
         }
+        self.wait(log, read).await
+    }
+
+    async fn wait<F: std::future::Future>(
+        &mut self,
+        log: &S3LogWriter,
+        read: impl Fn() -> F,
+    ) -> Option<F::Output> {
         self.attempted = true;
         let factory = &log.new_manifest_publisher;
         let storage = &factory.storage;
@@ -143,8 +199,10 @@ impl Turn {
                 break;
             };
             tickets.retain(|p| p.strip_prefix(&root).is_some_and(valid_ticket));
+            // Only a first LIST containing exactly our ticket is quiet.
+            self.alone = !self.waited && tickets.len() == 1 && tickets[0] == path;
             if tickets.len() > 1 {
-                log.inner.lock().unwrap().admission.busy = 8;
+                log.hints().admission.busy = 8;
             }
             tickets.retain(|p| p < &path);
             crate::metrics::queue("admission", tickets.len());
@@ -154,6 +212,7 @@ impl Turn {
                 }
                 break;
             };
+            self.waited = true;
             if !progress.keep_waiting(Instant::now(), tickets.len()) {
                 crate::metrics::event("admission_timeout");
                 break;
@@ -161,33 +220,36 @@ impl Turn {
             if *head != previous {
                 previous = head.clone();
                 changed = Instant::now();
-            } else if changed.elapsed() > STALE_HEAD {
+            } else if head_expired(tickets.len(), poll.duration_since(changed)) {
+                // Use the start of this LIST. Time spent waiting for its
+                // response says nothing about whether the head stayed put.
                 // A crash can strand a ticket. Removing a slow live ticket
                 // only lets another writer compete for the same slot.
                 crate::metrics::event("ticket_timeout");
                 if storage.delete(head).await.is_err() {
                     break;
                 }
-                // Recheck the order. Many waiters can see the same stalled
-                // ticket, but only its immediate successor should advance.
+                // Other waiters can still race us. Recheck the order.
                 previous.clear();
                 continue;
             }
             latency = latency.min(poll.elapsed().max(Duration::from_millis(4)));
             let delay = progress.delay(latency, tickets.len());
-            // With a single predecessor, check just that object until
-            // it disappears. Re-list before advancing or clearing it.
+            // All probes of the same predecessor share a deadline. A
+            // stalled HEAD must give way to a fresh LIST, just like an
+            // error. Only a confirmed disappearance permits prefetch.
+            let deadline = changed + STALE_HEAD;
             loop {
                 tokio::time::sleep(delay).await;
-                if tickets.len() != 1 || changed.elapsed() >= STALE_HEAD {
+                if tickets.len() != 1 || Instant::now() >= deadline {
                     break;
                 }
-                match storage.head(head).await {
-                    Ok(_) => continue,
-                    Err(StorageError::NotFound { .. }) => {
+                match tokio::time::timeout_at(deadline.into(), storage.head(head)).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(StorageError::NotFound { .. })) => {
                         prefetch = speculative.take().map(|start| start())
                     }
-                    Err(_) => (),
+                    Ok(Err(_)) | Err(_) => (),
                 }
                 break;
             }
@@ -208,6 +270,17 @@ pub(crate) fn valid_ticket(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[test]
+fn successor_gets_first_chance_to_clear_the_head() {
+    let before = STALE_HEAD - Duration::from_millis(1);
+    assert!(!head_expired(1, before));
+    assert!(head_expired(1, STALE_HEAD));
+    for ahead in [2, 8, 32, 128] {
+        assert!(!head_expired(ahead, STALE_HEAD + before));
+        assert!(head_expired(ahead, STALE_HEAD * 2));
+    }
 }
 
 #[test]
@@ -245,6 +318,33 @@ fn polling_tracks_turn_time_without_delaying_the_next_writer() {
     assert_eq!(progress.delay(latency, 7), ms(360));
     assert_eq!(progress.delay(latency, 1), ms(2));
     assert_eq!(progress.delay(latency, 128), ms(2000));
+}
+
+#[tokio::test]
+async fn two_abandoned_tickets_cannot_strand_the_queue() {
+    use crate::{open_with_profile, Profile, Storage};
+
+    let disk = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let store = Storage::new(disk.clone());
+    let log = open_with_profile(disk, "queue", "waiting", Profile::MultiWriter)
+        .await
+        .unwrap();
+    for id in [1, 2] {
+        let path = format!("queue/admission/{id:048x}");
+        store
+            .put_bytes(&path, vec![], PutMode::Create.into())
+            .await
+            .unwrap();
+    }
+
+    let mut turn = Turn::default();
+    turn.join(&log, 1).await;
+    assert_eq!(
+        store.list_prefix("queue/admission").await.unwrap(),
+        [turn.path.clone().unwrap()]
+    );
+    turn.release(&log).await;
+    log.close().await.unwrap();
 }
 
 #[tokio::test]

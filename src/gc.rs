@@ -6,8 +6,7 @@ use setsum::Setsum;
 use crate::storage::{ETag, StorageError};
 
 use crate::interfaces::{
-    FragmentManagerFactory, FragmentPointer, FragmentPublisher, ManifestManagerFactory,
-    ManifestPublisher,
+    FragmentManagerFactory, FragmentPublisher, ManifestManagerFactory, ManifestPublisher,
 };
 use crate::manifest::unprefixed_snapshot_path;
 use crate::writer::OnceLogWriter;
@@ -22,8 +21,8 @@ pub(crate) const GARBAGE_PATH: &str = "gc/GARBAGE";
 // A snapshot pointer records offsets but not fragment sequence numbers.
 // Follow its left edge to the actual retained fragment. Only reuse objects
 // that this GC pass has already checked against storage or installed.
-pub(crate) async fn first_snapshot_fragment<P: FragmentPointer>(
-    publisher: &dyn ManifestPublisher<P>,
+pub(crate) async fn first_snapshot_fragment(
+    publisher: &dyn ManifestPublisher,
     root: &SnapshotPointer,
     verified: &[Snapshot],
 ) -> Result<Fragment, Error> {
@@ -74,15 +73,94 @@ pub struct Garbage {
     pub first_to_keep: LogPosition,
 }
 
+/// A saved collection plan bound to the store and prefix used in phase one.
+/// Pass it to both publication and deletion. After a restart, repeat phase
+/// one with the original retention bound or use [crate::LogWriter::garbage_collect].
+#[derive(Clone, Debug)]
+pub struct PreparedGarbage {
+    storage: crate::Storage,
+    prefix: String,
+    first_to_keep: LogPosition,
+    limit: FragmentSeqNo,
+    digest: String,
+    tag: ETag,
+}
+
+impl PreparedGarbage {
+    pub(crate) fn new(
+        target: &impl FragmentPublisher,
+        plan: &Garbage,
+        tag: Option<ETag>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            storage: target.storage().clone(),
+            prefix: target.prefix().to_owned(),
+            first_to_keep: plan.first_to_keep,
+            limit: plan.fragments_to_drop_limit,
+            digest: plan.digest()?,
+            tag: tag.ok_or_else(|| Error::CorruptGarbage("missing plan ETag".into()))?,
+        })
+    }
+
+    /// The first position that this plan will retain.
+    pub fn first_to_keep(&self) -> LogPosition {
+        self.first_to_keep
+    }
+
+    pub(crate) fn check_target(&self, target: &impl FragmentPublisher) -> Result<(), Error> {
+        crate::interfaces::validate_log_target((&self.storage, &self.prefix), target)
+    }
+
+    // Both successful deletion and cancellation leave an empty slot.
+    // Only the persisted manifest can distinguish them.
+    pub(crate) fn check_committed(&self, manifest: &Manifest) -> Result<(), Error> {
+        if manifest.initial_seq_no != Some(self.limit)
+            || manifest.oldest_timestamp() != self.first_to_keep
+            || manifest.gc_plan_digest.as_deref() != Some(self.digest.as_str())
+        {
+            return Err(Error::GarbageCollectionPrecondition(self.limit.into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, plan: &Garbage, tag: &ETag) -> Result<(), Error> {
+        if self.first_to_keep != plan.first_to_keep
+            || &self.tag != tag
+            || self.digest != plan.digest()?
+        {
+            return Err(Error::GarbageCollectionPrecondition(
+                plan.fragments_to_drop_limit.into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 // A reset keeps the complete deletion list until we can prove no
 // publisher still needs it. The unique marker prevents a delayed reset
 // from clearing a subsequent reset of the same plan on content-based ETags.
 // It is coordination metadata and is excluded from the manifest digest.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoredGarbage {
+pub(crate) struct StoredGarbage<T = Garbage> {
     #[serde(flatten)]
-    pub(crate) plan: Garbage,
+    pub(crate) plan: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) resetting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleared: Option<String>,
+}
+
+impl<'a> StoredGarbage<&'a Garbage> {
+    pub(crate) fn for_write(plan: &'a Garbage) -> Self {
+        // Each clear must change the ETag even on content-based stores.
+        // An old planner must not replace a new empty marker after
+        // another collection cycle. Keep the generation across retries.
+        Self {
+            plan,
+            resetting: None,
+            cleared: plan.is_empty().then(|| uuid::Uuid::new_v4().to_string()),
+        }
+    }
 }
 
 impl StoredGarbage {
@@ -100,6 +178,7 @@ impl StoredGarbage {
         let marked = Self {
             plan,
             resetting: Some(uuid::Uuid::new_v4().to_string()),
+            cleared: None,
         };
         let bytes = serde_json::to_vec(&marked)
             .map_err(|e| Error::CorruptGarbage(format!("could not encode reset: {e}")))?;
@@ -156,10 +235,10 @@ impl Garbage {
     }
 
     #[allow(clippy::result_large_err)]
-    pub async fn new<P: FragmentPointer>(
+    pub async fn new(
         manifest: &Manifest,
         snapshots: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first_to_keep: LogPosition,
     ) -> Result<Option<Self>, Error> {
         let dropped_snapshots = manifest
@@ -238,18 +317,18 @@ impl Garbage {
     }
 
     #[tracing::instrument(skip(fragment_publisher))]
-    pub async fn load<FP: FragmentPointer>(
+    pub async fn load(
         options: &ThrottleOptions,
-        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+        fragment_publisher: &dyn FragmentPublisher,
     ) -> Result<Option<(Garbage, Option<ETag>)>, Error> {
         Ok(Self::load_stored(options, fragment_publisher)
             .await?
             .map(|(stored, tag)| (stored.plan, tag)))
     }
 
-    pub(crate) async fn load_stored<FP: FragmentPointer>(
+    pub(crate) async fn load_stored(
         options: &ThrottleOptions,
-        fragment_publisher: &dyn FragmentPublisher<FragmentPointer = FP>,
+        fragment_publisher: &dyn FragmentPublisher,
     ) -> Result<Option<(StoredGarbage, Option<ETag>)>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retries = 0;
@@ -274,10 +353,10 @@ impl Garbage {
     }
 
     #[tracing::instrument(skip(self, manifest_publisher, fragment_publisher))]
-    pub async fn install<FP: FragmentPointer>(
+    pub async fn install(
         &self,
-        manifest_publisher: &dyn ManifestPublisher<FP>,
-        fragment_publisher: &(dyn FragmentPublisher<FragmentPointer = FP> + Sync),
+        manifest_publisher: &dyn ManifestPublisher,
+        fragment_publisher: &(dyn FragmentPublisher + Sync),
         options: &ThrottleOptions,
         existing: Option<&ETag>,
     ) -> Result<Option<ETag>, Error> {
@@ -302,9 +381,9 @@ impl Garbage {
         )
     }
 
-    pub async fn install_new_snapshots<P: FragmentPointer>(
+    pub async fn install_new_snapshots(
         &self,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
     ) -> Result<(), Error> {
         for snap in self.snapshots_to_make.iter() {
             manifest_publisher.snapshot_install(snap).await?;
@@ -314,9 +393,9 @@ impl Garbage {
 
     // Phase 1 saved the split path from leaf to root. Recreate missing
     // objects in that order, but never overwrite an incompatible object.
-    pub(crate) async fn ensure_replacements<P: FragmentPointer>(
+    pub(crate) async fn ensure_replacements(
         &self,
-        publisher: &dyn ManifestPublisher<P>,
+        publisher: &dyn ManifestPublisher,
         oldest: LogPosition,
     ) -> Result<(), Error> {
         // A later collection has already retired this split path.
@@ -375,11 +454,11 @@ impl Garbage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn drop_snapshot<P: FragmentPointer>(
+    pub async fn drop_snapshot(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first: &mut bool,
         first_to_keep: &mut LogPosition,
     ) -> Result<Setsum, Error> {
@@ -423,11 +502,11 @@ impl Garbage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn replace_snapshot<P: FragmentPointer>(
+    pub async fn replace_snapshot(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         first_to_keep: &mut LogPosition,
         first: &mut bool,
     ) -> Result<(Setsum, Option<SnapshotPointer>), Error> {
@@ -442,11 +521,11 @@ impl Garbage {
         .await
     }
 
-    async fn replace_snapshot_until<P: FragmentPointer>(
+    async fn replace_snapshot_until(
         &mut self,
         ptr: &SnapshotPointer,
         snapshot_cache: &dyn SnapshotCache,
-        manifest_publisher: &dyn ManifestPublisher<P>,
+        manifest_publisher: &dyn ManifestPublisher,
         cutoff: LogPosition,
         dropped_through: &mut LogPosition,
         first: &mut bool,
@@ -619,20 +698,11 @@ impl Garbage {
 
 ///////////////////////////////////////// GarbageCollector /////////////////////////////////////////
 
-pub struct GarbageCollector<
-    P: FragmentPointer,
-    FP: FragmentManagerFactory<FragmentPointer = P>,
-    MP: ManifestManagerFactory<FragmentPointer = P>,
-> {
-    log: Arc<OnceLogWriter<P, FP::Publisher, MP::Publisher>>,
+pub struct GarbageCollector<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
+    log: Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>,
 }
 
-impl<
-        P: FragmentPointer,
-        FP: FragmentManagerFactory<FragmentPointer = P>,
-        MP: ManifestManagerFactory<FragmentPointer = P>,
-    > GarbageCollector<P, FP, MP>
-{
+impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> GarbageCollector<FP, MP> {
     /// Open the log into a state where it can be garbage collected.
     pub async fn open(
         options: LogWriterOptions,
@@ -675,18 +745,18 @@ impl<
         &self,
         options: &GarbageCollectionOptions,
         keep_at_least: Option<LogPosition>,
-    ) -> Result<bool, Error> {
-        self.log
-            .garbage_collect_phase1_compute_garbage(options, keep_at_least)
-            .await
+    ) -> Result<Option<PreparedGarbage>, Error> {
+        self.log.prepare_garbage(options, keep_at_least).await
     }
 
+    /// Delete only the committed plan returned by phase one.
     pub async fn garbage_collect_phase3_delete_garbage(
         &self,
         options: &GarbageCollectionOptions,
+        prepared: &PreparedGarbage,
     ) -> Result<(), Error> {
         self.log
-            .garbage_collect_phase3_delete_garbage(options, None)
+            .garbage_collect_phase3_delete_garbage(options, prepared, None)
             .await
     }
 }

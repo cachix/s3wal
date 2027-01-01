@@ -10,7 +10,6 @@ use crate::CursorStore;
 use crate::CursorStoreOptions;
 use crate::CursorWitness;
 use crate::Error;
-use crate::FragmentSeqNo;
 use crate::LogPosition;
 use crate::LogReaderOptions;
 use crate::Manifest;
@@ -60,7 +59,7 @@ impl ManifestReader {
 }
 
 #[async_trait::async_trait]
-impl ManifestConsumer<(FragmentSeqNo, LogPosition)> for ManifestReader {
+impl ManifestConsumer for ManifestReader {
     fn manifest_target(&self) -> (&Storage, &str) {
         (&self.storage, &self.prefix)
     }

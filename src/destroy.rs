@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 
-use crate::interfaces::{FragmentPointer, ManifestPublisher};
+use crate::interfaces::ManifestPublisher;
 use crate::manifest::{manifest_path, snapshot_setsum};
-use crate::writer::{valid_hash, valid_ticket, DELETE_BATCH_SIZE};
+use crate::writer::{valid_group, valid_hash, valid_page, valid_ticket, DELETE_BATCH_SIZE};
 use crate::{
     parse_fragment_path, unprefixed_fragment_path, unprefixed_snapshot_path, Error, FragmentSeqNo,
 };
@@ -23,7 +23,12 @@ fn owned_key(path: &str) -> bool {
     path == crate::gc::GARBAGE_PATH
         || path == crate::cursors::REGISTRY_PATH
         || path.strip_prefix("admission/").is_some_and(valid_ticket)
-        || path.strip_prefix("idempotency/v1/").is_some_and(valid_hash)
+        || path
+            .strip_prefix("idempotency/claims/")
+            .is_some_and(valid_page)
+        || path
+            .strip_prefix("idempotency/groups/")
+            .is_some_and(valid_group)
         || path
             .strip_prefix("idempotency/archive/")
             .is_some_and(valid_hash)
@@ -32,9 +37,7 @@ fn owned_key(path: &str) -> bool {
 /// Destroy the log addressed by this manifest publisher. Stop all writers
 /// and maintenance first. An unknown key, including a nested log, aborts
 /// the preflight before any deletes. Retry after a storage failure.
-pub async fn destroy<P: FragmentPointer>(
-    manifest_publisher: &dyn ManifestPublisher<P>,
-) -> Result<(), Error> {
+pub async fn destroy(manifest_publisher: &dyn ManifestPublisher) -> Result<(), Error> {
     let (storage, prefix) = manifest_publisher.manifest_target();
     crate::storage::validate_prefix(prefix)?;
     if manifest_publisher.manifest_load().await?.is_none() {

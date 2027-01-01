@@ -23,7 +23,7 @@ impl MockManifestPublisher {
 }
 
 #[async_trait::async_trait]
-impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for MockManifestPublisher {
+impl ManifestPublisher for MockManifestPublisher {
     async fn recover(&mut self) -> Result<(), s3wal::Error> {
         Ok(())
     }

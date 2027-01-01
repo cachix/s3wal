@@ -9,6 +9,10 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use s3wal::{open, LogPosition, Record, S3LogWriter};
 use tokio::sync::Notify;
 
+#[path = "common/receipts.rs"]
+mod receipts;
+use receipts::live_receipts;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Write {
     Claim,
@@ -35,6 +39,7 @@ impl Cut {
 enum Request {
     Get,
     Put(Write),
+    ListCursors,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +56,7 @@ struct Network {
     pause_receipt: AtomicBool,
     receipt_read: Notify,
     release_receipt: Notify,
+    unchanged_pages: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Display for Network {
@@ -120,7 +126,13 @@ impl ObjectStore for Network {
             self.resume.notified().await;
         }
         self.requests.lock().unwrap().push(Request::Get);
-        let result = self.disk.get_opts(path, opts).await?;
+        let result = self.disk.get_opts(path, opts).await;
+        if path.as_ref().contains("/idempotency/claims/")
+            && matches!(&result, Err(Error::NotModified { .. }))
+        {
+            self.unchanged_pages.fetch_add(1, Ordering::Relaxed);
+        }
+        let result = result?;
         if path.as_ref().contains("/idempotency/")
             && self.pause_receipt.swap(false, Ordering::Relaxed)
         {
@@ -143,6 +155,9 @@ impl ObjectStore for Network {
         self.disk.delete_stream(paths)
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        if prefix.is_some_and(|p| p.as_ref().ends_with("/cursor")) {
+            self.requests.lock().unwrap().push(Request::ListCursors);
+        }
         self.disk.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
@@ -174,6 +189,24 @@ async fn collect(log: &S3LogWriter, from: usize) {
     log.garbage_collect(&Default::default(), None)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn collection_reads_the_registry_without_listing_cursors() {
+    let store = Arc::new(Network::default());
+    let log = open(store.clone(), "log").await.unwrap();
+    for i in 1..=4 {
+        log.append(vec![i]).await.unwrap();
+    }
+    store.requests.lock().unwrap().clear();
+    collect(&log, 3).await;
+    assert!(!store
+        .requests
+        .lock()
+        .unwrap()
+        .contains(&Request::ListCursors));
+    let reader = log.reader(Default::default()).await.unwrap();
+    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(3));
 }
 
 async fn simulate(seed: u64) {
@@ -420,6 +453,48 @@ async fn uncontended_claims_need_four_puts_and_recent_retries_only_read() {
 }
 
 #[tokio::test]
+async fn retries_revalidate_shared_pages_and_follow_changes() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let entries = vec![("order-10", vec![1]), ("order-19", vec![2])];
+    let positions = writer.append_keyed(entries.clone()).await.unwrap();
+    let reads = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let reused = || store.unchanged_pages.load(Ordering::Relaxed);
+    reads();
+    assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
+    assert_eq!(reads(), [Request::Get]);
+    assert_eq!(reused(), 1);
+
+    // A neighbor changes the page ETag. A single conditional GET must
+    // fetch and cache the new version before it can serve another retry.
+    let peer = open(store.clone(), "log").await.unwrap();
+    assert_eq!(peer.append_once("order-12", vec![3]).await.unwrap(), pos(3));
+    reads();
+    assert_eq!(
+        writer.append_once("order-10", vec![1]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(reads(), [Request::Get]);
+    assert_eq!(reused(), 1);
+    assert!(matches!(
+        writer.append_once("order-19", vec![9]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(reads(), [Request::Get]);
+    assert_eq!(reused(), 2);
+
+    store.offline_reads.store(true, Ordering::Relaxed);
+    assert!(writer.append_once("order-10", vec![1]).await.is_err());
+    store.offline_reads.store(false, Ordering::Relaxed);
+    assert_eq!(peer.compact_receipts().await.unwrap(), 3);
+    assert_eq!(
+        writer.append_once("order-10", vec![1]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(reused(), 2);
+}
+
+#[tokio::test]
 async fn stale_view_reconciles_with_published_batch_and_refreshes_for_next_key() {
     let store = Arc::new(Network::default());
     let stale = open(store.clone(), "log").await.unwrap();
@@ -506,10 +581,7 @@ async fn evicted_key_still_uses_the_durable_receipt() {
         store.requests.lock().unwrap().clear();
     }
     assert_eq!(writer.append_once("0", vec![1]).await.unwrap(), pos(1));
-    assert_eq!(
-        *store.requests.lock().unwrap(),
-        [Request::Put(Write::Claim), Request::Get]
-    );
+    assert_eq!(*store.requests.lock().unwrap(), [Request::Get]);
 }
 
 #[tokio::test]
@@ -540,12 +612,15 @@ async fn atomic_and_independent_batches_have_distinct_request_costs() {
     let positions = writer.append_keyed(entries.clone()).await.unwrap();
     assert_eq!(positions, (17..33).map(pos).collect::<Vec<_>>());
     let ops = take();
-    assert_eq!(ops.len(), 35);
-    assert!(ops[..16].iter().all(|op| *op == Put(Claim)));
-    assert_eq!(ops[16..19], [Get, Put(Fragment), Put(Manifest)]);
-    assert!(ops[19..].iter().all(|op| *op == Put(Commit)));
+    // The sixteen keys occupy twelve distinct digest pages.
+    assert_eq!(ops.len(), 27);
+    // One claim updates the page already occupied by the atomic batch.
+    assert_eq!(ops[..12].iter().filter(|op| **op == Put(Claim)).count(), 11);
+    assert_eq!(ops[..12].iter().filter(|op| **op == Put(Commit)).count(), 1);
+    assert_eq!(ops[12..15], [Get, Put(Fragment), Put(Manifest)]);
+    assert!(ops[15..].iter().all(|op| *op == Put(Commit)));
     assert_eq!(writer.append_keyed(entries).await.unwrap(), positions);
-    assert_eq!(take().len(), 16);
+    assert_eq!(take().len(), 12);
 }
 
 #[tokio::test]
@@ -752,18 +827,19 @@ async fn mixed_batches_only_publish_fresh_distinct_keys() {
         assert_eq!(writer.append_keyed(mixed.clone()).await.unwrap(), expected);
         let ops = take();
         let count = |op| ops.iter().filter(|o| **o == op).count();
-        assert_eq!(count(Get), 9);
-        assert_eq!(count(Put(Claim)), if reopen { 16 } else { 8 });
+        // Seven old pages, eight new pages, one shared by both sets.
+        assert_eq!(count(Get), 8);
+        assert_eq!(count(Put(Claim)), if reopen { 14 } else { 7 });
         // After reopening, each new key follows an unexpected existing key.
         // Each shifted index must be persisted before the fragment PUT.
-        assert_eq!(count(Put(Commit)), if reopen { 16 } else { 8 });
+        assert_eq!(count(Put(Commit)), if reopen { 17 } else { 9 });
         assert_eq!(count(Put(Fragment)), 1);
         assert_eq!(count(Put(Manifest)), 1);
-        assert_eq!(ops.len(), if reopen { 43 } else { 27 });
+        assert_eq!(ops.len(), if reopen { 41 } else { 26 });
 
         assert_eq!(writer.append_keyed(mixed).await.unwrap(), expected);
         let reads = take();
-        assert_eq!(reads.len(), 16);
+        assert_eq!(reads.len(), 14);
         assert!(reads.iter().all(|op| *op == Get));
         assert!(matches!(
             writer
@@ -888,7 +964,13 @@ async fn frequent_retries_stay_recent_as_new_keys_arrive() {
         store.requests.lock().unwrap().clear();
         let positions = writer.append_keyed(entries).await.unwrap();
         assert_eq!(positions[0], pos(1));
-        assert_eq!(store.requests.lock().unwrap().len(), 20, "batch {i}");
+        let requests = store.requests.lock().unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| **r == Request::Get).count(),
+            2,
+            "batch {i}"
+        );
+        assert!(requests.len() <= 20, "batch {i}");
     }
 }
 
@@ -912,10 +994,7 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
         }
         network.resume.notify_one();
         assert!(merge.await.is_err());
-        assert_eq!(
-            store.list_prefix("log/idempotency/v1").await.unwrap().len(),
-            1
-        );
+        assert_eq!(live_receipts(&store, "log").await, 1);
         let audit = open(network.clone(), "log").await.unwrap();
         assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
         assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
@@ -926,25 +1005,12 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
         assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
         assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
         audit.close().await.unwrap();
-        // An ambiguous CAS may leave an unreferenced proposal. Exercise
-        // both reachable objects in this one-page archive.
-        let bytes = store.get("log/manifest/MANIFEST").await.unwrap();
-        let root = s3wal::interfaces::s3::decode_manifest(&bytes)
-            .unwrap()
-            .receipt_archive
-            .unwrap();
-        let dir = format!("log/idempotency/archive/{root}");
-        let bytes = store.get(&dir).await.unwrap();
-        let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let id = index["data"]["children"]
-            .as_object()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()["id"]
-            .as_str()
-            .unwrap();
-        for key in [dir, format!("log/idempotency/archive/{id}")] {
+        // Sweep any ambiguous proposal, then corrupt each live object in
+        // turn without depending on the archive's wire format.
+        s3wal::cleanup_receipt_archive(&store, "log").await.unwrap();
+        let objects = store.list_prefix("log/idempotency/archive").await.unwrap();
+        assert_eq!(objects.len(), 2);
+        for key in objects {
             let path = Path::from(key);
             let original = network
                 .disk
@@ -1002,14 +1068,7 @@ async fn archive_merges_multiple_pages_and_retains_pending_claims() {
             to - from
         );
     }
-    assert_eq!(
-        storage
-            .list_prefix("log/idempotency/v1")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(live_receipts(&storage, "log").await, 1);
     assert_eq!(
         storage
             .list_prefix("log/idempotency/archive")
@@ -1186,11 +1245,7 @@ async fn conflicting_batch_clears_all_recreated_archived_claims() {
             .await,
         Err(s3wal::Error::IdempotencyConflict)
     ));
-    assert!(storage
-        .list_prefix("log/idempotency/v1")
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(live_receipts(&storage, "log").await, 0);
     let audit = open(store, "log").await.unwrap();
     assert_eq!(audit.append_keyed(keys).await.unwrap(), at);
 }
@@ -1205,7 +1260,12 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
     assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
     for key in ["old", "new"] {
         *network.cut.lock().unwrap() = Some(Cut {
-            write: Write::Claim,
+            // The retired page is reused with an ETag update.
+            write: if key == "old" {
+                Write::Commit
+            } else {
+                Write::Claim
+            },
             after: true,
             timeout: false,
         });
@@ -1214,23 +1274,9 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
             result = stale.append_once(key, vec![2]) => panic!("missed claim {result:?}"),
         }
     }
-    assert_eq!(
-        storage
-            .list_prefix("log/idempotency/v1")
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(live_receipts(&storage, "log").await, 2);
     assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
-    assert_eq!(
-        storage
-            .list_prefix("log/idempotency/v1")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(live_receipts(&storage, "log").await, 1);
     let audit = open(network, "log").await.unwrap();
     assert_eq!(audit.append_once("old", vec![1]).await.unwrap(), at);
     assert!(matches!(
@@ -1554,4 +1600,124 @@ async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
         ));
         assert_eq!(storage.get(&foreign).await.unwrap().as_slice(), [9]);
     }
+}
+
+// Both hashes start with the same six bits. A late commit must finish
+// the second member even after another writer archived the first.
+#[tokio::test]
+async fn shared_page_survives_solo_retry_retirement_and_late_commit() {
+    let store = Arc::new(Network::default());
+    let storage = s3wal::Storage::new(store.clone());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let peer = open(store.clone(), "log").await.unwrap();
+    *store.cut.lock().unwrap() = Some(Cut {
+        write: Write::Commit,
+        after: false,
+        timeout: false,
+    });
+    let entries = vec![("order-10", vec![42]), ("order-19", vec![42])];
+    let mut batch = Box::pin(writer.append_keyed(entries.clone()));
+    tokio::select! {
+        result=&mut batch=>panic!("missed commit {result:?}"),
+        _=store.paused.notified()=>{}
+    }
+    assert_eq!(
+        storage
+            .list_prefix("log/idempotency/claims")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        peer.append_once("order-10", vec![42]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(peer.compact_receipts().await.unwrap(), 1);
+    assert_eq!(live_receipts(&storage, "log").await, 1);
+    collect(&peer, 3).await;
+    store.resume.notify_one();
+    assert_eq!(batch.await.unwrap(), [pos(1), pos(2)]);
+    let audit = open(store, "log").await.unwrap();
+    assert_eq!(audit.append_keyed(entries).await.unwrap(), [pos(1), pos(2)]);
+    assert!(matches!(
+        audit.append_once("order-19", vec![8]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(audit.compact_receipts().await.unwrap(), 1);
+    assert_eq!(live_receipts(&storage, "log").await, 0);
+}
+
+#[tokio::test]
+async fn retirement_rebases_over_a_neighbor_added_after_publication() {
+    let store = Arc::new(Network::default());
+    let storage = s3wal::Storage::new(store.clone());
+    let writer = open(store.clone(), "log").await.unwrap();
+    writer.append_once("order-10", vec![1]).await.unwrap();
+    *store.cut.lock().unwrap() = Some(Cut {
+        write: Write::Commit,
+        after: false,
+        timeout: false,
+    });
+    let mut retire = Box::pin(writer.compact_receipts());
+    tokio::select! {
+        result=&mut retire=>panic!("missed retirement {result:?}"),
+        _=store.paused.notified()=>{}
+    }
+    let peer = open(store.clone(), "log").await.unwrap();
+    assert_eq!(peer.append_once("order-19", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(live_receipts(&storage, "log").await, 2);
+    store.resume.notify_one();
+    assert_eq!(retire.await.unwrap(), 1);
+    assert_eq!(live_receipts(&storage, "log").await, 1);
+    let audit = open(store, "log").await.unwrap();
+    assert_eq!(
+        audit.append_once("order-10", vec![1]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(
+        audit.append_once("order-19", vec![2]).await.unwrap(),
+        pos(2)
+    );
+    assert_eq!(audit.append(vec![3]).await.unwrap(), pos(3));
+}
+
+#[tokio::test]
+async fn full_page_routes_new_claims_after_its_rows_are_archived() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    let store = Arc::new(Network::default());
+    let storage = s3wal::Storage::new(store.clone());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let stale = open(store.clone(), "log").await.unwrap();
+    let keys: Vec<_> = (0..)
+        .map(|i| format!("bulk-{i}"))
+        .filter(|k| digest(&SHA256, k.as_bytes()).as_ref()[0] < 4)
+        .take(131)
+        .collect();
+    let entries: Vec<_> = keys[..130].iter().map(|k| (k, vec![4])).collect();
+    let at = writer.append_keyed(entries.clone()).await.unwrap();
+    assert!(
+        storage
+            .list_prefix("log/idempotency/claims")
+            .await
+            .unwrap()
+            .len()
+            >= 2
+    );
+    assert_eq!(writer.compact_receipts().await.unwrap(), 130);
+    assert_eq!(live_receipts(&storage, "log").await, 0);
+    assert_eq!(
+        stale.append_once(&keys[129], vec![4]).await.unwrap(),
+        pos(130)
+    );
+    assert_eq!(
+        writer.append_once(&keys[130], vec![9]).await.unwrap(),
+        pos(131)
+    );
+    let audit = open(store, "log").await.unwrap();
+    assert_eq!(audit.append_keyed(entries).await.unwrap(), at);
+    assert_eq!(
+        audit.append_once(&keys[130], vec![9]).await.unwrap(),
+        pos(131)
+    );
 }

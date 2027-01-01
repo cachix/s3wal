@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use futures::future::try_join_all;
 use rand::Rng;
 use s3wal::{
-    Error, FragmentSeqNo, Limits, LogPosition, LogWriter, Manifest, ManifestManagerFactory,
+    Error, Limits, LogPosition, LogWriter, Manifest, ManifestManagerFactory,
     S3FragmentManagerFactory, S3LogWriter, S3ManifestManagerFactory,
 };
 
@@ -16,7 +16,7 @@ mod profile;
 mod sustained;
 pub(super) use profile::{precondition_failed, transport_error};
 
-type Writer = LogWriter<(FragmentSeqNo, LogPosition), S3FragmentManagerFactory, Manifests>;
+type Writer = LogWriter<S3FragmentManagerFactory, Manifests>;
 
 // Both factories address the same log. Only the recovery policy differs.
 // Switch on the next reopen, never in the middle of a publication.
@@ -27,7 +27,6 @@ struct Manifests {
 
 #[async_trait::async_trait]
 impl ManifestManagerFactory for Manifests {
-    type FragmentPointer = (FragmentSeqNo, LogPosition);
     type Publisher = s3wal::ManifestManager;
     type Consumer = s3wal::ManifestReader;
 

@@ -375,3 +375,48 @@ async fn rustfs_restart_during_writes() {
         log.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "starts and kills a private RustFS server, requires rustfs and curl"]
+async fn batch_receipt_survives_restart_without_the_fragment() {
+    let mut server = RustFs::start();
+    let prefix = "groups";
+    let store = server.store(server.address);
+    let writer = s3wal::open(store.clone(), prefix).await.unwrap();
+    let records: Vec<_> = (0..64).map(|i| (i.to_string(), vec![23])).collect();
+    let positions = writer.append_keyed(records.clone()).await.unwrap();
+    let end = LogPosition::from_offset(65);
+    writer
+        .reader(Default::default())
+        .await
+        .unwrap()
+        .update_intrinsic_cursor(end, 1, "collector", false)
+        .await
+        .unwrap();
+    writer
+        .garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    let disk = Storage::new(store);
+    assert!(disk.list_prefix("groups/log").await.unwrap().is_empty());
+    assert_eq!(
+        disk.list_prefix("groups/idempotency/groups")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.kill();
+    drop(writer);
+    server.boot();
+    let store = server.store(server.address);
+    let recovered = s3wal::open(store.clone(), prefix).await.unwrap();
+    assert_eq!(
+        recovered.append_keyed(records.clone()).await.unwrap(),
+        positions
+    );
+    assert_eq!(recovered.compact_receipts().await.unwrap(), records.len());
+    let audit = s3wal::open(store, prefix).await.unwrap();
+    assert_eq!(audit.append_keyed(records).await.unwrap(), positions);
+    assert_eq!(audit.append(vec![42]).await.unwrap(), end);
+}

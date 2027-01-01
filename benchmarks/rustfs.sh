@@ -25,11 +25,26 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$work/data"
+trace=()
+if [[ -n ${S3WAL_RUSTFS_SYNC_TRACE:-} ]]; then
+    # Keep one file per thread. -D keeps the server as our direct child
+    # so cleanup still stops and waits for it when the benchmark exits.
+    command -v strace >/dev/null || { echo "strace must be on PATH" >&2; exit 1; }
+    mkdir -- "$S3WAL_RUSTFS_SYNC_TRACE"
+    trace=(strace -D -ff -qq --seccomp-bpf -ttt -T
+        -o "$(realpath -- "$S3WAL_RUSTFS_SYNC_TRACE")/sync")
+    if [[ ${S3WAL_RUSTFS_SYNC_PATHS:-0} == 1 ]]; then
+        # Follow temporary files to their published names without tracing data.
+        trace+=(-y -s 1024 -e trace=fsync,fdatasync,rename,renameat,unlink)
+    else
+        trace+=(-e trace=fsync,fdatasync)
+    fi
+fi
 (
     cd "$work"
     exec env -i PATH="$PATH" HOME="$PWD" RUSTFS_CONSOLE_ENABLE=false \
         RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
-        rustfs server --address "$address" --region us-east-1 "$PWD/data"
+        "${trace[@]}" rustfs server --address "$address" --region us-east-1 "$PWD/data"
 ) >"$work/server.log" 2>&1 &
 server=$!
 

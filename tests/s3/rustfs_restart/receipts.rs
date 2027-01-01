@@ -59,7 +59,7 @@ async fn interrupt(
             let mut upstream = TcpStream::connect(server.address).await.unwrap();
             upstream.write_all(line.as_bytes()).await.unwrap();
             let path = line.split_whitespace().nth(1).unwrap();
-            if !line.starts_with("PUT ") || !path.contains("/orders/idempotency/v1/") {
+            if !line.starts_with("PUT ") || !path.contains("/orders/idempotency/claims/") {
                 tokio::spawn(async move {
                     let _ = io::copy_bidirectional(&mut client, &mut upstream).await;
                 });
@@ -118,7 +118,7 @@ async fn exercise(server: &mut RustFs, write: Write, stop: usize, boundary: Boun
     let store = scoped(server.store(server.address), &prefix);
     let seed = open(store.clone(), "orders").await.unwrap();
     assert_eq!(
-        seed.append_once("old", vec![7]).await.unwrap(),
+        seed.append_once("earlier", vec![7]).await.unwrap(),
         LogPosition::from_offset(1)
     );
     if write == Write::Relocate {

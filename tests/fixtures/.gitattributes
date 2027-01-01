@@ -1,3 +1,7 @@
-v2/** -text
-v2/log/** binary
-v2/idempotency/** binary
+v5/** -text
+v5/log/** binary
+v5/idempotency/** binary
+archive/** -text
+archive/idempotency/** binary
+v5/manifest/MANIFEST binary
+archive/manifest/MANIFEST binary

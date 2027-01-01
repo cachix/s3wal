@@ -13,8 +13,8 @@ use s3wal::{
 
 use crate::{common::assert_numbered_replay, support};
 
-const WORKER: &str = "S3WAL_CRASH_WORKER";
-const CRASH: i32 = 86;
+pub(super) const WORKER: &str = "S3WAL_CRASH_WORKER";
+pub(super) const CRASH: i32 = 86;
 const MANIFEST: &str = "orders/manifest/MANIFEST";
 const BATCH_END: u8 = 17;
 
@@ -88,7 +88,7 @@ impl HttpService for CrashClient {
     }
 }
 
-fn start_watchdog() {
+pub(super) fn start_watchdog() {
     // A stuck writer should fail the test, never look like the intended exit.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(30));
@@ -122,7 +122,7 @@ fn crash_at(prefix: &str, point: Point) {
     run_child("crash_recovery::writer_process_crash", prefix, point);
 }
 
-fn run_child(test: &str, prefix: &str, point: impl serde::Serialize + std::fmt::Debug) {
+pub(super) fn run_child(test: &str, prefix: &str, point: impl serde::Serialize + std::fmt::Debug) {
     let output = process::Command::new(env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture"])
         .env(WORKER, serde_json::to_string(&(prefix, &point)).unwrap())
@@ -275,12 +275,19 @@ async fn receipt_compactor_crash() {
         start_watchdog();
         let (prefix, point): (String, Point) = serde_json::from_str(&args).unwrap();
         let store = Storage::new(support::s3_store(endpoint, prefix, point));
-        s3wal::compact_receipts(&store, "orders").await.unwrap();
+        s3wal::compact_receipts_with_options(
+            &store,
+            "orders",
+            s3wal::ReceiptCompactionOptions::default()
+                .with_page_concurrency(std::num::NonZeroUsize::MIN),
+        )
+        .await
+        .unwrap();
         panic!("missed merge cut {point:?}");
     }
-    // Segment, index, root CAS, DeleteObjects. Stop before the SDK gets
+    // Segment, index, root CAS, three page updates. Stop before the SDK gets
     // each response, including the final acknowledgement.
-    for n in 1..=4 {
+    for n in 1..=6 {
         let prefix = format!("test-{}", uuid::Uuid::new_v4());
         let client = support::s3_store(
             endpoint.clone(),
@@ -297,16 +304,11 @@ async fn receipt_compactor_crash() {
             &prefix,
             Point::Merge(n),
         );
-        let manifest =
-            s3wal::interfaces::s3::decode_manifest(&store.get(MANIFEST).await.unwrap()).unwrap();
+        let manifest = s3wal::Manifest::decode(&store.get(MANIFEST).await.unwrap()).unwrap();
         assert_eq!(manifest.receipt_archive.is_some(), n >= 3);
         assert_eq!(
-            store
-                .list_prefix("orders/idempotency/v1")
-                .await
-                .unwrap()
-                .len(),
-            if n == 4 { 0 } else { 3 }
+            crate::receipts::live_receipts(&store, "orders").await,
+            3 - n.saturating_sub(3)
         );
         let log = s3wal::open(client.clone(), "orders").await.unwrap();
         assert_eq!(log.append_keyed(entries.clone()).await.unwrap(), at);

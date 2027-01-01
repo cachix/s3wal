@@ -131,24 +131,25 @@ async fn scrub_bypasses_reader_and_factory_caches() {
     }
 }
 
-async fn prepare(storage: &Arc<Storage>) -> Garbage {
+async fn prepare(storage: &Arc<Storage>) -> (Garbage, s3wal::PreparedGarbage) {
     let writer = seed(storage, 6).await;
-    assert!(writer
+    let prepared = writer
         .garbage_collect_phase1_compute_garbage(&Default::default(), Some(pos(2)))
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     writer.close().await.unwrap();
     let plan: Garbage =
         serde_json::from_slice(&storage.get(&Garbage::path(PREFIX)).await.unwrap()).unwrap();
     // Splitting the left leaf also replaces the parent.
     assert_eq!(plan.snapshots_to_make.len(), 2);
-    plan
+    (plan, prepared)
 }
 
 #[tokio::test]
 async fn resume_rebuilds_missing_snapshots_before_publication() {
     let storage = Arc::new(crate::support::storage());
-    let plan = prepare(&storage).await;
+    let (plan, _) = prepare(&storage).await;
     for snapshot in &plan.snapshots_to_make {
         storage
             .delete(&format!("{PREFIX}/{}", snapshot.path))
@@ -166,7 +167,7 @@ async fn resume_rebuilds_missing_snapshots_before_publication() {
 #[tokio::test]
 async fn damaged_replacement_stops_gc_before_publication() {
     let storage = Arc::new(crate::support::storage());
-    let plan = prepare(&storage).await;
+    let (plan, prepared) = prepare(&storage).await;
     let path = format!("{PREFIX}/{}", plan.snapshots_to_make[0].path);
     storage
         .put_bytes(&path, b"damaged".to_vec(), Default::default())
@@ -180,7 +181,9 @@ async fn damaged_replacement_stops_gc_before_publication() {
         .unwrap();
     let gc = GarbageCollectionOptions::default();
     assert!(matches!(
-        resumed.garbage_collect_phase2_update_manifest(&gc).await,
+        resumed
+            .garbage_collect_phase2_update_manifest(&gc, &prepared)
+            .await,
         Err(Error::CorruptManifest(_))
     ));
     check(&storage, 1, &[1, 2, 3, 4, 5, 6]).await;
@@ -196,11 +199,11 @@ async fn damaged_replacement_stops_gc_before_publication() {
 #[tokio::test]
 async fn cleanup_after_restart_restores_the_published_replacement() {
     let storage = Arc::new(crate::support::storage());
-    let plan = prepare(&storage).await;
+    let (plan, prepared) = prepare(&storage).await;
     let gc = GarbageCollectionOptions::default();
     let writer = open(&storage, "publish").await;
     writer
-        .garbage_collect_phase2_update_manifest(&gc)
+        .garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
     writer.close().await.unwrap();
@@ -210,7 +213,7 @@ async fn cleanup_after_restart_restores_the_published_replacement() {
         .unwrap();
     let resumed = open(&storage, "cleanup").await;
     resumed
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     check(&storage, 2, &[2, 3, 4, 5, 6]).await;
@@ -225,7 +228,8 @@ async fn saved_plan_cannot_delete_the_first_retained_snapshot_fragment() {
         assert!(writer
             .garbage_collect_phase1_compute_garbage(&gc, Some(pos(cutoff)))
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         writer.close().await.unwrap();
 
         // At 2 the plan rewrites both levels. At 3 it promotes an existing leaf.
@@ -279,12 +283,12 @@ async fn saved_plan_cannot_delete_the_first_retained_snapshot_fragment() {
 async fn changed_snapshot_list_cannot_authorize_deletion_before_or_after_publication() {
     for published in [false, true] {
         let storage = Arc::new(crate::support::storage());
-        let mut plan = prepare(&storage).await;
+        let (mut plan, prepared) = prepare(&storage).await;
         let gc = GarbageCollectionOptions::default();
         if published {
             let writer = open(&storage, "publish").await;
             writer
-                .garbage_collect_phase2_update_manifest(&gc)
+                .garbage_collect_phase2_update_manifest(&gc, &prepared)
                 .await
                 .unwrap();
             writer.close().await.unwrap();
@@ -302,11 +306,9 @@ async fn changed_snapshot_list_cannot_authorize_deletion_before_or_after_publica
         let resumed = open(&storage, "resumed").await;
         let mut before = storage.list_prefix(PREFIX).await.unwrap();
         before.sort();
-        let result = if published {
-            resumed.garbage_collect_phase3_delete_garbage(&gc).await
-        } else {
-            resumed.garbage_collect_phase2_update_manifest(&gc).await
-        };
+        // Recover without the old token so we exercise validation of
+        // the stored deletion list independently of the plan ETag.
+        let result = resumed.garbage_collect(&gc, Some(pos(2))).await;
         assert!(
             matches!(result, Err(Error::CorruptGarbage(_))),
             "{result:?}"

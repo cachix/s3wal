@@ -13,6 +13,7 @@ use crate::{
 
 pub mod fragment_puller;
 pub mod fragment_uploader;
+mod manifest_codec;
 pub mod manifest_manager;
 pub mod manifest_reader;
 
@@ -37,7 +38,6 @@ pub fn create_s3_factories(
 ) -> (S3FragmentManagerFactory, S3ManifestManagerFactory) {
     let fragment_manager_factory = S3FragmentManagerFactory {
         write: write.clone(),
-        read: read.clone(),
         storage: Storage::clone(&*storage),
         prefix: prefix.clone(),
         mark_dirty: Arc::clone(&mark_dirty),
@@ -56,7 +56,6 @@ pub fn create_s3_factories(
 
 pub struct S3FragmentManagerFactory {
     pub write: LogWriterOptions,
-    pub read: LogReaderOptions,
     pub storage: Storage,
     pub prefix: String,
     pub mark_dirty: Arc<dyn MarkDirty>,
@@ -72,18 +71,13 @@ impl S3FragmentManagerFactory {
     }
 
     pub(crate) fn build_fragment_puller(&self) -> S3FragmentPuller {
-        S3FragmentPuller::new(
-            self.read.clone(),
-            Arc::new(self.storage.clone()),
-            self.prefix.clone(),
-        )
+        S3FragmentPuller::new(Arc::new(self.storage.clone()), self.prefix.clone())
     }
 }
 
 #[async_trait::async_trait]
 impl FragmentManagerFactory for S3FragmentManagerFactory {
-    type FragmentPointer = (FragmentSeqNo, LogPosition);
-    type Publisher = BatchManager<Self::FragmentPointer, S3FragmentUploader>;
+    type Publisher = BatchManager<S3FragmentUploader>;
     type Consumer = S3FragmentPuller;
     type Uploader = S3FragmentUploader;
 
@@ -133,12 +127,15 @@ impl S3ManifestManagerFactory {
 
 #[async_trait::async_trait]
 impl ManifestManagerFactory for S3ManifestManagerFactory {
-    type FragmentPointer = (FragmentSeqNo, LogPosition);
     type Publisher = ManifestManager;
     type Consumer = ManifestReader;
 
     fn manifest_target(&self) -> (&Storage, &str) {
         (&self.storage, &self.prefix)
+    }
+
+    fn snapshot_options(&self) -> crate::SnapshotOptions {
+        self.write.snapshot_manifest
     }
 
     async fn init_manifest(&self, manifest: &Manifest) -> Result<(), Error> {
@@ -232,16 +229,6 @@ async fn uncached_snapshot_load(
     }
 }
 
-// Keep the version on the root object so an incompatible writer cannot
-// silently publish a mixture of fragment formats under the same prefix.
-#[derive(serde::Serialize, serde::Deserialize)]
-enum StoredManifest<T> {
-    #[serde(rename = "s3wal-v2")]
-    V2(T),
-    #[serde(rename = "s3wal-initializing")]
-    Initializing(String),
-}
-
 async fn create_manifest_object(
     storage: &Storage,
     path: &str,
@@ -275,8 +262,7 @@ impl<'a> ManifestReservation<'a> {
         let (storage, prefix) = target.manifest_target();
         super::validate_log_target((storage, prefix), fragments)?;
         let path = crate::manifest::manifest_path(prefix);
-        let marker = StoredManifest::<&Manifest>::Initializing(uuid::Uuid::new_v4().to_string());
-        let payload = serde_json::to_vec(&marker).map_err(|_| Error::internal(file!(), line!()))?;
+        let payload = manifest_codec::reservation();
         let tag = create_manifest_object(storage, &path, payload)
             .await?
             .ok_or(Error::InitializationIncomplete)?;
@@ -296,11 +282,7 @@ impl<'a> ManifestReservation<'a> {
 
     pub(crate) async fn publish(self, manifest: &Manifest) -> Result<(), Error> {
         self.storage
-            .put_bytes(
-                &self.path,
-                encode_manifest(manifest)?,
-                self.tag.update().into(),
-            )
+            .put_bytes(&self.path, manifest.encode()?, self.tag.update().into())
             .await
             .map_err(Arc::new)?;
         Ok(())
@@ -308,7 +290,7 @@ impl<'a> ManifestReservation<'a> {
 }
 
 // Paths and sequence numbers are not covered by the logical record checksum.
-// Only follow the names the v2 writer would generate under this log prefix.
+// Only follow the names the writer would generate under this log prefix.
 pub(crate) fn validate_paths(
     pointers: &[SnapshotPointer],
     fragments: &[Fragment],
@@ -327,47 +309,6 @@ pub(crate) fn validate_paths(
         }
     }
     Ok(())
-}
-
-fn validate_manifest(manifest: &Manifest) -> Result<(), Error> {
-    if manifest
-        .gc_plan_digest
-        .as_deref()
-        .is_some_and(|s| !crate::writer::valid_hash(s))
-    {
-        return Err(Error::CorruptManifest("invalid GC plan digest".into()));
-    }
-    if manifest
-        .receipt_archive
-        .as_deref()
-        .is_some_and(|s| !crate::writer::valid_hash(s))
-    {
-        return Err(Error::CorruptManifest(
-            "invalid receipt archive digest".into(),
-        ));
-    }
-    manifest
-        .scrub()
-        .map_err(|e| Error::CorruptManifest(e.to_string()))?;
-    validate_paths(&manifest.snapshots, &manifest.fragments)
-}
-
-pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, Error> {
-    validate_manifest(manifest)?;
-    serde_json::to_vec(&StoredManifest::V2(manifest))
-        .map_err(|e| Error::CorruptManifest(format!("could not encode JSON manifest: {e}")))
-}
-
-/// Decode a versioned manifest object as stored in the bucket.
-pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, Error> {
-    let stored = serde_json::from_slice(bytes).map_err(|e| {
-        Error::CorruptManifest(format!("invalid or unsupported s3wal manifest: {e}"))
-    })?;
-    let StoredManifest::V2(manifest) = stored else {
-        return Err(Error::InitializationIncomplete);
-    };
-    validate_manifest(&manifest)?;
-    Ok(manifest)
 }
 
 /// Load the latest manifest from object storage.
@@ -389,7 +330,7 @@ pub async fn manifest_load(
                         path
                     )));
                 };
-                let manifest = decode_manifest(manifest)?;
+                let manifest = Manifest::decode(manifest)?;
                 return Ok(Some((manifest, e_tag)));
             }
             Err(err) => match &*err {
@@ -429,7 +370,7 @@ pub async fn manifest_refresh(
                         path
                     )));
                 };
-                let manifest = decode_manifest(&manifest)?;
+                let manifest = Manifest::decode(&manifest)?;
                 return Ok(ManifestRefresh::Changed(Box::new(ManifestAndWitness {
                     manifest,
                     witness: new_e_tag,
@@ -511,23 +452,4 @@ pub async fn read_fragment(
         num_bytes,
         setsum,
     }))
-}
-
-#[test]
-fn writer_preserves_the_frozen_v2_manifest_fields() {
-    let bytes = include_bytes!("../../../tests/fixtures/v2/manifest/MANIFEST");
-    let manifest = decode_manifest(bytes).unwrap();
-    let encoded = encode_manifest(&manifest).unwrap();
-    let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
-    assert_eq!(json(&encoded), json(bytes));
-}
-
-#[test]
-fn compaction_keeps_the_same_manifest_format() {
-    let mut manifest = Manifest::new_empty("test");
-    manifest.receipt_archive = Some("ab".repeat(32));
-    let encoded = encode_manifest(&manifest).unwrap();
-    let root: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(root["s3wal-v2"]["receipt_archive"], "ab".repeat(32));
-    assert_eq!(decode_manifest(&encoded).unwrap(), manifest);
 }

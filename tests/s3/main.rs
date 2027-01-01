@@ -4,13 +4,17 @@ mod ambiguity;
 mod application;
 mod common;
 mod continuous;
+mod costs;
 mod crash_recovery;
 mod gc_recovery;
 mod log_isolation;
+mod meter;
 mod mocks;
 mod pins;
 mod randomized;
 mod receipt_gc;
+#[path = "../common/receipts.rs"]
+mod receipts;
 mod requests;
 mod rustfs_restart;
 mod s3_00_empty_and_initialize;

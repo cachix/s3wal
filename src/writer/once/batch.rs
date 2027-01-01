@@ -1,97 +1,234 @@
 //! Independent keys can share one fragment. Individual retries race that upload
 //! at the same slot, so a partial set of claims survives a writer crash.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::{future::try_join_all, StreamExt};
 use uuid::Uuid;
 
-use super::{hash, Member, Publication, Receipt, Turn};
-use crate::storage::{ETag, PutMode, Storage};
-use crate::{Error, LogPosition, ManifestManager, Profile, S3LogWriter};
+use super::{hash, hot, Member, Publication, Receipt, Row, Turn};
+
+use crate::{Error, LogPosition, ManifestManager, ManifestManagerFactory, Profile, S3LogWriter};
 
 // Bound concurrent requests regardless of the number of records.
 const RECEIPT_CONCURRENCY: usize = 16;
+// Admission and receipt selection are independent of request concurrency.
+const WIDE_BATCH_MIN: usize = 17;
+const SHARED_MIN_PAGES: usize = 16;
+
+// A stale primary costs two extra requests (failed PUT and GET). Reading
+// first costs one. With 48 independent keys a peer touches about 34 of
+// 64 primaries, just over half. Fragment size is only a hint.
+const REFRESH_AFTER_RECORDS: u64 = 48;
 
 struct Candidate {
     input: usize,
     key_hash: String,
-    path: String,
     payload: String,
 }
 
 impl Candidate {
-    fn member(&self, group: &Receipt, index: u32) -> Receipt {
+    fn member(&self, group: &Receipt, index: u32, shared: bool) -> Receipt {
         Receipt {
             payload: self.payload.clone(),
             upload_id: *Uuid::new_v4().as_bytes(),
             member: Some(Member {
                 upload_id: group.upload_id,
                 index,
+                shared,
             }),
             ..group.clone()
         }
     }
+}
 
-    async fn completed(&self, storage: &Storage) -> Result<Option<LogPosition>, Error> {
-        let Some((receipt, _)) = Receipt::load(storage, &self.path).await? else {
-            return Ok(None);
-        };
-        if !receipt.committed {
-            return Ok(None);
+// Keep members of the same upload adjacent even when the caller alternates
+// between more groups than the cache holds. Only the indices and borrowed
+// claims outlive a lookup. Missing groups still require per-key recovery.
+async fn resolve_existing<'a>(
+    writer: &S3LogWriter,
+    rows: impl Iterator<Item = (usize, &'a Candidate, &'a Row)>,
+    positions: &mut [Option<LogPosition>],
+) -> Result<(), Error> {
+    let mut groups = BTreeMap::new();
+    for (i, key, row) in rows {
+        match row {
+            Row::Pending(receipt) => {
+                if let Some(member) = receipt.member.as_ref().filter(|m| m.shared) {
+                    groups
+                        .entry(member.upload_id)
+                        .or_insert_with(Vec::new)
+                        .push((i, key, receipt));
+                }
+            }
+            Row::Committed(digest, position) if digest == &key.payload => {
+                positions[i] = Some(*position)
+            }
+            Row::Committed(..) => return Err(Error::IdempotencyConflict),
         }
-        if receipt.payload != self.payload {
-            return Err(Error::IdempotencyConflict);
-        }
-        Ok(Some(receipt.position))
     }
+    for members in groups.into_values() {
+        for (i, key, receipt) in members {
+            positions[i] = writer
+                .group_position(&key.key_hash, &key.payload, receipt)
+                .await?;
+            if positions[i].is_none() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Claim {
     key: Candidate,
-    receipt: Receipt,
-    tag: ETag,
+    receipt: Row,
+    tag: Arc<hot::Page>,
 }
 
-// A pending receipt must go through the ordinary per-key recovery protocol.
-async fn resolve_completed(
-    storage: &Storage,
+// Touch each immutable page at most once per pass. Restore input order
+// before assigning slots to the keys still missing from the archive.
+async fn resolve_archived(
+    writer: &S3LogWriter,
+    keys: &mut Vec<Candidate>,
+    positions: &mut [Option<LogPosition>],
+) -> Result<(), Error> {
+    keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
+    for key in keys.iter() {
+        positions[key.input] = writer.archived(&key.key_hash, &key.payload).await?;
+    }
+    keys.retain(|key| positions[key.input].is_none());
+    keys.sort_unstable_by_key(|key| key.input);
+    Ok(())
+}
+
+fn groups(keys: &[Candidate]) -> Vec<Vec<usize>> {
+    let mut shards = BTreeMap::<u8, Vec<usize>>::new();
+    for (i, key) in keys.iter().enumerate() {
+        shards.entry(hot::shard(&key.key_hash)).or_default().push(i);
+    }
+    shards.into_values().collect()
+}
+
+// Only unresolved receipts need the per-key recovery protocol.
+async fn completed(
+    writer: &S3LogWriter,
     keys: &[Candidate],
+) -> Result<Vec<Option<LogPosition>>, Error> {
+    let factory = &writer.new_manifest_publisher;
+    let mut positions = vec![None; keys.len()];
+    let mut existing = Vec::new();
+    for chunk in groups(keys).chunks(RECEIPT_CONCURRENCY) {
+        let loaded = try_join_all(chunk.iter().map(|indices| async {
+            let hashes: Vec<_> = indices.iter().map(|&i| keys[i].key_hash.as_str()).collect();
+            writer
+                .keyed()
+                .hot
+                .read(&factory.storage, &factory.prefix, &hashes)
+                .await
+        }))
+        .await?;
+        for (indices, pages) in chunk.iter().zip(loaded) {
+            for (&i, page) in indices.iter().zip(pages) {
+                if let Some(page) = page {
+                    existing.push((i, page));
+                }
+            }
+        }
+    }
+    let rows = existing.iter().map(|(i, page)| {
+        let key = &keys[*i];
+        (*i, key, &page.body.rows[&key.key_hash])
+    });
+    resolve_existing(writer, rows, &mut positions).await?;
+    Ok(positions)
+}
+
+// A stale batch can claim keys already retired by another writer. Only
+// remove archive hits, sharing one conditional update per affected page.
+async fn retire_archived_claims(
+    writer: &S3LogWriter,
+    claims: &[Claim],
     positions: &mut [Option<LogPosition>],
 ) -> Result<bool, Error> {
-    for chunk in keys.chunks(RECEIPT_CONCURRENCY) {
-        let loaded = try_join_all(chunk.iter().map(|key| key.completed(storage))).await?;
-        for (key, at) in chunk.iter().zip(loaded) {
-            let Some(at) = at else { return Ok(false) };
-            positions[key.input] = Some(at);
+    let mut pages = BTreeMap::new();
+    let mut conflict = false;
+    for claim in claims {
+        let key = &claim.key;
+        match writer.archived(&key.key_hash, &key.payload).await {
+            Ok(None) => continue,
+            Ok(Some(at)) => positions[key.input] = Some(at),
+            // Still clean up other archived members of a conflicting batch.
+            Err(Error::IdempotencyConflict) => conflict = true,
+            Err(err) => return Err(err),
         }
+        let (_, keys) = pages
+            .entry(&claim.tag.path)
+            .or_insert_with(|| (&claim.tag, Vec::new()));
+        keys.push(key.key_hash.clone());
+    }
+    if pages.is_empty() {
+        return Ok(false);
+    }
+    let store = &writer.new_manifest_publisher.storage;
+    futures::stream::iter(pages.into_values())
+        .for_each_concurrent(RECEIPT_CONCURRENCY, |(page, keys)| async move {
+            // As with a solo retry, compaction can finish interrupted cleanup.
+            let _ = page.retire(store, &keys).await;
+        })
+        .await;
+    if conflict {
+        return Err(Error::IdempotencyConflict);
     }
     Ok(true)
 }
 
-impl Claim {
-    async fn update(&mut self, storage: &Storage) -> Result<bool, Error> {
-        let Some(tag) = self
-            .receipt
-            .save(storage, &self.key.path, self.tag.update())
-            .await?
-        else {
-            return Ok(false);
-        };
-        self.tag = tag;
-        Ok(true)
-    }
-
-    // Removing existing keys can shift the proposed index. Keep the slot
-    // and both upload IDs fixed so a racing solo retry remains fenced.
-    async fn set_index(&mut self, storage: &Storage, index: u32) -> Result<bool, Error> {
-        let member = self.receipt.member.as_mut().ok_or(Error::InvalidReceipt)?;
-        if member.index == index {
-            return Ok(true);
+// Group by page for each phase. A peer can finish one member between the
+// claim and the update, so complete every other row before reconciling.
+async fn update_claims(writer: &S3LogWriter, claims: &mut [Claim]) -> Result<bool, Error> {
+    let mut groups = BTreeMap::<String, Vec<&mut Claim>>::new();
+    for claim in claims {
+        if claim.tag.body.rows.get(&claim.key.key_hash) != Some(&claim.receipt) {
+            groups
+                .entry(claim.tag.path.clone())
+                .or_default()
+                .push(claim);
         }
-        member.index = index;
-        self.update(storage).await
     }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    let mut ok = true;
+    for chunk in groups.chunks_mut(RECEIPT_CONCURRENCY) {
+        let saved = try_join_all(chunk.iter_mut().map(|group| async {
+            let rows: Vec<_> = group
+                .iter()
+                .map(|c| {
+                    (
+                        c.key.key_hash.as_str(),
+                        &c.tag.body.rows[&c.key.key_hash],
+                        &c.receipt,
+                    )
+                })
+                .collect();
+            let tags = writer
+                .keyed()
+                .hot
+                .update(&writer.new_manifest_publisher.storage, &group[0].tag, &rows)
+                .await?;
+            let mut ok = true;
+            for (claim, tag) in group.iter_mut().zip(tags) {
+                if let Some(tag) = tag {
+                    claim.tag = tag;
+                } else {
+                    ok = false;
+                }
+            }
+            Ok::<_, Error>(ok)
+        }))
+        .await?;
+        ok &= !saved.contains(&false);
+    }
+    Ok(ok)
 }
 
 impl S3LogWriter {
@@ -99,7 +236,8 @@ impl S3LogWriter {
     /// in input order. Each pair can be retried with [Self::append_once].
     ///
     /// New keys normally share a fragment, even when mixed with completed
-    /// keys. Identical pairs return the same position. Pending claims or
+    /// keys. A fresh batch can also share an immutable receipt until
+    /// compaction. Identical pairs return the same position. Pending claims or
     /// contention can split the batch. An error may leave some records durable.
     /// Retry with the same keys and bytes. For atomic batches use
     /// [Self::append_many_once] instead.
@@ -109,7 +247,7 @@ impl S3LogWriter {
     ) -> Result<Vec<LogPosition>, Error> {
         let _timer = crate::metrics::timer("append_keyed");
         let _permit = self.admit().await?;
-        let _guard = self.keyed.gate.lock().await;
+        let _guard = self.keyed().gate.lock().await;
         self.append_keyed_inner(entries).await
     }
 
@@ -177,7 +315,6 @@ impl S3LogWriter {
         turn: &mut Turn,
     ) -> Result<Option<Vec<LogPosition>>, Error> {
         let factory = &self.new_manifest_publisher;
-        let storage = &factory.storage;
         u32::try_from(entries.len()).map_err(|_| Error::Overflow("record count".into()))?;
         let mut keys = Vec::with_capacity(entries.len());
         for (input, (key, data)) in entries.iter().enumerate() {
@@ -185,127 +322,176 @@ impl S3LogWriter {
             let key_hash = hash(key.as_bytes());
             keys.push(Candidate {
                 input,
-                path: format!("{}/idempotency/v1/{key_hash}", factory.prefix),
                 key_hash,
                 payload: hash(data),
             });
         }
         let mut positions = vec![None; entries.len()];
-        let checked = self.receipt_index().await?;
+        let mut checked = self.receipt_index().await?;
         if checked.is_some() {
-            // Touch each immutable page at most once per batch. Restore
-            // input order before assigning any new positions.
-            keys.sort_unstable_by(|a, b| a.key_hash.cmp(&b.key_hash));
-            for key in &keys {
-                positions[key.input] = self.archived(&key.key_hash, &key.payload).await?;
-            }
-            keys.retain(|key| positions[key.input].is_none());
-            keys.sort_unstable_by_key(|key| key.input);
+            resolve_archived(self, &mut keys, &mut positions).await?;
         }
-        let (recent, mut candidates): (Vec<_>, Vec<_>) = {
-            let mut inner = self.inner.lock().unwrap();
+        let (mut recent, mut candidates): (Vec<_>, Vec<_>) = {
+            let mut hints = self.hints();
             keys.into_iter()
-                .partition(|key| inner.touch_recent(&key.key_hash))
+                .partition(|key| hints.touch_recent(&key.key_hash))
         };
         // The local history is a hint. Verify every payload against storage
         // before removing a recent key from the proposed fragment.
-        if !resolve_completed(storage, &recent, &mut positions).await? {
-            return Ok(None);
+        for (key, at) in recent.iter().zip(completed(self, &recent).await?) {
+            positions[key.input] = at;
+        }
+        recent.retain(|key| positions[key.input].is_none());
+        if !recent.is_empty() {
+            // Compaction can retire recent rows without updating this
+            // writer's archive view. Check the new generation for both
+            // sets before considering recovery one record at a time.
+            self.refresh_generation().await?;
+            checked = self.receipt_index().await?;
+            resolve_archived(self, &mut recent, &mut positions).await?;
+            if !recent.is_empty() {
+                return Ok(None);
+            }
+            resolve_archived(self, &mut candidates, &mut positions).await?;
         }
         if candidates.is_empty() {
             return Ok(positions.into_iter().collect());
         }
 
-        // Peers ahead of us often finish shared keys. Probe them in
-        // parallel with the tail GET and the final admission check.
-        let prepared = if candidates.len() <= RECEIPT_CONCURRENCY {
-            turn.join_with(self, 0, || async {
-                tokio::try_join!(
-                    self.claim_manager(),
-                    try_join_all(candidates.iter().map(|key| key.completed(storage)))
-                )
-            })
-            .await
+        let wide = candidates.len() >= WIDE_BATCH_MIN;
+        let started;
+        let (mut manager, fresh) = if wide {
+            self.admit_claim().await;
+            let prepared = turn.join_wide(self).await;
+            started = std::time::Instant::now();
+            // A stale wide retry can otherwise rewrite every page just to
+            // remove the same rows again.
+            let manager = match prepared {
+                Some(manager) => manager,
+                None => factory.open_publisher().await?,
+            };
+            (manager, true)
         } else {
-            turn.join(self, 0).await;
-            None
-        };
-        let started = std::time::Instant::now();
-        let mut manager = if let Some(read) = prepared {
-            let (manager, completed) = read?;
-            for (key, at) in candidates.iter().zip(completed) {
-                positions[key.input] = at;
+            // Peers ahead of us often finish shared keys. Probe them in
+            // parallel with the tail GET and the final admission check.
+            let prepared = turn
+                .join_with(self, 0, || async {
+                    tokio::try_join!(factory.open_publisher(), completed(self, &candidates))
+                })
+                .await;
+            started = std::time::Instant::now();
+            if let Some(read) = prepared {
+                let (manager, completed) = read?;
+                for (key, at) in candidates.iter().zip(completed) {
+                    positions[key.input] = at;
+                }
+                candidates.retain(|key| positions[key.input].is_none());
+                if candidates.is_empty() {
+                    return Ok(positions.into_iter().collect());
+                }
+                (manager, true)
+            } else {
+                self.admit_claim().await;
+                self.claim_manager().await?
             }
-            candidates.retain(|key| positions[key.input].is_none());
+        };
+        let manifest = manager.latest().manifest;
+        if fresh && manifest.receipt_archive != checked {
+            checked = manifest.receipt_archive.clone();
+            self.observe_generation(checked.clone());
+            resolve_archived(self, &mut candidates, &mut positions).await?;
             if candidates.is_empty() {
                 return Ok(positions.into_iter().collect());
             }
-            manager
-        } else {
-            self.admit_claim().await;
-            self.claim_manager().await?
-        };
+        }
         let mut stale = false;
-        let mut group =
-            Receipt::pending(String::new(), &manager.latest().manifest, candidates.len())?;
+        let mut group = Receipt::pending(String::new(), &manifest, candidates.len())?;
         let mut claims = Vec::with_capacity(candidates.len());
-        let mut remaining = candidates.into_iter();
-        while !remaining.as_slice().is_empty() {
-            let base = claims.len();
-            let attempts = remaining
-                .by_ref()
-                .take(RECEIPT_CONCURRENCY)
-                .enumerate()
-                .map(|(index, key)| {
-                    let receipt = key.member(&group, (base + index) as u32);
-                    async move {
-                        let tag = receipt.save(storage, &key.path, PutMode::Create).await?;
-                        Ok::<_, Error>((key, receipt, tag))
-                    }
-                });
-            let saved = try_join_all(attempts).await?;
-            let mut existing = Vec::new();
-            for (key, receipt, tag) in saved {
-                self.remember_key(key.key_hash.clone());
-                match tag {
-                    Some(tag) => claims.push(Claim { key, receipt, tag }),
-                    None => existing.push(key),
+        let groups = groups(&candidates);
+        // Keep small, concentrated or oversized batches on page completion.
+        let eligible = wide
+            && groups.len() >= SHARED_MIN_PAGES
+            && candidates.len() <= super::archive::MAX_GROUP_MEMBERS;
+        let refresh_primary = eligible
+            && turn.waited
+            && manifest.fragments.last().is_some_and(|f| {
+                f.limit.offset().saturating_sub(f.start.offset()) >= REFRESH_AFTER_RECORDS
+            });
+        let proposed: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Row::Pending(k.member(&group, i as u32, eligible)))
+            .collect();
+        let mut tags = vec![None; candidates.len()];
+        let mut direct = wide;
+        let mut shared = eligible;
+        for chunk in groups.chunks(RECEIPT_CONCURRENCY) {
+            let saved = try_join_all(chunk.iter().map(|indices| async {
+                let rows: Vec<_> = indices
+                    .iter()
+                    .map(|&i| (candidates[i].key_hash.as_str(), &proposed[i]))
+                    .collect();
+                self.keyed()
+                    .hot
+                    .claim(&factory.storage, &factory.prefix, &rows, refresh_primary)
+                    .await
+            }))
+            .await?;
+            for (indices, claimed) in chunk.iter().zip(saved) {
+                // A reload requires the archive check below. Inserting all
+                // rows still preserves the proposed membership and indices.
+                direct &= claimed.primary == hot::PrimaryClaim::Direct;
+                shared &= claimed.primary != hot::PrimaryClaim::Incomplete;
+                for (&i, tag) in indices.iter().zip(claimed.pages) {
+                    tags[i] = Some(tag);
                 }
             }
-            if !existing.is_empty() {
-                if !resolve_completed(storage, &existing, &mut positions).await? {
-                    if self.options.profile != Profile::MultiWriter || claims.len() < 2 {
-                        return Ok(None);
-                    }
-                    // A shared key may still be pending in a peer's upload.
-                    // Reconcile it without giving up the other claims.
-                    for key in existing {
-                        if positions[key.input].is_none() {
-                            let (name, data) = entries[key.input];
-                            positions[key.input] = Some(
-                                self.append_many_once_inner(name, vec![data.to_vec()], turn)
-                                    .await?,
-                            );
-                        }
+        }
+        let mut existing = Vec::new();
+        for ((key, receipt), tag) in candidates.into_iter().zip(proposed).zip(tags) {
+            self.remember_key(key.key_hash.clone());
+            let tag = tag.ok_or(Error::InvalidReceipt)?;
+            let row = &tag.body.rows[&key.key_hash];
+            if row == &receipt {
+                claims.push(Claim { key, receipt, tag });
+            } else {
+                existing.push((key, tag));
+            }
+        }
+        if !existing.is_empty() {
+            let rows = existing
+                .iter()
+                .map(|(key, page)| (key.input, key, &page.body.rows[&key.key_hash]));
+            resolve_existing(self, rows, &mut positions).await?;
+            if existing
+                .iter()
+                .any(|(key, _)| positions[key.input].is_none())
+            {
+                if self.options.profile != Profile::MultiWriter || claims.len() < 2 {
+                    return Ok(None);
+                }
+                for (key, _) in existing {
+                    if positions[key.input].is_none() {
+                        let (name, data) = entries[key.input];
+                        positions[key.input] = Some(
+                            self.append_many_once_inner(name, vec![data.to_vec()], turn)
+                                .await?,
+                        );
                     }
                 }
-                // A completed peer at or beyond this slot fences the proposed
-                // upload. Moving the group will also correct every index.
-                stale |= self.options.profile == Profile::MultiWriter
-                    && positions.iter().flatten().any(|at| *at >= group.position);
-                if stale {
-                    continue;
+            }
+            stale = self.options.profile == Profile::MultiWriter
+                && positions.iter().flatten().any(|at| *at >= group.position);
+            if !stale {
+                // Correct every shifted row before the upload. A concurrent
+                // solo retry still uses the original upload ID and slot.
+                for (i, claim) in claims.iter_mut().enumerate() {
+                    let Row::Pending(receipt) = &mut claim.receipt else {
+                        return Err(Error::InvalidReceipt);
+                    };
+                    receipt.member.as_mut().ok_or(Error::InvalidReceipt)?.index = i as u32;
                 }
-                // Never upload a compacted fragment until all shifted
-                // receipts durably point to the correct record.
-                let corrected = try_join_all(
-                    claims[base..]
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(i, claim)| claim.set_index(storage, (base + i) as u32)),
-                )
-                .await?;
-                if corrected.contains(&false) {
+                if !update_claims(self, &mut claims).await? {
                     return Ok(None);
                 }
             }
@@ -314,30 +500,19 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
 
-        stale |= self.refresh_claim(&mut manager).await?;
-        if self.receipt_index().await? != checked {
-            let mut retired = false;
-            let mut conflict = false;
-            for claim in &claims {
-                // A conflict on one member must not strand later claims
-                // for keys that were also archived while we were writing.
-                match self
-                    .check_claim(&claim.key.path, &claim.key.key_hash, &claim.key.payload)
-                    .await
-                {
-                    Ok(position) => retired |= position.is_some(),
-                    Err(Error::IdempotencyConflict) => conflict = true,
-                    Err(err) => return Err(err),
-                }
-            }
-            if conflict {
-                return Err(Error::IdempotencyConflict);
-            }
-            if retired {
-                // Reconcile all remaining members from the latest
-                // generation or their pending receipts.
-                return Ok(None);
-            }
+        // For wide batches the keyed gate keeps each cached primary fixed
+        // from before the manifest read until its claim. A direct write
+        // proves absence at that read: pages survive retirement and every
+        // removal advances the counter. Fragment creation guards the slot.
+        if !direct {
+            stale |= self.refresh_claim(&mut manager).await?;
+        }
+        if self.receipt_index().await? != checked
+            && retire_archived_claims(self, &claims, &mut positions).await?
+        {
+            // A fully archived retry is done. Mixed batches still have
+            // pending claims and must reconcile them individually.
+            return Ok(positions.into_iter().collect());
         }
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
         let mut attempts = 0;
@@ -380,31 +555,38 @@ impl S3LogWriter {
         self.observe_keyed_publication(view);
         self.finish_claim(started, attempts);
 
+        let complete_together = shared && attempts == 0;
+        let end = group.position + claims.len();
         for (index, claim) in claims.iter_mut().enumerate() {
             let at = group.position + index;
             positions[claim.key.input] = Some(at);
-            claim.receipt.position = at;
-            claim.receipt.committed = true;
-            claim.receipt.member = None;
+            if !complete_together {
+                claim.receipt = Row::Committed(claim.key.payload.clone(), at);
+            }
         }
         // The manifest is durable. Hand the next slot to a peer while
         // committing these receipts. An overlapping retry can help.
         let commit = async {
-            for chunk in claims.chunks(RECEIPT_CONCURRENCY) {
-                let saved = try_join_all(chunk.iter().map(|claim| {
-                    claim
-                        .receipt
-                        .save(storage, &claim.key.path, claim.tag.update())
-                }))
+            if complete_together {
+                self.complete_group(
+                    &group,
+                    claims
+                        .iter()
+                        .map(|c| (c.key.key_hash.as_str(), c.key.payload.as_str())),
+                )
                 .await?;
-                if saved.iter().any(Option::is_none) {
-                    // A concurrent retry may have completed a receipt first.
-                    return Ok(None);
-                }
+                // Release the page references before updating the cache.
+                drop(claims);
+                self.keyed().hot.complete_group(&group.upload_id);
+            } else if !update_claims(self, &mut claims).await? {
+                return Ok(None);
             }
             Ok(positions.into_iter().collect())
         };
         let (result, ()) = tokio::join!(commit, turn.release(self));
+        if wide && turn.alone && attempts == 0 && matches!(result, Ok(Some(_))) {
+            self.hints().admission.solo_tail = Some(end);
+        }
         result
     }
 
@@ -418,7 +600,7 @@ impl S3LogWriter {
     ) -> Result<Option<(ManifestManager, Receipt)>, Error> {
         let latest = match conflict {
             Some(view) => view,
-            None => self.claim_manager().await?.latest(),
+            None => self.new_manifest_publisher.open_publisher().await?.latest(),
         };
         if group.position < latest.manifest.oldest_timestamp()
             || group.position >= latest.manifest.next_write_timestamp()
@@ -432,13 +614,20 @@ impl S3LogWriter {
             result => result?,
         };
         let winner = slot.decoded.upload_id;
-        if winner == group.upload_id || claims.iter().any(|c| c.receipt.upload_id == winner) {
+        if winner == group.upload_id
+            || claims
+                .iter()
+                .any(|c| matches!(&c.receipt, Row::Pending(r) if r.upload_id == winner))
+        {
             return Ok(None);
         }
         drop(slot);
         // Verify the immutable winner before joining the queue. Peers
         // can read it concurrently without holding up later publishers.
-        let current = match turn.join_with(self, 1, || self.claim_manager()).await {
+        let current = match turn
+            .join_with(self, 1, || self.new_manifest_publisher.open_publisher())
+            .await
+        {
             Some(read) => read?.latest(),
             None => current,
         };
@@ -446,14 +635,10 @@ impl S3LogWriter {
         // A partial move is recoverable one key at a time. Never upload
         // the new batch unless every conditional update succeeded.
         for (index, claim) in claims.iter_mut().enumerate() {
-            claim.receipt = claim.key.member(&moved, index as u32);
+            claim.receipt = Row::Pending(claim.key.member(&moved, index as u32, false));
         }
-        let storage = &self.new_manifest_publisher.storage;
-        for chunk in claims.chunks_mut(RECEIPT_CONCURRENCY) {
-            let updates = try_join_all(chunk.iter_mut().map(|c| c.update(storage))).await?;
-            if updates.contains(&false) {
-                return Ok(None);
-            }
+        if !update_claims(self, claims).await? {
+            return Ok(None);
         }
         Ok(Some((manager.fork_at(current)?, moved)))
     }

@@ -1,0 +1,1 @@
+{"cursors":{"compaction":{"revision":"1649f70d-4ff8-42bd-8909-cc0288f4574d","cursor":{"position":{"offset":18},"epoch_us":1,"writer":"collector"}}},"reservation":{"manifest":"\"18\"","first_to_keep":{"offset":18}}}

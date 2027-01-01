@@ -347,19 +347,17 @@ impl Drop for ManagerState {
 
 /////////////////////////////////////////// BatchManager ///////////////////////////////////////////
 
-pub struct BatchManager<FP: FragmentPointer, U: FragmentUploader<FP>> {
+pub struct BatchManager<U: FragmentUploader> {
     options: LogWriterOptions,
     fragment_uploader: U,
-    _fp_phantom: std::marker::PhantomData<FP>,
     coordination: Arc<BatchCoordination>,
 }
 
-impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
+impl<U: FragmentUploader> BatchManager<U> {
     pub fn new(options: LogWriterOptions, fragment_uploader: U) -> Option<Self> {
         let next_write = Instant::now();
         Some(Self {
             fragment_uploader,
-            _fp_phantom: std::marker::PhantomData,
             options,
             coordination: Arc::new(BatchCoordination {
                 state: Mutex::new(ManagerState {
@@ -405,7 +403,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> BatchManager<FP, U> {
     }
 }
 
-impl<FP: FragmentPointer, U: FragmentUploader<FP>> std::fmt::Debug for BatchManager<FP, U> {
+impl<U: FragmentUploader> std::fmt::Debug for BatchManager<U> {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
         fmt.debug_struct("BatchManager")
             .field("options", &self.options)
@@ -414,9 +412,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> std::fmt::Debug for BatchMana
 }
 
 #[async_trait::async_trait]
-impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchManager<FP, U> {
-    type FragmentPointer = FP;
-
+impl<U: FragmentUploader> FragmentPublisher for BatchManager<U> {
     async fn acquire_fragment_pin(&self, reserved_bytes: usize) -> Result<FragmentPin, Error> {
         loop {
             let notified = self.coordination.capacity_changed.notified();
@@ -531,8 +527,8 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     /// Take enqueued work to be published.
     async fn take_work(
         &self,
-        manifest_manager: &(dyn ManifestPublisher<Self::FragmentPointer> + Sync),
-    ) -> Result<Option<(Self::FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error> {
+        manifest_manager: &(dyn ManifestPublisher + Sync),
+    ) -> Result<Option<(FragmentPointer, Option<LogPosition>, Vec<AppendWork>)>, Error> {
         // SAFETY(rescrv): Mutex poisoning.
         let mut state = self.coordination.state.lock().unwrap();
 
@@ -637,7 +633,7 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     /// upload a fragment
     async fn upload_fragment(
         &self,
-        pointer: &Self::FragmentPointer,
+        pointer: &FragmentPointer,
         messages: Vec<Vec<u8>>,
         fragment_attributes: Option<Attributes>,
         epoch_micros: u64,
@@ -692,13 +688,11 @@ impl<FP: FragmentPointer, U: FragmentUploader<FP>> FragmentPublisher for BatchMa
     ) -> Result<Option<ETag>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(*options);
         let mut retry_count = 0;
+        let path = Garbage::path(self.prefix());
+        let stored = crate::gc::StoredGarbage::for_write(garbage);
         loop {
-            let path = Garbage::path(self.prefix());
-            let payload = serde_json::to_string(garbage)
-                .map_err(|e| {
-                    Error::CorruptManifest(format!("could not encode JSON garbage: {e:?}"))
-                })?
-                .into_bytes();
+            let payload = serde_json::to_vec(&stored)
+                .map_err(|e| Error::CorruptGarbage(format!("could not encode garbage: {e}")))?;
             let put_options = PutOptions::from(existing.map_or(PutMode::Create, ETag::update));
             match self.storage().put_bytes(&path, payload, put_options).await {
                 Ok(e_tag) => return Ok(e_tag),
@@ -816,7 +810,7 @@ mod tests {
     struct NoopUploader;
 
     #[async_trait::async_trait]
-    impl FragmentUploader<(FragmentSeqNo, LogPosition)> for NoopUploader {
+    impl FragmentUploader for NoopUploader {
         async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
@@ -836,7 +830,7 @@ mod tests {
         }
     }
 
-    fn admission_batch_manager() -> BatchManager<(FragmentSeqNo, LogPosition), NoopUploader> {
+    fn admission_batch_manager() -> BatchManager<NoopUploader> {
         BatchManager::new(LogWriterOptions::default(), NoopUploader).unwrap()
     }
 
@@ -854,7 +848,7 @@ mod tests {
     struct NoopS3Uploader;
 
     #[async_trait::async_trait]
-    impl FragmentUploader<(FragmentSeqNo, LogPosition)> for NoopS3Uploader {
+    impl FragmentUploader for NoopS3Uploader {
         async fn upload_fragment(
             &self,
             _pointer: &(FragmentSeqNo, LogPosition),
@@ -874,11 +868,11 @@ mod tests {
         }
     }
 
-    fn s3_batch_manager() -> BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader> {
+    fn s3_batch_manager() -> BatchManager<NoopS3Uploader> {
         BatchManager::new(LogWriterOptions::default(), NoopS3Uploader).unwrap()
     }
 
-    fn immediate_s3_batch_manager() -> BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader> {
+    fn immediate_s3_batch_manager() -> BatchManager<NoopS3Uploader> {
         let options = LogWriterOptions {
             throttle_fragment: ThrottleOptions {
                 throughput: 2_000_000,
@@ -891,7 +885,7 @@ mod tests {
     }
 
     async fn enqueue(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopUploader>,
+        batch_manager: &BatchManager<NoopUploader>,
         message: Vec<u8>,
         options: Option<AppendOptions>,
     ) -> tokio::sync::oneshot::Receiver<Result<LogPosition, Error>> {
@@ -906,7 +900,7 @@ mod tests {
     }
 
     async fn enqueue_s3(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         message: Vec<u8>,
         options: Option<AppendOptions>,
     ) -> tokio::sync::oneshot::Receiver<Result<LogPosition, Error>> {
@@ -921,7 +915,7 @@ mod tests {
     }
 
     async fn enqueue_s3_pinned(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         message: &str,
         required_fragment_start: u64,
         pin: FragmentPin,
@@ -932,7 +926,7 @@ mod tests {
     }
 
     async fn enqueue_s3_pinned_with_options(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         message: &str,
         options: AppendOptions,
         pin: FragmentPin,
@@ -953,7 +947,7 @@ mod tests {
     }
 
     async fn enqueue_s3_with_required_start(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         message: &str,
         required_fragment_start: Option<u64>,
     ) -> tokio::sync::oneshot::Receiver<Result<LogPosition, Error>> {
@@ -965,7 +959,7 @@ mod tests {
     }
 
     async fn take_s3_work(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         assigned_fragment_start: u64,
     ) -> (
         (FragmentSeqNo, LogPosition),
@@ -1013,7 +1007,7 @@ mod tests {
     }
 
     async fn commit_s3_work(
-        batch_manager: &BatchManager<(FragmentSeqNo, LogPosition), NoopS3Uploader>,
+        batch_manager: &BatchManager<NoopS3Uploader>,
         mut log_position: LogPosition,
         work: Vec<AppendWork>,
     ) {
@@ -1042,7 +1036,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl ManifestPublisher<(FragmentSeqNo, LogPosition)> for FixedS3ManifestPublisher {
+    impl ManifestPublisher for FixedS3ManifestPublisher {
         async fn recover(&mut self) -> Result<(), Error> {
             unreachable!("recover is not used in required-start selection tests")
         }
@@ -1642,8 +1636,7 @@ mod tests {
             },
             ..LogWriterOptions::default()
         };
-        let batch_manager =
-            BatchManager::<(FragmentSeqNo, LogPosition), _>::new(options, NoopS3Uploader).unwrap();
+        let batch_manager = BatchManager::<_>::new(options, NoopS3Uploader).unwrap();
         let first_pin = batch_manager.acquire_fragment_pin(6).await.unwrap();
 
         // A reservation that does not fit waits for capacity rather than failing.
@@ -1676,8 +1669,7 @@ mod tests {
             },
             ..LogWriterOptions::default()
         };
-        let batch_manager =
-            BatchManager::<(FragmentSeqNo, LogPosition), _>::new(options, NoopS3Uploader).unwrap();
+        let batch_manager = BatchManager::<_>::new(options, NoopS3Uploader).unwrap();
         let pin = batch_manager.acquire_fragment_pin(6).await.unwrap();
 
         let unpinned_rx = enqueue_s3(&batch_manager, b"four".to_vec(), None).await;

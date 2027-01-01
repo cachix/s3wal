@@ -21,6 +21,7 @@ enum Fault {
     FragmentConflict,
     ReadbackUnavailable,
     ManifestTimeout,
+    GroupTimeout,
     SnapshotUnavailable,
     DelayFragmentAck,
     DelayFragmentTimeout,
@@ -28,6 +29,8 @@ enum Fault {
     DeleteUnavailable,
     SecondDeleteUnavailable,
     BlockSecondBatch,
+    BlockRetirement,
+    SecondRetirementUnavailable,
     FlatListingOnly,
 }
 
@@ -36,6 +39,7 @@ struct FaultStore {
     inner: Arc<InMemory>,
     triggered: AtomicBool,
     delete_calls: AtomicUsize,
+    page_writes: AtomicUsize,
     attempts: std::sync::Mutex<Vec<(Path, PutPayload)>>,
     fault: Fault,
     fail_readback: AtomicBool,
@@ -52,11 +56,26 @@ impl std::fmt::Display for FaultStore {
 #[async_trait::async_trait]
 impl ObjectStore for FaultStore {
     async fn put_opts(&self, k: &Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+        if k.as_ref().contains("/idempotency/claims/") {
+            let call = self.page_writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fault == Fault::BlockRetirement {
+                self.stored.notify_one();
+                return std::future::pending().await;
+            }
+            if self.fault == Fault::SecondRetirementUnavailable && call == 2 {
+                return Err(Error::Generic {
+                    store: "receipt retirement offline",
+                    source: std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                });
+            }
+        }
         if matches!(
             self.fault,
             Fault::DeleteUnavailable
                 | Fault::SecondDeleteUnavailable
                 | Fault::BlockSecondBatch
+                | Fault::BlockRetirement
+                | Fault::SecondRetirementUnavailable
                 | Fault::FlatListingOnly
         ) {
             return self.inner.put_opts(k, p, o).await;
@@ -71,7 +90,9 @@ impl ObjectStore for FaultStore {
             }
             return self.inner.put_opts(k, p, o).await;
         }
-        let target = if self.fault == Fault::ManifestTimeout {
+        let target = if self.fault == Fault::GroupTimeout {
+            k.as_ref().contains("/idempotency/groups/")
+        } else if self.fault == Fault::ManifestTimeout {
             k.as_ref().ends_with("/MANIFEST") && matches!(o.mode, PutMode::Update(_))
         } else {
             k.as_ref().ends_with(".s3wal")
@@ -839,6 +860,92 @@ async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
 }
 
 #[tokio::test]
+async fn receipt_retirement_bounds_active_updates_and_leaves_the_writer_available() {
+    use std::num::NonZeroUsize;
+    let store = Arc::new(FaultStore {
+        fault: Fault::BlockRetirement,
+        ..Default::default()
+    });
+    let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
+    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let positions = seed.append_keyed(records.clone()).await.unwrap();
+    seed.close().await.unwrap();
+    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    let two = NonZeroUsize::new(2).unwrap();
+    let options = s3wal::ReceiptCompactionOptions::default().with_page_concurrency(two);
+    {
+        // All five pages are ready. Neither active update can finish.
+        let job = tokio::task::unconstrained(writer.compact_receipts_with_options(options));
+        tokio::pin!(job);
+        tokio::select! {
+            done = &mut job => panic!("unexpected completion: {done:?}"),
+            _ = store.stored.notified() => {}
+        }
+        assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
+        let reader = s3wal::open_reader(store.inner.clone(), "test")
+            .await
+            .unwrap();
+        assert!(reader
+            .manifest()
+            .await
+            .unwrap()
+            .unwrap()
+            .receipt_archive
+            .is_some());
+        assert_eq!(writer.append(vec![9]).await.unwrap().offset(), 6);
+    }
+    // Dropping the compaction releases its admission before the flush.
+    writer.flush().await.unwrap();
+    writer.close().await.unwrap();
+    let storage = s3wal::Storage::new(store.inner.clone());
+    assert_eq!(
+        s3wal::compact_receipts_with_options(&storage, "test", options)
+            .await
+            .unwrap(),
+        5
+    );
+    let reopened = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    assert_eq!(reopened.append_keyed(records).await.unwrap(), positions);
+}
+
+#[tokio::test]
+async fn receipt_retirement_resumes_after_partial_failure() {
+    use std::num::NonZeroUsize;
+    let store = Arc::new(FaultStore {
+        fault: Fault::SecondRetirementUnavailable,
+        ..Default::default()
+    });
+    let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
+    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let positions = seed.append_keyed(records.clone()).await.unwrap();
+    seed.close().await.unwrap();
+    let storage = s3wal::Storage::new(store.clone());
+    let options =
+        s3wal::ReceiptCompactionOptions::default().with_page_concurrency(NonZeroUsize::MIN);
+    assert!(matches!(
+        s3wal::compact_receipts_with_options(&storage, "test", options).await,
+        Err(s3wal::Error::StorageError(_))
+    ));
+    assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(crate::receipts::live_receipts(&storage, "test").await, 4);
+    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    assert_eq!(
+        writer.append_keyed(records.clone()).await.unwrap(),
+        positions
+    );
+    assert_eq!(
+        writer.compact_receipts_with_options(options).await.unwrap(),
+        4
+    );
+    assert_eq!(writer.compact_receipts().await.unwrap(), 0);
+    assert_eq!(writer.append_keyed(records).await.unwrap(), positions);
+    assert!(matches!(
+        writer.append_once("key-0", vec![99]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+}
+
+#[tokio::test]
 async fn sweep_falls_back_when_delimiter_listing_is_unsupported() {
     let store = Arc::new(FaultStore {
         fault: Fault::FlatListingOnly,
@@ -856,12 +963,13 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
     let storage = Arc::new(s3wal::Storage::new(store.clone()));
     let writer = super::gc_recovery::seed(&storage, 1_002).await;
     let gc = s3wal::GarbageCollectionOptions::default();
-    assert!(writer
+    let prepared = writer
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await
-        .unwrap());
+        .unwrap()
+        .expect("expected a collection plan");
     writer
-        .garbage_collect_phase2_update_manifest(&gc)
+        .garbage_collect_phase2_update_manifest(&gc, &prepared)
         .await
         .unwrap();
 
@@ -878,7 +986,7 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
     // The original GC plan includes the 1,001 fragments and their snapshots.
     // Two batches suffice even though the sweep already removed the fragments.
     writer
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 3 + 2);
@@ -964,8 +1072,13 @@ async fn cancelling_after_one_delete_batch_preserves_the_plan() {
     }
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
     let resumed = open(&storage, "resumed").await;
+    let prepared = resumed
+        .garbage_collect_phase1_compute_garbage(&gc, None)
+        .await
+        .unwrap()
+        .unwrap();
     resumed
-        .garbage_collect_phase3_delete_garbage(&gc)
+        .garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 4);
@@ -1039,4 +1152,20 @@ async fn destroy_can_resume_after_a_full_batch_of_deletes() {
     let reopened = manifests.open_publisher().await.unwrap();
     s3wal::destroy(&reopened).await.unwrap();
     assert!(storage.list_prefix("resume").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn group_receipt_is_read_back_after_a_lost_acknowledgement() {
+    let store = Arc::new(FaultStore {
+        fault: Fault::GroupTimeout,
+        ..Default::default()
+    });
+    let writer = open_or_initialize(store.clone(), "test", "writer")
+        .await
+        .unwrap();
+    let batch = (0..128).map(|i| (i.to_string(), vec![23])).collect();
+    let at = writer.append_keyed(batch).await.unwrap();
+    assert!(store.triggered.load(Ordering::SeqCst));
+    let peer = open_or_initialize(store, "test", "peer").await.unwrap();
+    assert_eq!(peer.append_once("127", vec![23]).await.unwrap(), at[127]);
 }
