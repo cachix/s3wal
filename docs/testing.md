@@ -12,6 +12,44 @@ In the packaged crate, add `--features test-support` to enable the S3
 integration suite and the `wal` benchmark. CI tests both the checkout
 and the packaged crate, including all crash tests on RustFS 1.0.6.
 
+## Check the public API and storage costs
+
+```sh
+cargo test --locked --test client
+cargo test --locked --test simulation -- close_drains cancelled_key_reconciles
+cargo test --locked --features test-support --test s3 costs:: -- --nocapture
+```
+
+These tests run in ordinary CI. The client tests replace a cursor between
+GC preparation and publication, then reopen the log and verify the retained
+records. Repeated open, append, collect, compact and close cycles check
+that live Tokio tasks and store references return to baseline.
+
+Across all three profiles, the simulator cancels calls immediately before
+and after each storage write. Close must drain an admitted ordinary append
+before any writer reopens the log. A cancelled keyed append must resolve
+to one position even after reopening, collecting the contested slot and
+compacting receipts.
+
+The [cost tests](../tests/s3/costs.rs) count logical object store calls
+and submitted body bytes. HTTP retries and elapsed time are excluded.
+
+| Operation | Budget |
+| --- | --- |
+| `writer.reader()` | No store calls |
+| `reader.info()` | One manifest GET |
+| Uncontended ordinary append before snapshot rollover | Two PUTs, one fragment and one manifest, zero receipt bytes |
+| v6 fragment and manifest compared with v5 | Same fragment size, zero extra bytes for ordinary appends, eight extra manifest bytes per keyed fragment |
+| Completed retry on the original writer or after reopening a compacted archive | Zero PUTs |
+| Reopened writer with live receipts after GC | At most four rejected claim creates for the four test keys, zero successful PUTs |
+| GC with a named cursor | Zero LISTs |
+
+`public_api_request_budgets` appends 16 B, 1 KiB, 64 KiB and 1 MiB in that
+order on each fresh log. With writer ID `writer`, the fragment may add
+up to 52 bytes and the first manifest may use up to 156 bytes. Each
+additional fragment raises the manifest budget by 48 bytes. Compare the
+fragment and manifest columns separately as the tail grows.
+
 ## Check storage compatibility
 
 ```sh
@@ -33,7 +71,7 @@ cases recompute the CRC32 to exercise the layout checks after decoding.
 
 The [recovery specification](recovery.md#bounded-model) covers a single
 key and a pair of independently retryable keys. Each model enumerates its
-reachable states. Five negative controls require counterexamples when
+reachable states. Seven negative controls require counterexamples when
 individual checks are disabled in the models.
 
 ```sh
@@ -57,7 +95,7 @@ S3WAL_SEED=42 cargo test --locked --test s3 randomized:: -- --nocapture
 ```
 
 Each seed runs five rounds on a fresh in-memory store. Three to five
-writers use `Latency`, `MultiWriter` or a mix of both. They submit
+writers use `Latency`, `Throughput`, `MultiWriter` or a mix. They submit
 overlapping keyed batches while two compactors, archive
 cleanup and garbage collection run. The test delays GETs and PUTs, fails
 some PUTs before sending them, loses successful replies and cancels calls.
@@ -65,7 +103,8 @@ It prints the seed before each workload and total fault counts at the end.
 The seed selects the workload. Exact request timing can vary.
 
 A reference log checks each acknowledgement against replay before a
-writer can recover an orphan or retry a key. After reopening, the test
+writer can recover an orphan or retry a key. Replay must end at the next
+position reported by `reader.info()`. After reopening, the test
 retries every key, checks that positions and payloads still agree, and
 scrubs the retained log. Collection only retires fully retried rounds.
 After final compaction and cleanup, one batch retries all keys in reverse
@@ -89,7 +128,8 @@ cargo test --locked --test profiles resource_plateau -- --ignored --nocapture
 The decoder test mutates the frozen fragment, receipt, snapshot and
 manifest fixtures, recomputing CRCs to reach the inner parsers. The
 residency sample opens 2,048 idle in-memory logs, closes them and samples
-Linux process RSS while ingesting and collecting 128 MiB. Run it alone.
+Linux process RSS and live Tokio tasks while ingesting and collecting
+128 MiB. Run it alone.
 
 The default run exercises 16 seeds. Each seed pauses a writer before and
 after each of four writes, covering the key claim, fragment upload,
@@ -217,7 +257,12 @@ The [collection profile](../benchmarks/results.md#collection-contention)
 separates successful calls from calls the workload retries. It counts
 manifest refreshes, conditional write conflicts, failed plan
 preconditions, saved plans resumed or discarded, and snapshot GET and
-PUT attempts during planning. Phase times are totals across calls in
+PUT attempts during planning. The `rebases` counter records how often
+GC adopted a newer tail before reserving retention. A rejected
+conditional write followed by a successful retry counts as one
+manifest conflict in the successful call. A call that loses both
+attempts contributes two conflicts to the retry group.
+Phase times are totals across calls in
 each group. The object deletion and plan reset times are included in
 the delete phase. Timings exclude opening the collector, cursor updates
 and recovery outside the three phases.
@@ -247,7 +292,13 @@ The [batch tests](../tests/s3/receipt_gc/groups.rs) interrupt publication
 and retirement, race two compactors, and overlap a new batch with a
 compactor publishing the previous one. They check retries after
 collection, including a retry paused while the fragment disappears.
-They also force a claim page reload and distinguish three cases.
+One test interrupts four 32-key batches before their receipts are stored.
+It pauses GC during repair while two writers finish an old claim and
+append 64 records. It verifies that GC encounters a stale page update,
+that the new records survive collection and that all 192 keys return
+their original positions after the remaining records are collected.
+
+The claim page reload tests distinguish three cases.
 Retiring unrelated keys permits a shared receipt after the manifest
 check. Archiving the proposed keys returns their original positions.
 Losing the slot forces the moved batch to complete on its pages.
@@ -525,28 +576,49 @@ to test and enter a trusted baseline commit or tag. The manual workflow
 builds and runs both revisions on one fresh Ubuntu runner. Normal CI
 runs only the comparison script's unit tests.
 
-To run locally, use an idle Linux host with Git, Cargo, Python 3.10+,
-GNU tar and coreutils, taskset, curl, RustFS 1.0.6 and a writable
-`/dev/shm`. From the repository root, for example, run
+The [runner](../benchmarks/compare.py) supports the 0.1 and 0.2 APIs.
+By default it compares a trusted baseline commit or tag with committed
+HEAD. Use `--worktree` to compare against your local crate, including
+new source files. For a quick compatibility check, run either command
+from the repository root. These checks use Git, GNU tar, Cargo and
+Python 3.10+ on Linux. They skip RustFS and timed trials.
 
 ```sh
-python3 benchmarks/compare.py bench/writer-before-handoff
+python3 benchmarks/compare.py --check bench/writer-before-handoff
+python3 benchmarks/compare.py --check --worktree HEAD
 ```
 
-The [runner](../benchmarks/compare.py) compares the baseline against
-committed HEAD. It builds both in a temporary directory with their own
-lockfiles and the same S3 tests from HEAD. Both revisions must support
-that harness. The working tree stays untouched apart from the results
-directory. Only compare trusted code.
+For measurements, use an idle host with coreutils, taskset, curl,
+RustFS 1.0.6 and a writable `/dev/shm`. For example, to compare the
+local redesign against the 0.1.0 release, run
+
+```sh
+python3 benchmarks/compare.py --worktree v0.1.0
+```
+
+Both sides use their own library and lockfile. The runner takes one copy
+of the [pressure workload](../tests/s3/continuous/soak.rs) and RustFS
+launcher from the checkout, including any local edits to those files.
+It builds the workload as a temporary Cargo example using the package
+version to select the [0.1](../benchmarks/compare/v01.rs) or
+[0.2](../tests/s3/pressure_api.rs) imports and reader methods.
+Both binaries must pass the same replay, collection and keyed retry audits.
+The runner checks that Cargo rebuilt each library and driver, even when
+both revisions have the same version. Only compare trusted code.
 
 Each trial uses the 32-writer pressure workload and a fresh RustFS bucket
 on tmpfs. For each of 5 and 30 ms of added RTT, the order is baseline,
 HEAD, HEAD, baseline. Allow 16 minutes of timed work plus compilation,
 setup, drain and audits. Use `S3WAL_SOAK_SECONDS=5` for a smoke test.
+The runner ignores other inherited `S3WAL_SOAK_*` experiment settings.
 
 The workflow saves a job summary and a `writer-comparison` artifact.
 Local results go to a new `target/comparison-*` directory by default.
 Keep `environment.json`, `runs.csv`, `summary.md` and the raw logs together.
+The environment records both API versions and the SHA-256 digest of the
+shared driver sources, selected bindings and launcher. Local candidates use
+a `worktree-` digest of `Cargo.toml`, `Cargo.lock`, `README.md`, `src/` and
+`benches/` in place of a commit ID. Save those changes to reproduce a run.
 The summary reports the mean batch rate and the longest gap across both
 trials for each revision and RTT. The logs include individual writers.
 

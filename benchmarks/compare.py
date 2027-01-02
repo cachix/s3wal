@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import platform
@@ -28,42 +29,113 @@ def revision(name):
     return output("git", "rev-parse", "--verify", "--end-of-options", name + "^{commit}")
 
 
-def build(work, revisions):
-    # Test each library with the same S3 harness. Never switch the user's checkout.
-    for side, commit in revisions.items():
-        src = work / side
-        src.mkdir()
-        archive = subprocess.check_output(["git", "archive", "--format=tar", commit])
+# Only the API binding varies. Keep the driver, traffic, audits and server
+# launcher identical even when the two commits have different test suites.
+EXAMPLE = "s3wal-pressure"
+HARNESS = {
+    "main.rs": "benchmarks/compare/main.rs",
+    "client.rs": "tests/s3/client.rs",
+    "requests.rs": "tests/s3/requests.rs",
+    "writer_setup.rs": "tests/s3/writer_setup.rs",
+    "continuous.rs": "tests/s3/continuous.rs",
+    "continuous/profile.rs": "tests/s3/continuous/profile.rs",
+    "continuous/soak.rs": "tests/s3/continuous/soak.rs",
+    "continuous/soak/markers.rs": "tests/s3/continuous/soak/markers.rs",
+    "continuous/soak/markers/trace.rs": "tests/s3/continuous/soak/markers/trace.rs",
+    "continuous/soak/timings.rs": "tests/s3/continuous/soak/timings.rs",
+}
+BINDINGS = {"0.1": "benchmarks/compare/v01.rs", "0.2": "tests/s3/pressure_api.rs"}
+
+
+def fingerprint(root, paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path).encode() + b"\0")
+        digest.update(hashlib.sha256((root / path).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def snapshot(src, revision):
+    src.mkdir()
+    if revision is not None:
+        archive = subprocess.check_output(["git", "archive", "--format=tar", revision])
         subprocess.run(["tar", "-xm", "-C", src], input=archive, check=True)
-    shutil.copytree(work / "head/tests/s3", work / "base/tests/s3", dirs_exist_ok=True)
+        return revision
+
+    # Include new, untracked Rust modules in a local candidate. No index
+    # updates, temporary commits or checkout changes.
+    for name in ("Cargo.toml", "Cargo.lock", "README.md"):
+        shutil.copyfile(name, src / name)
+    # Cargo validates the two declared bench targets even for an example.
+    for directory in ("src", "benches"):
+        shutil.copytree(directory, src / directory)
+    paths = [p.relative_to(src) for p in src.rglob("*") if p.is_file()]
+    return "worktree-" + fingerprint(src, paths)
+
+
+def api_version(src):
+    metadata = json.loads(
+        output("cargo", "metadata", "--locked", "--no-deps", "--format-version=1", cwd=src)
+    )
+    (package,) = (p for p in metadata["packages"] if p["name"] == "s3wal")
+    version = package["version"]
+    api = ".".join(version.split(".")[:2])
+    if api not in BINDINGS:
+        raise ValueError(f"unsupported s3wal {version}, expected API 0.1 or 0.2")
+    return api
+
+
+def stage_harness(work, apis, root):
+    files = set(HARNESS.values()) | {BINDINGS[api] for api in apis.values()}
+    files.add("benchmarks/rustfs.sh")
+    # Read each file once so edits during a long build cannot skew one side.
+    shared = work / "driver"
+    for path in sorted(files):
+        dest = shared / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / path, dest)
+    for side, api in apis.items():
+        dest = work / side / "examples" / EXAMPLE
+        dest.mkdir(parents=True)
+        for name, path in (HARNESS | {"pressure_api.rs": BINDINGS[api]}).items():
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(shared / path, dest / name)
+    return fingerprint(shared, files)
+
+
+def build(work, revisions, *, check_only=False):
     binaries = {}
-    env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), CARGO_PROFILE_DEV_DEBUG="0")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"))
+    if not check_only:
+        env.update(CARGO_BUILD_BUILD_DIR=str(work / "target"), CARGO_PROFILE_DEV_DEBUG="0")
     for side in revisions:
         src = work / side
-        if binaries:
-            # Reuse dependencies, never the first revision's crate or test binary.
-            subprocess.run(
-                ["cargo", "clean", "--locked", "-p", "s3wal"], cwd=src, env=env, check=True
-            )
+        # Both snapshots exist before the first compile. With the same package
+        # version and a shared Cargo cache, the second can look up to date.
+        # Invalidate just these two targets and verify Cargo rebuilt both.
+        os.utime(src / "src/lib.rs")
+        os.utime(src / "examples" / EXAMPLE / "main.rs")
         messages = output(
             "cargo",
-            "test",
+            "check" if check_only else "build",
             "--locked",
             "--features",
             "test-support",
-            "--test",
-            "s3",
-            "--no-run",
+            "--example",
+            EXAMPLE,
             "--message-format=json-render-diagnostics",
             cwd=src,
             env=env,
         )
-        (binary,) = (
-            m["executable"]
+        artifacts = {
+            m["target"]["name"]: m
             for m in map(json.loads, messages.splitlines())
-            if m.get("executable") and m["target"]["name"] == "s3"
-        )
-        binaries[side] = shutil.copy(binary, work / (side + "-s3"))
+            if m["reason"] == "compiler-artifact" and not m["fresh"]
+        }
+        if not {"s3wal", EXAMPLE} <= artifacts.keys():
+            raise RuntimeError(f"Cargo did not rebuild the {side} library and pressure driver")
+        if not check_only:
+            binaries[side] = shutil.copy(artifacts[EXAMPLE]["executable"], work / (side + "-s3"))
     return binaries
 
 
@@ -134,7 +206,7 @@ def parse(log, ms, seconds):
             if line.startswith(prefix)
         ]
 
-    if "test result: ok. 1 passed; 0 failed;" not in log:
+    if log.splitlines().count("pressure_audit=ok") != 1:
         raise ValueError("expected one successful audited soak")
     (total,) = rows("soak_writers=")
     (pressure,) = rows("soak_pressure ")
@@ -165,8 +237,9 @@ def parse(log, ms, seconds):
 
 
 def measure(work, binary, log, pair, ms, seconds):
-    env = dict(
-        os.environ,
+    # Local experiments with ticket policies or profiling change the workload.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("S3WAL_SOAK_")}
+    env.update(
         TMPDIR=str(SHM),
         S3WAL_SOAK_PRESSURE="1",
         S3WAL_SOAK_WRITERS="32",
@@ -182,11 +255,8 @@ def measure(work, binary, log, pair, ms, seconds):
                 "bash",
                 "benchmarks/rustfs.sh",
                 binary,
-                "keyed_writer_soak",
-                "--ignored",
-                "--nocapture",
             ],
-            cwd=work / "head",
+            cwd=work / "driver",
             env=env,
             stdout=stream,
             stderr=subprocess.STDOUT,
@@ -195,11 +265,12 @@ def measure(work, binary, log, pair, ms, seconds):
     return parse(log.read_text(), ms, seconds)
 
 
-def summarize(revisions, rows):
+def summarize(revisions, rows, apis):
     lines = [
         "## RustFS writer comparison",
         "",
-        f"Base `{revisions['base']}` and head `{revisions['head']}`",
+        f"Base `{revisions['base']}` (API {apis['base']}) and "
+        f"head `{revisions['head']}` (API {apis['head']})",
         "",
         "| Run | Revision | RTT ms | Batches/s | Fewest | Gap ms | Retries | HTTP/key | Read MiB/s | Outside CPU |",
         "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -227,10 +298,12 @@ def summarize(revisions, rows):
     return "\n".join(lines) + "\n", noisy
 
 
-def compare(work, binaries, revisions, results, seconds):
+def compare(work, binaries, revisions, results, seconds, apis, harness):
     pair, siblings = topology()
     metadata = {
         "revisions": revisions,
+        "apis": apis,
+        "harness_sha256": harness,
         "seconds": seconds,
         "cpus": pair,
         "siblings": siblings,
@@ -277,7 +350,7 @@ def compare(work, binaries, revisions, results, seconds):
             print(
                 f"{stats['batches_s']:.2f} batches/s, {row['outside']:.1%} outside CPU", flush=True
             )
-    summary, noisy = summarize(revisions, rows)
+    summary, noisy = summarize(revisions, rows, apis)
     (results / "summary.md").write_text(summary)
     print(summary)
     return int(noisy)
@@ -286,29 +359,49 @@ def compare(work, binaries, revisions, results, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", help="trusted local Git revision to compare with HEAD")
+    parser.add_argument(
+        "--worktree", action="store_true", help="use local crate sources instead of committed HEAD"
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="type-check both drivers without running RustFS"
+    )
     parser.add_argument("--output", type=Path, help="new directory for logs and results")
     args = parser.parse_args()
-    duration = os.environ.get("S3WAL_SOAK_SECONDS", "120")
-    if not duration.isdecimal() or int(duration) < 1:
-        parser.error("S3WAL_SOAK_SECONDS must be positive")
-    if output("stat", "-fc", "%T", SHM) != "tmpfs" or not os.access(SHM, os.W_OK):
-        parser.error("need writable tmpfs at /dev/shm")
-    revisions = {"base": revision(args.baseline), "head": revision("HEAD")}
-    if revisions["base"] == revisions["head"]:
-        parser.error("choose a baseline other than HEAD")
-    results = args.output or Path("target") / time.strftime("comparison-%Y%m%d-%H%M%S")
-    with socket.socket(socket.AF_UNIX) as lock:
-        # Abstract sockets disappear automatically, including after a crash.
+    commits = {"base": revision(args.baseline), "head": None if args.worktree else revision("HEAD")}
+    if commits["base"] == commits["head"]:
+        parser.error("choose a baseline other than HEAD or use --worktree")
+    if args.check and args.output:
+        parser.error("--check produces no results directory")
+
+    with tempfile.TemporaryDirectory(prefix="s3wal-compare-") as directory:
+        work = Path(directory)
+        revisions = {side: snapshot(work / side, commit) for side, commit in commits.items()}
         try:
-            lock.bind("\0s3wal-pressure")
-        except OSError as err:
-            parser.error(f"cannot reserve the comparison runner ({err})")
-        results.mkdir(parents=True)
-        print(f"Results in {results.resolve()}", flush=True)
-        with tempfile.TemporaryDirectory(prefix="s3wal-compare-") as directory:
-            work = Path(directory)
+            apis = {side: api_version(work / side) for side in revisions}
+        except ValueError as err:
+            parser.error(str(err))
+        harness = stage_harness(work, apis, Path.cwd())
+        print(f"Pressure driver {harness}, APIs {apis}", flush=True)
+        if args.check:
+            build(work, revisions, check_only=True)
+            return 0
+
+        duration = os.environ.get("S3WAL_SOAK_SECONDS", "120")
+        if not duration.isdecimal() or int(duration) < 1:
+            parser.error("S3WAL_SOAK_SECONDS must be positive")
+        if output("stat", "-fc", "%T", SHM) != "tmpfs" or not os.access(SHM, os.W_OK):
+            parser.error("need writable tmpfs at /dev/shm")
+        results = args.output or Path("target") / time.strftime("comparison-%Y%m%d-%H%M%S")
+        with socket.socket(socket.AF_UNIX) as lock:
+            # Abstract sockets disappear automatically, including after a crash.
+            try:
+                lock.bind("\0s3wal-pressure")
+            except OSError as err:
+                parser.error(f"cannot reserve the comparison runner ({err})")
+            results.mkdir(parents=True)
+            print(f"Results in {results.resolve()}", flush=True)
             binaries = build(work, revisions)
-            return compare(work, binaries, revisions, results, int(duration))
+            return compare(work, binaries, revisions, results, int(duration), apis, harness)
 
 
 if __name__ == "__main__":
