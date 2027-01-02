@@ -7,19 +7,23 @@ Multiple writers can append to the same log using S3 conditional writes,
 without a separate coordination service. Each append returns a position
 you can use to replay records after a restart.
 
-**New logs use [storage format v6](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format).**
-Existing v5 logs retain v5 behavior. Start each new log on a fresh prefix. Use the same version for all writers and maintenance jobs.
+**Version 0.2.0 creates new logs in [storage format v6](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format).**
+Opening a v5 log preserves its format. Upgrade readers, writers and
+maintenance jobs before creating v6 logs. Use the same version for all
+writers and maintenance jobs and a fresh prefix for each new log.
 
 ## Try it locally
 
-For a local checkout, run `cargo add s3wal --path /path/to/s3wal` in
-your application. Once 0.2.0 is published, use `cargo add s3wal@0.2.0`
-instead. The example also needs Futures and Tokio.
+Add s3wal, Futures and Tokio to your application.
 
 ```sh
+cargo add s3wal@0.2.0
 cargo add futures
 cargo add tokio --features macros,rt-multi-thread
 ```
+
+For a local checkout, replace the first command with
+`cargo add s3wal --path /path/to/s3wal`.
 
 This example writes an order event and reads it back in memory. It runs
 without AWS credentials. Paste it into `src/main.rs` and run `cargo run`.

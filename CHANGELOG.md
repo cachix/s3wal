@@ -1,11 +1,19 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
+
+This release introduces `Writer` and `Reader` for application code and
+moves storage components to `s3wal::low_level`. On new logs, keyed retries
+return the original position even if a writer crashed after publication
+and garbage collection has since removed the record.
 
 ### Migrating from 0.1.0
 
-This release changes the Rust API. Upgrade readers and maintenance jobs
-before creating new logs with 0.2.0. Existing v5 logs stay on v5.
+Upgrade readers, writers and maintenance jobs before creating v6 logs.
+Version 0.1.0 cannot open them. Existing logs stay on v5, where pending
+retries can still expire after collection. Check the format with
+`reader.storage_format().await?`. See the [storage format guide](docs/operations.md#storage-format)
+for compatibility details.
 
 | 0.1.0 | 0.2.0 |
 | --- | --- |
@@ -22,7 +30,7 @@ before creating new logs with 0.2.0. Existing v5 logs stay on v5.
 | `ManifestManager::install` | Removed. Use `initialize_from_manifest` for a new log and `writer.publish_collection(&plan)` to advance retention on an existing log. |
 | `CursorName<'_>`, `witness.cursor` | `CursorName` owns its name. Read the checkpoint through `witness.cursor()`. |
 | Factories, storage, generic handles, scans, pins, raw maintenance functions | Import from `s3wal::low_level`. Convert an open handle with `into_low_level()`. |
-| Manifest literals | Construct with `low_level::Manifest::new_empty(writer)`. Inspect the format via `manifest.storage_format()` or `reader.storage_format().await?`. |
+| Manifest literals | Construct with `low_level::Manifest::new_empty(writer)`. Inspect the format via `manifest.storage_format()`. |
 
 Use `builder(store, prefix).open_existing().await?` to recover a log
 without creating a missing one. The writer ID and profile are optional.
@@ -43,8 +51,6 @@ low-level fragment pins before either call. The low-level
 - New logs use v6. GC preserves keyed results before retiring fragments,
   including when publication succeeded and the writer crashed. Retrying
   a displaced claim can safely move it past a retired slot.
-- Existing v5 logs remain v5 and retain their previous expiry behavior.
-  Older readers and maintenance jobs cannot open v6 logs.
 - Keyed retries return `InvalidReceipt` when a retained fragment has the
   claimed upload ID but contradicts the receipt's timestamp or contents.
   Previously a retry could append the same key at a second position.
