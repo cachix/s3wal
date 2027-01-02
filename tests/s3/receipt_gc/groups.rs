@@ -1,6 +1,7 @@
 //! Exercise batch receipts at publication and retirement boundaries.
 use super::{collect, competing_writers, open, pos, replay, At, PREFIX};
-use s3wal::{Error, Storage};
+use s3wal::low_level::Storage;
+use s3wal::Error;
 
 async fn objects(store: &Storage) -> Vec<String> {
     store
@@ -137,19 +138,24 @@ async fn members_survive_collection_and_reversed_retry() {
 }
 
 #[tokio::test]
-async fn only_stored_completions_survive_collection_after_cancellation() {
+async fn collection_recovers_cancelled_shared_completions() {
     for point in [At::BeforeGroup, At::GroupStored] {
-        let (gate, store, owner, peer) = competing_writers().await;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (disk, counts) = crate::meter::metered(crate::support::store());
+        let (gate, store, owner, peer) = super::competing_on(disk).await;
         drop(gate.hold(point, owner.append_keyed(members())).await);
         assert_eq!(peer.append_once("7", vec![23]).await.unwrap(), pos(8));
+        counts.group_gets.store(0, Relaxed);
+        counts.fragment_gets.store(0, Relaxed);
         collect(&owner, 129).await;
+        assert_eq!(counts.group_gets.load(Relaxed), 1);
+        assert_eq!(
+            counts.fragment_gets.load(Relaxed),
+            usize::from(matches!(point, At::BeforeGroup))
+        );
         let fresh = open(&store, "cold").await;
         let result = fresh.append_once("53", vec![23]).await;
-        if point == At::BeforeGroup {
-            assert!(matches!(result, Err(Error::IdempotencyExpired)));
-        } else {
-            assert_eq!(result.unwrap(), pos(54));
-        }
+        assert_eq!(result.unwrap(), pos(54));
         assert_eq!(fresh.append(vec![99]).await.unwrap(), pos(129));
     }
 }

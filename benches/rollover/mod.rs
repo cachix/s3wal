@@ -1,6 +1,7 @@
 //! Measure root rewrite traffic separately from immutable snapshot work.
 use super::{meter::metered, support, Suite, KIB};
-use s3wal::{Limits, LogPosition, Manifest, SnapshotOptions, Storage};
+use s3wal::low_level::{Limits, Manifest, SnapshotOptions, Storage};
+use s3wal::LogPosition;
 use std::io::BufRead;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::{Duration, Instant};

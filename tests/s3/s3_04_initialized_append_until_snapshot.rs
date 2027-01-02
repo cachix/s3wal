@@ -3,10 +3,11 @@ use crate::support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use s3wal::{
-    create_s3_factories, FragmentManagerFactory, FragmentSeqNo, LogPosition, LogReaderOptions,
-    LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, FragmentSeqNo, LogReaderOptions, LogWriter,
+    LogWriterOptions, Manifest, ManifestManagerFactory,
 };
+use s3wal::LogPosition;
 
 use crate::common::{
     assert_conditions, Condition, FragmentCondition, ManifestCondition, SnapshotCondition,
@@ -40,7 +41,7 @@ async fn test_04_initialized_append_until_snapshot() {
         fragments: vec![],
     })];
     assert_conditions(&fragment_publisher, &preconditions).await;
-    let options = LogWriterOptions::default().test_snapshots(s3wal::SnapshotOptions {
+    let options = LogWriterOptions::default().test_snapshots(s3wal::low_level::SnapshotOptions {
         fragment_rollover_threshold: 1,
         snapshot_rollover_threshold: 2,
     });

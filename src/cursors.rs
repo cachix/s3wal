@@ -6,18 +6,16 @@ use crate::storage::{ETag, PutMode, PutOptions, Storage, StorageError};
 
 use crate::{CursorStoreOptions, Error, LogPosition};
 
-// SAFETY(rescrv): "compaction" is a valid cursor name (non-empty, alphanumeric).
 /// The well-known cursor name used for compaction offsets.
-pub static INTRINSIC_CURSOR: CursorName =
-    unsafe { CursorName::from_string_unchecked("compaction") };
+pub static INTRINSIC_CURSOR: CursorName = CursorName(Cow::Borrowed("compaction"));
 
-//////////////////////////////////////////// CursorName ////////////////////////////////////////////
+/////////////////////////////////////////// CursorName ////////////////////////////////////////////
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
 #[serde(try_from = "String")]
-pub struct CursorName<'a>(Cow<'a, str>);
+pub struct CursorName(Cow<'static, str>);
 
-impl TryFrom<String> for CursorName<'_> {
+impl TryFrom<String> for CursorName {
     type Error = &'static str;
 
     fn try_from(name: String) -> Result<Self, Self::Error> {
@@ -29,15 +27,8 @@ impl TryFrom<String> for CursorName<'_> {
     }
 }
 
-impl CursorName<'_> {
-    /// # Safety
-    ///
-    /// The caller must ensure that the name is a valid cursor name.  This means a non-empty
-    /// alphanumeric string with underscores.
-    pub const unsafe fn from_string_unchecked(name: &'_ str) -> CursorName<'_> {
-        CursorName(Cow::Borrowed(name))
-    }
-
+impl CursorName {
+    /// Accept nonempty names made up of ASCII letters, digits and underscores.
     pub fn new(name: &str) -> Option<Self> {
         if Self::validate(name) {
             Some(Self(name.to_string().into()))
@@ -55,7 +46,7 @@ impl CursorName<'_> {
     }
 }
 
-impl std::borrow::Borrow<str> for CursorName<'_> {
+impl std::borrow::Borrow<str> for CursorName {
     fn borrow(&self) -> &str {
         &self.0
     }
@@ -66,18 +57,11 @@ impl std::borrow::Borrow<str> for CursorName<'_> {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CursorWitness {
     revision: String,
-    pub cursor: Cursor,
+    cursor: Cursor,
 }
 
 impl CursorWitness {
-    /// Construct a test witness without a matching cursor revision.
-    pub fn default_etag_with_cursor(cursor: Cursor) -> Self {
-        Self {
-            revision: "NO MATCH".to_string(),
-            cursor,
-        }
-    }
-
+    /// The checkpoint stored at this revision.
     pub fn cursor(&self) -> &Cursor {
         &self.cursor
     }
@@ -90,6 +74,18 @@ pub struct Cursor {
     pub position: LogPosition,
     pub epoch_us: u64,
     pub writer: String,
+}
+
+impl Cursor {
+    /// Mark the first position this consumer still needs, using the current time.
+    /// The cursor store fills in the writer ID on registration or update.
+    pub fn at(position: LogPosition) -> Self {
+        Self {
+            position,
+            epoch_us: crate::writer::now_micros(),
+            writer: String::new(),
+        }
+    }
 }
 
 impl Default for Cursor {
@@ -108,7 +104,7 @@ pub(crate) const REGISTRY_PATH: &str = "cursor/REGISTRY";
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 struct Registry {
-    cursors: BTreeMap<CursorName<'static>, CursorWitness>,
+    cursors: BTreeMap<CursorName, CursorWitness>,
     reservation: Option<Reservation>,
     // Removing a cursor must not restore a previous content-based ETag.
     // Otherwise a delayed retry of its registration could recreate it.
@@ -195,18 +191,14 @@ impl CursorStore {
         }
     }
 
-    pub async fn load(&self, name: &CursorName<'_>) -> Result<Option<CursorWitness>, Error> {
+    pub async fn load(&self, name: &CursorName) -> Result<Option<CursorWitness>, Error> {
         let _permit = self.semaphore.acquire().await.unwrap();
         Ok(self.read().await?.0.cursors.remove(name.0.as_ref()))
     }
 
     /// Register a reader. A conflicting GC reservation returns [`Error::Backoff`].
     /// Positions already retired return [`Error::GarbageCollected`].
-    pub async fn init(
-        &self,
-        name: &CursorName<'_>,
-        cursor: Cursor,
-    ) -> Result<CursorWitness, Error> {
+    pub async fn init(&self, name: &CursorName, cursor: Cursor) -> Result<CursorWitness, Error> {
         self.put(name, cursor, None).await
     }
 
@@ -214,7 +206,7 @@ impl CursorStore {
     /// retention checks as [`Self::init`].
     pub async fn save(
         &self,
-        name: &CursorName<'_>,
+        name: &CursorName,
         cursor: &Cursor,
         witness: &CursorWitness,
     ) -> Result<CursorWitness, Error> {
@@ -225,17 +217,13 @@ impl CursorStore {
     /// A missing cursor or a different revision fails with a storage
     /// precondition error. Removing the last cursor disables new collection
     /// until a reader registers again. An existing GC reservation still applies.
-    pub async fn remove(
-        &self,
-        name: &CursorName<'_>,
-        witness: &CursorWitness,
-    ) -> Result<(), Error> {
+    pub async fn remove(&self, name: &CursorName, witness: &CursorWitness) -> Result<(), Error> {
         self.update(name, Some(witness), None).await
     }
 
     async fn put(
         &self,
-        name: &CursorName<'_>,
+        name: &CursorName,
         mut cursor: Cursor,
         expected: Option<&CursorWitness>,
     ) -> Result<CursorWitness, Error> {
@@ -250,15 +238,14 @@ impl CursorStore {
 
     async fn update(
         &self,
-        name: &CursorName<'_>,
+        name: &CursorName,
         expected: Option<&CursorWitness>,
         next: Option<&CursorWitness>,
     ) -> Result<(), Error> {
         let _permit = self.semaphore.acquire().await.unwrap();
-        let name = CursorName(Cow::Owned(name.0.to_string()));
         for _ in 0..8 {
             let (mut registry, tag) = self.read().await?;
-            let current = registry.cursors.get(&name);
+            let current = registry.cursors.get(name);
             if current.map(|w| &w.revision) != expected.map(|w| &w.revision) {
                 let path = self.path();
                 let error = if expected.is_some() {
@@ -281,7 +268,7 @@ impl CursorStore {
                 }
                 registry.cursors.insert(name.clone(), next.clone());
             } else {
-                registry.cursors.remove(&name);
+                registry.cursors.remove(name);
                 registry.last_removal = Some(uuid::Uuid::new_v4().to_string());
             }
             if self.write(&registry, tag.as_ref()).await? {
@@ -301,7 +288,7 @@ impl CursorStore {
             crate::interfaces::s3::manifest_load(&Default::default(), &self.storage, &self.prefix)
                 .await?
         {
-            if position < manifest.oldest_timestamp() {
+            if position < manifest.oldest_position() {
                 return Err(Error::GarbageCollected);
             }
             if registry
@@ -315,7 +302,8 @@ impl CursorStore {
         Ok(())
     }
 
-    pub async fn list(&self) -> Result<Vec<CursorName<'_>>, Error> {
+    /// List owned cursor names in lexicographic order.
+    pub async fn list(&self) -> Result<Vec<CursorName>, Error> {
         let _permit = self.semaphore.acquire().await.unwrap();
         Ok(self.read().await?.0.cursors.into_keys().collect())
     }
@@ -330,9 +318,11 @@ impl CursorStore {
 
     pub(crate) async fn reserve(
         &self,
-        manifest: &ETag,
+        mut manifest: ETag,
         first_to_keep: LogPosition,
+        rebase: impl FnOnce(crate::ManifestAndWitness) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        use crate::manifest::ManifestRefresh;
         let (mut registry, tag) = self.read().await?;
         if registry
             .cutoff()
@@ -341,24 +331,34 @@ impl CursorStore {
             return Err(Error::LogContentionFailure);
         }
         if let Some(previous) = &registry.reservation {
-            if &previous.manifest == manifest {
-                // A delayed PUT for the same base can still win. Never
-                // lower its reservation, even when retrying a smaller plan.
-                if previous.first_to_keep >= first_to_keep {
-                    return Ok(());
+            // Check the manifest *after* reading the registry. A stale
+            // collector must never displace a newer reservation. A
+            // conditional GET can also supply the current tail in one trip.
+            if previous.manifest != manifest {
+                match crate::interfaces::s3::manifest_refresh(
+                    &Default::default(),
+                    &self.storage,
+                    &self.prefix,
+                    &manifest,
+                )
+                .await?
+                {
+                    ManifestRefresh::Changed(view) if view.witness != manifest => {
+                        manifest = view.witness.clone();
+                        rebase(*view)?;
+                    }
+                    ManifestRefresh::Missing => return Err(Error::LogContentionFailure),
+                    _ => {}
                 }
-            } else if !self
-                .storage
-                .confirm_same(&crate::manifest::manifest_path(&self.prefix), manifest)
-                .await
-                .map_err(Arc::new)?
-            {
-                // An old collector must not replace a newer reservation.
-                return Err(Error::LogContentionFailure);
+            }
+            // A delayed PUT for the same base can still win, including
+            // when the refreshed witness matches the prior reservation.
+            if previous.manifest == manifest && previous.first_to_keep >= first_to_keep {
+                return Ok(());
             }
         }
         registry.reservation = Some(Reservation {
-            manifest: manifest.clone(),
+            manifest,
             first_to_keep,
         });
         if !self.write(&registry, tag.as_ref()).await? {

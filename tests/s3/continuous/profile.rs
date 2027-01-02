@@ -5,7 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use s3wal::{Error, LogPosition, S3LogWriter};
+use crate::pressure_api::S3LogWriter;
+use s3wal::{Error, LogPosition};
 use tracing::{span, Event, Metadata};
 use tracing_subscriber::{layer::Context, prelude::*, Layer, Registry};
 
@@ -25,6 +26,7 @@ struct Totals {
     reads: usize,
     writes: usize,
     replans: usize,
+    rebases: usize,
     conflicts: usize,
     refreshes: usize,
     preconditions: usize,
@@ -113,6 +115,7 @@ impl Layer<Registry> for Phases {
                     | "snapshot_put"
                     | "gc_reuse"
                     | "gc_replan"
+                    | "gc_rebase"
                     | "manifest_conflict"
             )
     }
@@ -168,6 +171,7 @@ impl Layer<Registry> for Phases {
             (PREPARE, "snapshot_put") => a.writes += 1,
             (PREPARE, "gc_reuse") => a.reused += 1,
             (PREPARE, "gc_replan") => a.replans += 1,
+            (UPDATE, "gc_rebase") => a.rebases += 1,
             (UPDATE, "manifest_conflict") => a.conflicts += 1,
             _ => {}
         });
@@ -214,6 +218,7 @@ impl Profile {
         total.reads += attempt.reads;
         total.writes += attempt.writes;
         total.replans += attempt.replans;
+        total.rebases += attempt.rebases;
         total.reused += attempt.reused;
         total.conflicts += attempt.conflicts;
         result
@@ -224,7 +229,7 @@ impl Profile {
         for (outcome, t) in [("ok", &self.success), ("retry", &self.retry)] {
             eprintln!(
                 "gc snapshots={layout} outcome={outcome} calls={} manifest_conflicts={} \
-                 refreshes={} preconditions={} reused={} replans={} snapshot_gets={} snapshot_puts={} \
+                 refreshes={} preconditions={} reused={} replans={} rebases={} snapshot_gets={} snapshot_puts={} \
                  prepare_ms={:.2} update_ms={:.2} delete_ms={:.2} objects_ms={:.2} reset_ms={:.2}",
                 t.calls,
                 t.conflicts,
@@ -232,6 +237,7 @@ impl Profile {
                 t.preconditions,
                 t.reused,
                 t.replans,
+                t.rebases,
                 t.reads,
                 t.writes,
                 ms(t.prepare),

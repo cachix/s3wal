@@ -322,13 +322,17 @@ fn polling_tracks_turn_time_without_delaying_the_next_writer() {
 
 #[tokio::test]
 async fn two_abandoned_tickets_cannot_strand_the_queue() {
-    use crate::{open_with_profile, Profile, Storage};
+    use crate::{builder, Profile, Storage};
 
     let disk = std::sync::Arc::new(object_store::memory::InMemory::new());
     let store = Storage::new(disk.clone());
-    let log = open_with_profile(disk, "queue", "waiting", Profile::MultiWriter)
+    let log = builder(disk, "queue")
+        .writer_id("waiting")
+        .profile(Profile::MultiWriter)
+        .open()
         .await
-        .unwrap();
+        .unwrap()
+        .into_low_level();
     for id in [1, 2] {
         let path = format!("queue/admission/{id:048x}");
         store
@@ -349,14 +353,18 @@ async fn two_abandoned_tickets_cannot_strand_the_queue() {
 
 #[tokio::test]
 async fn recheck_order_when_the_only_older_ticket_disappears() {
-    use crate::{open_with_profile, Profile, Storage};
+    use crate::{builder, Profile, Storage};
     use tokio::time::timeout;
 
     let disk = std::sync::Arc::new(object_store::memory::InMemory::new());
     let store = Storage::new(disk.clone());
-    let log = open_with_profile(disk, "queue", "waiting", Profile::MultiWriter)
+    let log = builder(disk, "queue")
+        .writer_id("waiting")
+        .profile(Profile::MultiWriter)
+        .open()
         .await
-        .unwrap();
+        .unwrap()
+        .into_low_level();
     let ticket = |id| format!("queue/admission/{id:048x}");
     for late in [false, true] {
         store

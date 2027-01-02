@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use s3wal::{
-    object_store::memory::InMemory, open, unprefixed_fragment_path, Error, FragmentSeqNo, Limits,
-    LogPosition, LogReader, Manifest, ScrubError, Snapshot, Storage,
+use s3wal::low_level::{
+    unprefixed_fragment_path, FragmentSeqNo, Limits, LogReader, Manifest, ScrubError, Snapshot,
+    Storage,
 };
+use s3wal::{object_store::memory::InMemory, Error, LogPosition};
+use s3wal::{open, StorageFormat};
 use serde_json::json;
 
 const ROOT: &[u8] = include_bytes!("fixtures/v5/manifest/MANIFEST");
@@ -55,7 +57,7 @@ async fn frozen_shared_receipt_survives_retirement_and_reopen() {
     let (store, storage) = restore_fixture("groups").await;
     let log = open(store.clone(), "log").await.unwrap();
     assert_eq!(
-        reader(&storage).await.oldest_timestamp().await.unwrap(),
+        reader(&storage).await.oldest_position().await.unwrap(),
         pos(18)
     );
     assert!(storage.list_prefix("log/log").await.unwrap().is_empty());
@@ -119,7 +121,7 @@ async fn frozen_receipts_survive_collection_and_recompaction() {
     assert_eq!(log.append_many_once("pair", batch).await.unwrap(), pos(17));
     assert_eq!(log.append_once("next", vec![18]).await.unwrap(), pos(19));
     assert_eq!(
-        reader(&storage).await.next_write_timestamp().await.unwrap(),
+        reader(&storage).await.next_position().await.unwrap(),
         pos(20)
     );
     log.close().await.unwrap();
@@ -144,9 +146,9 @@ async fn v5_replay_reconcile_append_collect_and_reopen() {
     let reader = reader(&storage).await;
     let manifest = Manifest::decode(ROOT).unwrap();
     assert_eq!(reader.manifest().await.unwrap().unwrap(), manifest);
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(3));
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(3));
     assert_eq!(reader.load_intrinsic_cursor().await.unwrap(), Some(pos(3)));
-    assert_eq!(reader.next_write_timestamp().await.unwrap(), pos(14));
+    assert_eq!(reader.next_position().await.unwrap(), pos(14));
     let audit = reader.scrub(Limits::UNLIMITED).await.unwrap();
     assert_eq!(audit.bytes_read, 442);
     assert_eq!(
@@ -206,12 +208,10 @@ async fn v5_replay_reconcile_append_collect_and_reopen() {
         .update_intrinsic_cursor(pos(7), 7, "model", false)
         .await
         .unwrap();
-    log.garbage_collect(&Default::default(), None)
-        .await
-        .unwrap();
+    log.garbage_collect().await.unwrap();
     log.close().await.unwrap();
     let reopened = open(store, "log").await.unwrap();
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(7));
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(7));
     assert_eq!(
         reopened.append_once("single", vec![42]).await.unwrap(),
         pos(6)
@@ -245,15 +245,15 @@ async fn invalid_root_cannot_be_refreshed_reopened_or_overwritten() {
 
 #[test]
 fn default_rollover_bounds_the_direct_tail_and_groups_full_leaves() {
-    let options = s3wal::SnapshotOptions::default();
+    let options = s3wal::low_level::SnapshotOptions::default();
     let mut root = Manifest::new_empty("producer");
     // At most one snapshot is published per append. The last leaf fills
     // the parent on one append and the next append publishes that parent.
     for n in 1..=16_386u64 {
         let seq_no = FragmentSeqNo::from_u64(n);
-        let mut setsum = s3wal::Setsum::default();
+        let mut setsum = s3wal::low_level::Setsum::default();
         setsum.insert(&n.to_be_bytes());
-        root.apply_fragment(s3wal::Fragment {
+        root.apply_fragment(s3wal::low_level::Fragment {
             path: unprefixed_fragment_path(seq_no),
             seq_no,
             start: pos(n),
@@ -389,7 +389,7 @@ async fn unsupported_manifest_stops_writes_and_receipt_retirement() {
         Err(Error::CorruptManifest(_))
     ));
     assert!(matches!(
-        s3wal::compact_receipts(&storage, "log").await,
+        s3wal::low_level::compact_receipts(&storage, "log").await,
         Err(Error::CorruptManifest(_))
     ));
     assert_eq!(storage.list_prefix("log/idempotency").await.unwrap(), keys);
@@ -528,7 +528,7 @@ async fn empty_scan_skips_snapshot_reads() {
     assert!(fragments.is_empty());
     assert!(short);
     assert_eq!(
-        s3wal::scan_from_manifest(&manifest, pos(4), limits),
+        s3wal::low_level::scan_from_manifest(&manifest, pos(4), limits),
         Some(vec![])
     );
 }
@@ -615,7 +615,7 @@ async fn broken_snapshot_metadata_cannot_advance_gc() {
         .unwrap();
     let before = storage.list_prefix("log").await.unwrap();
     assert!(matches!(
-        log.garbage_collect(&Default::default(), None).await,
+        log.garbage_collect().await,
         Err(Error::CorruptManifest(_))
     ));
     assert_eq!(storage.list_prefix("log").await.unwrap(), before);
@@ -625,18 +625,21 @@ async fn broken_snapshot_metadata_cannot_advance_gc() {
 struct BadCache(Snapshot);
 
 #[async_trait::async_trait]
-impl s3wal::SnapshotCache for BadCache {
-    async fn get(&self, pointer: &s3wal::SnapshotPointer) -> Result<Option<Snapshot>, Error> {
+impl s3wal::low_level::SnapshotCache for BadCache {
+    async fn get(
+        &self,
+        pointer: &s3wal::low_level::SnapshotPointer,
+    ) -> Result<Option<Snapshot>, Error> {
         Ok((pointer.setsum == self.0.setsum).then(|| self.0.clone()))
     }
-    async fn put(&self, _: &s3wal::SnapshotPointer, _: &Snapshot) -> Result<(), Error> {
+    async fn put(&self, _: &s3wal::low_level::SnapshotPointer, _: &Snapshot) -> Result<(), Error> {
         Ok(())
     }
 }
 
 #[tokio::test]
 async fn cached_snapshots_cannot_bypass_validation_on_scan_or_collection() {
-    use s3wal::{ManifestManagerFactory, ManifestPublisher};
+    use s3wal::low_level::{ManifestManagerFactory, ManifestPublisher};
     let (_, storage) = restore().await;
     let manifest = Manifest::decode(ROOT).unwrap();
     let path = format!("log/{}", manifest.snapshots[1].path_to_snapshot);
@@ -649,7 +652,7 @@ async fn cached_snapshots_cannot_bypass_validation_on_scan_or_collection() {
         reader.scan(pos(3), Limits::UNLIMITED).await,
         Err(Error::CorruptManifest(_))
     ));
-    let (_, factory) = s3wal::create_s3_factories(
+    let (_, factory) = s3wal::low_level::create_s3_factories(
         Default::default(),
         Default::default(),
         Arc::new(storage),
@@ -667,9 +670,9 @@ async fn cached_snapshots_cannot_bypass_validation_on_scan_or_collection() {
 
 #[tokio::test]
 async fn invalid_append_ranges_fail_without_waiting_or_publishing() {
-    use s3wal::{ManifestManagerFactory, ManifestPublisher};
+    use s3wal::low_level::{ManifestManagerFactory, ManifestPublisher};
     let (_, storage) = restore().await;
-    let (_, factory) = s3wal::create_s3_factories(
+    let (_, factory) = s3wal::low_level::create_s3_factories(
         Default::default(),
         Default::default(),
         Arc::new(storage.clone()),
@@ -697,4 +700,37 @@ async fn invalid_append_ranges_fail_without_waiting_or_publishing() {
         assert!(matches!(result, Err(Error::CorruptManifest(_))));
     }
     assert_eq!(storage.get(MANIFEST).await.unwrap().as_slice(), ROOT);
+}
+
+#[tokio::test]
+async fn v5_pending_claim_expiry_is_preserved_without_silent_upgrade() {
+    let (store, storage) = restore().await;
+    let log = open(store.clone(), "log").await.unwrap();
+    reader(&storage)
+        .await
+        .update_intrinsic_cursor(pos(14), 14, "collector", false)
+        .await
+        .unwrap();
+    log.garbage_collect().await.unwrap();
+    let root = storage.get(MANIFEST).await.unwrap();
+    assert!(root.starts_with(b"S3WM\x05"));
+    assert_eq!(
+        Manifest::decode(&root).unwrap().storage_format(),
+        StorageFormat::V5
+    );
+    let fresh = open(store, "log").await.unwrap();
+    assert_eq!(
+        fresh.reader().info().await.unwrap().storage_format,
+        StorageFormat::V5
+    );
+    assert!(matches!(
+        fresh.append_once("left", vec![7]).await,
+        Err(Error::IdempotencyExpired)
+    ));
+    assert_eq!(fresh.append_once("new", vec![8]).await.unwrap(), pos(14));
+    assert!(storage
+        .get(MANIFEST)
+        .await
+        .unwrap()
+        .starts_with(b"S3WM\x05"));
 }

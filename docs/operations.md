@@ -15,11 +15,21 @@ characters, and `.` or `..` path segments are invalid. Keep logs in separate
 prefixes such as `tenant/orders` and `tenant/events`. Avoid nesting one
 log inside another.
 
-For low-level operations, use both factories from `create_s3_factories`.
+Use `s3wal::open(store, prefix).await?` to open or create a log.
+Use `s3wal::builder(store, prefix).open_existing().await?` when a missing
+log should return `Error::UninitializedLog`. Both return a `Writer`.
+Call `writer.reader()` for an independent `Reader` without another GET.
+Use `let info = reader.info().await?;` to read the retained range
+`info.oldest_position..info.next_position` and `info.storage_format`
+from a single manifest. Each individual accessor on `Reader` fetches a
+fresh manifest, so separate calls may observe different publications.
+
+For low-level operations, use both factories from
+`s3wal::low_level::create_s3_factories`.
 Readers, writers, collectors and imports require the same prefix and the same
 underlying `Arc<dyn ObjectStore>`. Two clients configured for the same
 bucket count as different stores. A mismatch returns
-`Error::MismatchedLogTarget`. Both `LogReader::new` and `writer.reader(options)`
+`Error::MismatchedLogTarget`. Both low-level methods `LogReader::new` and `LogWriter::reader(options)`
 return a `Result` so callers can handle a mismatch before updating a cursor.
 
 The backend must support atomic create, conditional updates using ETags, and
@@ -36,7 +46,7 @@ follow new writes. Use `log.tail().await?` to capture the current end
 and follow only later writes. An idle tail uses conditional manifest
 requests with a delay that grows from 25 ms to 1 s. It reuses a changed
 response and stops polling when dropped. All three methods also work on
-the S3-backed `LogReader`.
+the read-only `Reader`.
 
 Read with `futures::TryStreamExt::try_next`. The stream checks each fragment
 against the manifest and delivers records in order. Errors end the
@@ -46,6 +56,7 @@ the requested range, replay can follow the replacement. Finite replay
 still stops at its original end. Replay does not pin data. Keep a cursor
 for a slow consumer so collection cannot remove unread fragments.
 
+Call `reader.into_low_level()` for fragment scans and scrubbing.
 The lower-level `scan` API returns fragments starting with the fragment that contains the
 requested position. `read_records` returns the whole fragment. When
 resuming in the middle of a batch, skip records before the next position
@@ -64,7 +75,8 @@ Only opening a writer can recover an unpublished upload.
 
 ### Copy or bootstrap a log
 
-An initialized empty log is a valid copy source. If the source manifest
+Import `copy` and `LogWriter` from `s3wal::low_level`. Pass a low-level
+reader to `copy`. An initialized empty log is a valid copy source. If the source manifest
 is missing, `copy` returns `Error::UninitializedLog` and leaves the destination
 untouched. Retry with the same destination once the source is available.
 
@@ -98,6 +110,7 @@ publication. If that final hook fails, the log is already readable.
 
 ### Validate an append with a fragment pin
 
+Use `let log = writer.into_low_level();` to access the underlying writer.
 Call `log.acquire_fragment_pin(reserved_bytes).await?` before validating
 an ordinary append. Reserve enough bytes for all its records. Submit the pin
 with `append_many_with_options` or drop it to let the batch proceed.
@@ -119,14 +132,14 @@ and leaves existing pins usable.
 `log.flush().await?` waits for previously admitted calls and detached
 uploads on this handle. `log.shutdown().await?` also stops its worker
 and rejects later appends on every shared reference. It is safe to call
-shutdown more than once. Drop or submit outstanding fragment pins before
-waiting for either barrier. Keep each append result. A barrier cannot
-resolve a cancelled request or an unknown outcome.
+shutdown more than once. If you own the writer, `log.close().await?`
+consumes it and performs the same drain. Drop or submit outstanding
+low-level fragment pins before any of these calls. Keep each append
+result. A barrier cannot resolve a cancelled request or an unknown outcome.
 
 ## Writer profiles
 
-Choose a profile when opening the writer. Existing calls to
-`open_or_initialize` use `Profile::Latency`.
+Choose a profile when opening the writer. The default is `Profile::Latency`.
 
 | Profile | Use it for | Scheduling |
 | --- | --- | --- |
@@ -139,12 +152,11 @@ call to `s3wal::open` in the [quick start](../README.md#try-it-locally)
 with the following call.
 
 ```rust
-let log = s3wal::open_with_profile(
-    Arc::new(store),
-    "orders",
-    "writer-1",
-    s3wal::Profile::Throughput,
-).await?;
+let log = s3wal::builder(Arc::new(store), "orders")
+    .writer_id("writer-1")
+    .profile(s3wal::Profile::Throughput)
+    .open()
+    .await?;
 ```
 
 All three profiles use the same conditional writes, durability checks,
@@ -230,7 +242,7 @@ for trade-offs.
 cursor reads and writes. The store caps larger values at Tokio's
 `Semaphore::MAX_PERMITS`.
 
-`writer.reader(options)` applies `LogReaderOptions::throttle` to that
+On a low-level writer, `writer.reader(options)` applies `LogReaderOptions::throttle` to that
 reader's manifest and snapshot reads. Other readers keep their own settings.
 For example, `{"throttle":{"throughput":500,"headroom":25}}` reserves
 25 operations per second for retries. `ThrottleOptions::headroom` defaults
@@ -260,13 +272,16 @@ After publication it stores the answer in that page or in an immutable
 Compaction moves both forms of completion to the archive.
 
 A pending receipt fixes the payload digest, position, sequence number,
-timestamp and upload ID. A retry can reconstruct the exact upload. Before
-completing or moving a pending claim based on a published fragment, the
-writer verifies its byte length, record range and checksum against the
-manifest. A mismatch returns `Error::CorruptFragment` and leaves the claim
-pending. Only a different verified upload at the reserved position permits
-a move. Ordinary appends keep their usual batching and make no receipt
-requests.
+timestamp and upload ID. Before completing or moving a pending claim
+based on a published fragment, the writer verifies its byte length,
+record range and checksum against the manifest. A mismatch returns
+`Error::CorruptFragment`. If the upload ID matches but the timestamp
+or record contents contradict the receipt, the writer returns
+`Error::InvalidReceipt`. Both errors leave the claim pending.
+A verified different winner permits a move. On v6 a
+[retired slot](#when-collection-overtakes-a-retry) can also prove that a
+still-pending key lost. Ordinary appends keep their usual batching and
+make no receipt requests.
 
 Every profile reads a fresh manifest before proposing a new claim.
 This keeps a writer that was idle during collection from reserving an
@@ -366,24 +381,31 @@ Retries always check durable state before returning a position.
 
 ### When collection overtakes a retry
 
-A completed receipt returns the original position even after garbage
-collection removes the record. A pending row can reference a completed
-batch. Without a durable answer a retry needs the fragment to verify
-which upload won. Once the manifest retires that fragment, retries
-can no longer use it, even if the object is still in the bucket. The writer
-checks whether another writer completed the receipt or moved the claim
-before returning `Error::IdempotencyExpired`.
+On **v6 logs** a retry with the same key and bytes can recover the
+original position after collection, even if the publisher crashed before
+writing its receipt. Before advancing the manifest, GC checks the covered
+claim pages and completes pending winners in the retiring range.
+A delayed claim that lost its slot can move to the current tail
+after rechecking its receipt. Keep the same key when retrying.
 
-**An expired key does not prove that the write failed.** A delayed writer
-can still finish the receipt if it knows publication succeeded. Retry with
-the same key and bytes to check for that completion. Reconcile with
-application state before issuing a replacement operation under a new key.
+See the [request counts and byte overhead](../benchmarks/results.md#preserving-keyed-writes-during-collection).
+GC needs permission to read and conditionally update receipt pages.
+It reads a full fragment to resolve a pending claim without a shared
+completion. A malformed page or a failed verification stops retirement.
+Preserve the plan, repair the affected objects from a consistent
+backup and rerun GC. An interrupted collector may already have completed
+some receipts. Repeating those checks is safe.
 
-Keep records long enough to finish outstanding retries. Collection can
-advance between the initial manifest read and claim completion, even
-on a first attempt. Exclude receipts from bucket expiration rules and
-keep them intact when restoring a log.
-Copying records to a different prefix starts a new key namespace.
+On **v5 logs**, keep records long enough to finish outstanding retries.
+A completed receipt survives collection, but an unresolved claim can
+return `Error::IdempotencyExpired` after the manifest retires its fragment.
+The write may have succeeded. A delayed writer can still complete the
+receipt. Retry with the same key and bytes to check for that completion.
+Reconcile with application state before issuing a replacement operation.
+
+Exclude receipts from bucket expiration rules and keep them intact when
+restoring a log. Copying records to a different prefix starts a new key
+namespace.
 
 ### Batch retries
 
@@ -472,8 +494,8 @@ while keeping other new records together.
 
 Each pending key in a shared fragment identifies the upload and its
 record index. Two identical records can therefore have different keys
-and positions. Collection can leave one key completed and another
-expired even when they shared the same fragment.
+and positions. On v6, collection verifies every winning member before retirement.
+On v5 one member can expire while a neighbor remains recoverable.
 
 ### Compact completed receipts
 
@@ -487,8 +509,8 @@ let retired = log.compact_receipts().await?;
 ```
 
 The writer methods use the log's existing store and prefix. For separate
-maintenance jobs, the free functions `s3wal::compact_receipts` and
-`s3wal::cleanup_receipt_archive` take a `&Storage` and a prefix.
+maintenance jobs, the free functions `s3wal::low_level::compact_receipts` and
+`s3wal::low_level::cleanup_receipt_archive` take a `&Storage` and a prefix.
 
 The compactor needs list, read, conditional write and delete access.
 It lists `idempotency/groups/` on each pass and reads each batch
@@ -524,7 +546,7 @@ let retired = log.compact_receipts_with_options(options).await?;
 ```
 
 The same limit applies through
-`s3wal::compact_receipts_with_options(&store, prefix, options).await?`.
+`s3wal::low_level::compact_receipts_with_options(&store, prefix, options).await?`.
 Values above 32 use 32. The limit applies only to this call. Obsolete
 archive objects and archived batch receipts use serial delete batches
 of up to 1,000 paths.
@@ -623,9 +645,14 @@ With keyed calls you can reconcile by resubmitting identical keys and
 payloads. For `Stop`, inspect the error before intervening. Independent
 keys may have partially succeeded in any failed batch.
 
-Use `append_with_options_outcome(record, None)` when the caller needs to
-decide whether to retry. Include a stable operation ID in each record so
-you can recognize it after a restart.
+For `log.append(record).await`, handle the returned position or use
+`Error::retry_advice` as above. Include a stable operation ID in each record
+so you can recognize it after a restart.
+
+For typed contention results, convert the writer with
+`let raw = log.into_low_level();` and match the result of
+`raw.append_with_options_outcome(record, None).await?`.
+Both `AppendOutcome` and `AppendContention` are in `s3wal::low_level`.
 
 | Outcome | What to do |
 | --- | --- |
@@ -635,7 +662,7 @@ you can recognize it after a restart.
 | `Contended(Indeterminate)` | Reopen the log to recover unpublished fragments. Check for your operation ID before deciding whether to retry. |
 
 If all three ordinary append attempts lose confirmed slot races, the
-writer returns `Retryable`. A timeout or a missing object on the first
+low-level outcome is `Contended(Retryable)`. A timeout or a missing object on the first
 read can leave the outcome uncertain. A delayed request can still
 succeed. Retrying blindly can duplicate a record.
 
@@ -686,17 +713,35 @@ The [refresh experiment](../benchmarks/results.md#refresh-before-recovery) measu
 extra read in the benchmark. All three profiles use the standard recovery
 path.
 
-Use `garbage_collect` with a cursor marking the first record a reader still
-needs. The collector uses the lowest cursor and the optional `keep_at_least`
-bound, and only removes complete fragments. Advance cursors monotonically.
+Use `log.garbage_collect().await?` with a cursor marking the first record a
+reader still needs. The collector removes complete fragments before the
+lowest cursor. Advance cursors monotonically.
 For a log bootstrapped at offset 0, the first intrinsic cursor can start
 at 0 with `allow_rollback` set to `false`. The rollback check applies
 only once a cursor exists.
 
+Use the same writer to access the cursor registry and run collection.
+For example, register a new consumer before processing records. Save its
+next position only after the corresponding work is durable.
+
+```rust
+let cursors = log.cursors();
+let name = s3wal::CursorName::new("indexer").unwrap();
+let witness = cursors.init(&name, s3wal::Cursor::at(start)).await?;
+// Process the record at start and persist its effects.
+let next = s3wal::Cursor::at(record.checkpoint());
+let witness = cursors.save(&name, &next, &witness).await?;
+log.garbage_collect().await?;
+```
+
+On restart, use `cursors.load(&name).await?` to recover the witness.
+Resume from `witness.cursor().position`. Without any cursor, a new collection
+returns `Error::NoSuchCursor`.
+
 The collector reads the cursors again before publishing a saved plan.
 If a cursor now needs a record the plan would retire, collection returns
-`Error::GarbageCollectionPrecondition`. Run `garbage_collect` again with
-the same `keep_at_least` bound to recompute the plan.
+`Error::GarbageCollectionPrecondition`. Repeat collection to recompute
+the plan. For staged collection, prepare again with the original bound.
 
 Before advancing the manifest the S3 collector reserves the first retained
 position in `cursor/REGISTRY`. A new cursor or rollback below that position
@@ -729,20 +774,21 @@ letters, digits and underscores. Deserialization follows the same rules as
 `CursorName::new`. If an existing cursor has an invalid name, collection
 stops with `CorruptCursor` so it cannot skip that reader's checkpoint.
 
-Prefer `log.garbage_collect(&options, keep_at_least).await?` for routine
-collection. If readers need time to finish using retired fragments, use
-the split phases on every collector. Retain the `PreparedGarbage` value
-returned by phase one through publication and deletion.
+Use staged collection to protect an additional range or to give readers
+time to finish using retired fragments. Pass `Some(position)` for
+`keep_at_least` to retain that position and everything after it, or `None`
+to use only the cursor cutoff. If readers need a grace period, use it on
+every collector. Retain the `PreparedGarbage` value through deletion.
 
 ```rust
-if let Some(plan) = log.garbage_collect_phase1_compute_garbage(&options, keep_at_least).await? {
-    log.garbage_collect_phase2_update_manifest(&options, &plan).await?;
+if let Some(plan) = log.prepare_collection(keep_at_least).await? {
+    log.publish_collection(&plan).await?;
     tokio::time::sleep(reader_grace_period).await;
-    log.garbage_collect_phase3_delete_garbage(&options, &plan).await?;
+    log.finish_collection(&plan).await?;
 }
 ```
 
-Both phases require the same object store client and prefix. Handles can
+All three calls require the same object store client and prefix. Handles can
 share a cloned client. A different target returns `MismatchedLogTarget`.
 If another collector replaces or cancels the plan, publication and deletion
 return `GarbageCollectionPrecondition`. If the plan is already cleared, a
@@ -751,14 +797,22 @@ digest. After a restart or a precondition failure, start again with the
 original retention bound and wait the full grace period after publication.
 Routine collection and `cleanup_retired_fragments` do not wait for readers.
 
+For custom delete retry settings, use `let raw = log.into_low_level();`
+and `raw.garbage_collect(&options, keep_at_least).await?`. The options
+type is `s3wal::low_level::GarbageCollectionOptions`. Its `throttle` uses
+only `throughput` and `headroom` for retry delays. The fragment batch
+size and interval have no effect on deletes.
+
 Before planning from an empty slot, the collector conditionally refreshes
 the manifest even if the cutoff falls inside its cached range. Another
 collector can advance the oldest retained position without moving the tail.
 If a source snapshot disappears during planning, the collector
 retries once when it can verify that the retention boundary advanced.
 If an active append prevents adoption of the required view, retry
-collection after `Error::Backoff`. If a conditional manifest update loses
-a race or its result is uncertain, GC returns `Error::LogContentionFailure`.
+collection after `Error::Backoff`. If a writer wins the final conditional
+manifest write, an idle collector can retry once against the newer tail.
+It checks the plan and reader positions again. If the second write also
+loses or publication is uncertain, GC returns `Error::LogContentionFailure`.
 Run collection again to reconcile the saved plan with the latest manifest.
 
 The S3 collector also refreshes the manifest before applying a plan
@@ -806,7 +860,8 @@ A writer that outlives collection can recreate a retired fragment. When
 it detects this race, it verifies the retention boundary and tries to
 delete that fragment. Ordinary appends return `Indeterminate` regardless
 of the delete result. Keyed appends reconcile the receipt and can return
-the original position or `IdempotencyExpired`. A reader holding an old
+the original position, move a losing claim or report
+`IdempotencyExpired` on v5. A reader holding an old
 reference can encounter a missing key or different bytes.
 `read_records` checks the manifest setsum.
 Callers using raw bytes or the fast decoder must verify identity themselves.
@@ -814,7 +869,7 @@ Callers using raw bytes or the fast decoder must verify identity themselves.
 ### Clean up retired fragments
 
 After a crash or failed delete, call `writer.cleanup_retired_fragments().await?`
-or the same method on `GarbageCollector`. This optional sweep deletes only
+or the same method on `s3wal::low_level::GarbageCollector`. This optional sweep deletes only
 canonical fragment keys below the persisted first retained sequence number.
 It returns the number of keys submitted. Snapshots, live fragments and
 uploads still eligible for recovery are left alone.
@@ -891,14 +946,18 @@ retries, pagination and HTTP headers require transport-level measurement.
 
 ## Storage format
 
-**Use a fresh prefix for each log.** Version 0.1.0 accepts only
-the [v5 binary root](DESIGN.md#binary-manifest) in `manifest/MANIFEST`. Earlier manifests
-fail with `CorruptManifest`. There is no in-place migration. Preserve
+**Use a fresh prefix for each log.** New logs use the
+[v6 binary root](DESIGN.md#binary-manifest) in `manifest/MANIFEST`.
+Existing v5 logs continue using v5. Earlier manifests fail with
+`CorruptManifest`. There is no in-place migration. Never change the
+version by hand. A v5 collector may already have retired unresolved writes. Preserve
 any earlier logs and use their matching build to read them. Use the same
 version for all writers and maintenance jobs. Earlier writers can miss
 completed keys stored under `idempotency/groups/` after collection.
 
-Use `Manifest::decode` to inspect stored bytes and `Manifest::encode`
+Use `reader.storage_format().await?` to distinguish `StorageFormat::V5`
+from `StorageFormat::V6`. For raw access, import `Manifest` from
+`s3wal::low_level`. Use `Manifest::decode` to inspect stored bytes and `Manifest::encode`
 to serialize a checked root. Serde JSON is useful for diagnostic output.
 The store accepts only the binary encoding. An outstanding copy or
 bootstrap reservation reports `InitializationIncomplete`.
@@ -916,6 +975,22 @@ Each immutable `.s3wal` fragment contains a version header,
 an upload ID, a starting offset, a timestamp, a record count, length-prefixed
 records and a CRC32 trailer. The overhead is 48 bytes per fragment plus four
 bytes per record. Data is uncompressed.
+
+The v6 manifest adds up to eight bytes to track which of the 64 primary
+claim pages GC may need to check. Empty and full masks fit in the flags.
+Reuse the writer handle across appends to let later publications clear
+completed work. A fresh collector can skip the scan when only the last
+fragment needs checks and that fragment stays live. Reopening between
+appends can leave the entire retained range covered. Once GC leaves
+only one fragment, checks narrow to that tail. Recovery of an orphan
+marks all shards. During a full scan each sealed page requires
+four additional child lookups, including for children that do not exist.
+
+Each scan caches up to 32 shared receipt groups (up to 8 MiB of rows)
+and up to 32 verified uploads. The member digests have a 4 MiB budget.
+A single larger upload can occupy the digest cache alone. The collector
+also needs space to decode a fragment and read claim pages. See the
+[interrupted writer measurements](../benchmarks/results.md#gc-with-interleaved-claims-and-interrupted-writers).
 
 The logical checksum combines one SHA-256 digest per record using Setsum
 addition. Each digest covers the big-endian 64-bit offset and timestamp

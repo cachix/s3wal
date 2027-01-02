@@ -49,7 +49,7 @@ reads the retained objects to verify the metadata against their contents.
 
 ### Binary manifest
 
-The [v5 codec](../src/interfaces/s3/manifest_codec.rs) stores a complete
+The [manifest codec](../src/interfaces/s3/manifest_codec.rs) stores a complete
 root in one conditional PUT. The first record starts at the retained
 offset, which defaults to 1. Each later range starts at the previous
 exclusive limit. Direct fragments have consecutive sequence numbers.
@@ -61,15 +61,38 @@ The fields appear in this order.
 
 | Field | Encoding |
 | --- | --- |
-| Header | `S3WM`, version byte 5, one byte of flags |
+| Header | `S3WM`, version byte 5 or 6, one byte of flags |
 | Lengths | Three u32 values giving writer name bytes, snapshot count and direct fragment count |
 | Totals | Accumulated bytes as u64, total Setsum and collected Setsum |
 | Optional fields | Bits 0 to 3 select retained offset (u64), first retained sequence (u64), GC plan digest and receipt archive digest, respectively |
+| Receipt shards | Bits 4 and 5 encode the set, bit 6 limits it to the last fragment. Only a partial set takes an extra u64 |
 | Writer | UTF-8 bytes |
 | Direct sequence | First direct fragment number as u64, present only when the direct count is nonzero |
 | Snapshot pointers | One depth byte followed by the same fields as a direct fragment |
 | Direct fragments | Exclusive limit and encoded bytes as two u64 values, followed by the Setsum |
 | Trailer | CRC32 of all preceding bytes as u32 |
+
+V5 leaves bits 4 through 6 clear and stays v5 on update. In v6 bit 4
+alone means no shards, bit 5 alone means all 64, and both bits set
+indicate an explicit mask with at least one set bit and one clear bit.
+Bit *i* of that mask covers primary claim page *i* and all of its
+descendants. Bit 6 requires a nonempty set and a direct tail fragment.
+
+The writer adds each key's shard in the same manifest update that
+publishes the fragment. Both versions use fragment version 2. A recovered
+orphan has no key information, so its publisher marks every shard.
+The publisher sets bit 6 when all earlier receipts are resolved. Once
+the whole fragment has durable answers, the writer's manifest manager
+remembers its ETag. Independent publishers on that writer share the proof.
+A matching ETag lets the next update drop a completed tail when bit 6
+is set. Without that proof, appending to a covered tail expands coverage
+to the retained range. Snapshot rollover preserves coverage.
+
+When GC leaves one direct fragment and no snapshots, only that fragment
+can need checks. GC keeps the existing mask and sets bit 6. If the writer
+also holds the completion proof for that exact tail, GC can clear the mask.
+Emptying the log always clears v6 coverage.
+See [recovery](recovery.md#keyed-retries) for the safety argument.
 
 Decoding checks the checksum and entry counts before allocating vectors,
 then verifies the reconstructed layout. Snapshot objects remain JSON.
@@ -322,11 +345,10 @@ filters and can hold up to 64 links to keep the tree shallow. See the
 [cold lookup and merge
 measurements](../benchmarks/results.md#cold-receipt-lookups).
 
-An unresolved claim may still need the original fragment. If collection
-retires it first, `IdempotencyExpired` leaves the outcome uncertain.
-[Reconcile with application state](operations.md#when-collection-overtakes-a-retry)
-before issuing a replacement. Consumers still need to coordinate their
-own side effects with their checkpoints.
+On v6, [GC completes winning claims](recovery.md#keyed-retries) before it
+retires the fragment. V5 callers must still
+[handle expiry](operations.md#when-collection-overtakes-a-retry).
+Consumers still need to coordinate their own side effects with checkpoints.
 
 ## Garbage collection
 
@@ -347,6 +369,7 @@ records.
    includes a fresh generation so a delayed planner cannot reuse an old
    ETag after another collection.
 2. Check the prepared plan's store, prefix, ETag, digest and retained boundary.
+   On v6, check covered claim pages and persist outstanding answers.
    Reserve the boundary in `cursor/REGISTRY` and conditionally publish
    the new retained range and plan digest in the manifest.
 3. Split-phase callers pass the same plan again after any reader grace
@@ -365,6 +388,23 @@ must respect the new position. If the collector wins, a reader requesting
 older records must retry. The reservation identifies the manifest ETag
 the collector will replace. A competing manifest write invalidates that
 reservation and prevents the delayed collector from publishing.
+
+When replacing a reservation for a different manifest, the collector
+checks the manifest with a conditional GET. If a writer extended the
+tail while GC checked receipts, the retiring prefix is still immutable.
+An idle collector can apply the same plan to that newer manifest and
+reserve its ETag. This requires unchanged retention and a compatible
+snapshot layout. The collector keeps the new tail's receipt coverage.
+It cannot move an assigned append or combine a local append with this
+refresh. After reserving, it still verifies the saved plan and publishes
+with a conditional write.
+
+If that write is explicitly rejected because a writer extended the
+tail, GC can follow the same rules once more. It reuses the completed
+receipt scan, reserves the new manifest ETag and checks the saved plan
+again before the second conditional write. A second conflict returns
+control to the caller. A missing ETag or an earlier transport failure
+leaves the outcome uncertain and disables this retry.
 
 After a crash, the [recovery path](../src/writer.rs) checks the saved plan
 against the published manifest. It can finish committed deletions or

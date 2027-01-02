@@ -3,7 +3,7 @@ use crate::support;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use s3wal::{create_s3_factories, LogReaderOptions, LogWriter, LogWriterOptions};
+use s3wal::low_level::{create_s3_factories, LogReaderOptions, LogWriter, LogWriterOptions};
 
 #[tokio::test]
 async fn test_06_parallel_open_or_initialize() {

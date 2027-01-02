@@ -1,11 +1,11 @@
 mod initialization;
 mod mark_dirty;
 
+use crate::handles::open_or_initialize;
 use futures::{stream::BoxStream, TryStreamExt};
+use s3wal::low_level::{AppendContention, AppendOptions, AppendOutcome, Limits};
 use s3wal::object_store::{memory::InMemory, path::Path, *};
-use s3wal::{
-    open_or_initialize, AppendContention, AppendOptions, AppendOutcome, Limits, LogPosition,
-};
+use s3wal::LogPosition;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -231,14 +231,14 @@ impl ObjectStore for FaultStore {
 #[tokio::test]
 async fn manifest_reads_and_refreshes_retry_at_most_three_times() {
     let store = Arc::new(FaultStore::default());
-    let log = s3wal::open(store.clone(), "test").await.unwrap();
+    let log = crate::handles::open(store.clone(), "test").await.unwrap();
     let reader = log.reader(Default::default()).await.unwrap();
     store.fail_manifest_reads.store(3, Ordering::SeqCst);
     let view = reader.manifest_and_witness().await.unwrap().unwrap();
     store.fail_manifest_reads.store(3, Ordering::SeqCst);
     assert!(matches!(
         reader.refresh_manifest(&view).await.unwrap(),
-        s3wal::ManifestRefresh::Unchanged
+        s3wal::low_level::ManifestRefresh::Unchanged
     ));
     store.fail_manifest_reads.store(5, Ordering::SeqCst);
     assert!(matches!(
@@ -353,7 +353,7 @@ async fn lost_manifest_ack_reports_durable_and_does_not_duplicate() {
 async fn retryable_hook_failure_after_upload_cannot_replay_the_append() {
     struct FailOnce(AtomicBool);
     #[async_trait::async_trait]
-    impl s3wal::MarkDirty for FailOnce {
+    impl s3wal::low_level::MarkDirty for FailOnce {
         async fn mark_dirty(
             &self,
             _: LogPosition,
@@ -367,16 +367,16 @@ async fn retryable_hook_failure_after_upload_cannot_replay_the_append() {
     }
 
     let store = Arc::new(InMemory::new());
-    let (fragments, manifests) = s3wal::create_s3_factories(
+    let (fragments, manifests) = s3wal::low_level::create_s3_factories(
         Default::default(),
         Default::default(),
-        Arc::new(s3wal::Storage::new(store.clone())),
+        Arc::new(s3wal::low_level::Storage::new(store.clone())),
         "test".into(),
         "writer".into(),
         Arc::new(FailOnce(AtomicBool::new(true))),
         Arc::new(()),
     );
-    let log = s3wal::LogWriter::open_or_initialize(
+    let log = s3wal::low_level::LogWriter::open_or_initialize(
         Default::default(),
         "writer",
         fragments,
@@ -403,10 +403,14 @@ async fn cancelled_stale_append_cannot_leave_a_hole() {
     let store = Arc::new(InMemory::new());
     // Throughput yields after enqueue, so cancellation leaves the stale
     // request for the flusher. A pin now rejects conflicting starts up front.
-    let writer =
-        s3wal::open_with_profile(store.clone(), "test", "writer", s3wal::Profile::Throughput)
-            .await
-            .unwrap();
+    let writer = crate::handles::open_with_profile(
+        store.clone(),
+        "test",
+        "writer",
+        s3wal::Profile::Throughput,
+    )
+    .await
+    .unwrap();
     let stale = AppendOptions::default().with_required_fragment_start(LogPosition::from_offset(42));
     let mut pending = Box::pin(writer.append_with_options(vec![42], Some(stale)));
     assert!(futures::poll!(&mut pending).is_pending());
@@ -436,11 +440,11 @@ async fn cancelled_stale_append_cannot_leave_a_hole() {
 
 #[tokio::test]
 async fn full_log_replies_instead_of_waiting_for_more_work() {
-    use s3wal::{Manifest, ManifestManagerFactory};
-    let (fragments, manifests) = s3wal::create_s3_factories(
+    use s3wal::low_level::{Manifest, ManifestManagerFactory};
+    let (fragments, manifests) = s3wal::low_level::create_s3_factories(
         Default::default(),
         Default::default(),
-        Arc::new(s3wal::Storage::in_memory()),
+        Arc::new(s3wal::low_level::Storage::in_memory()),
         "test".into(),
         "writer".into(),
         Arc::new(()),
@@ -449,9 +453,10 @@ async fn full_log_replies_instead_of_waiting_for_more_work() {
     let mut manifest = Manifest::new_empty("writer");
     manifest.initial_offset = Some(LogPosition::from_offset(u64::MAX - 1));
     manifests.init_manifest(&manifest).await.unwrap();
-    let writer = s3wal::LogWriter::open(Default::default(), "writer", fragments, manifests, None)
-        .await
-        .unwrap();
+    let writer =
+        s3wal::low_level::LogWriter::open(Default::default(), "writer", fragments, manifests, None)
+            .await
+            .unwrap();
     let overflow = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         writer.append_many(vec![vec![1], vec![2]]),
@@ -475,23 +480,26 @@ async fn failed_snapshot_after_upload_cannot_invite_a_duplicate() {
         fault: Fault::SnapshotUnavailable,
         ..Default::default()
     });
-    let options = s3wal::LogWriterOptions::default().test_snapshots(s3wal::SnapshotOptions {
-        fragment_rollover_threshold: 1,
-        ..Default::default()
-    });
-    let (fragments, manifests) = s3wal::create_s3_factories(
+    let options = s3wal::low_level::LogWriterOptions::default().test_snapshots(
+        s3wal::low_level::SnapshotOptions {
+            fragment_rollover_threshold: 1,
+            ..Default::default()
+        },
+    );
+    let (fragments, manifests) = s3wal::low_level::create_s3_factories(
         options.clone(),
         Default::default(),
-        Arc::new(s3wal::Storage::new(store.clone())),
+        Arc::new(s3wal::low_level::Storage::new(store.clone())),
         "test".into(),
         "writer".into(),
         Arc::new(()),
         Arc::new(()),
     );
-    let writer =
-        s3wal::LogWriter::open_or_initialize(options, "writer", fragments, manifests, None)
-            .await
-            .unwrap();
+    let writer = s3wal::low_level::LogWriter::open_or_initialize(
+        options, "writer", fragments, manifests, None,
+    )
+    .await
+    .unwrap();
     writer.append(vec![1]).await.unwrap();
     let outcome = writer
         .append_with_options_outcome(vec![2], None)
@@ -563,7 +571,7 @@ async fn retired_conflict(fault: Fault, conditional: bool) {
             .garbage_collect(&Default::default(), None)
             .await
             .unwrap();
-        assert_eq!(reader.oldest_timestamp().await.unwrap(), next);
+        assert_eq!(reader.oldest_position().await.unwrap(), next);
 
         // A stale writer can now recreate the deleted key. Hold it there
         // until the first writer has compared its upload with these bytes.
@@ -652,14 +660,14 @@ async fn published_upload_does_not_depend_on_recovering_the_next_orphan() {
             .await
             .unwrap();
         second.close().await.unwrap();
-        s3wal::upload_fragment(
-            &s3wal::Storage::new(store.clone()),
+        s3wal::low_level::upload_fragment(
+            &s3wal::low_level::Storage::new(store.clone()),
             "test",
-            s3wal::FragmentSeqNo::from_u64(2),
+            s3wal::low_level::FragmentSeqNo::from_u64(2),
             LogPosition::from_offset(2),
             vec![vec![2]],
             None,
-            s3wal::now_micros(),
+            s3wal::testing::now_micros(),
         )
         .await
         .unwrap();
@@ -682,7 +690,7 @@ async fn published_upload_does_not_depend_on_recovering_the_next_orphan() {
 
     let witnessed = first.manifest_and_witness().await.unwrap();
     assert_eq!(
-        witnessed.manifest.next_write_timestamp(),
+        witnessed.manifest.next_position(),
         LogPosition::from_offset(2)
     );
 
@@ -721,8 +729,11 @@ async fn another_fragment_at_the_same_position_is_not_proof_of_publication() {
         store.stored.notified().await;
         // Simulate a store violating immutability. Keep the same offset,
         // sequence and encoded size, but publish different contents.
-        let key = s3wal::prefixed_fragment_path("test", s3wal::FragmentSeqNo::BEGIN);
-        s3wal::Storage::new(store.clone())
+        let key = s3wal::low_level::prefixed_fragment_path(
+            "test",
+            s3wal::low_level::FragmentSeqNo::BEGIN,
+        );
+        s3wal::low_level::Storage::new(store.clone())
             .delete(&key)
             .await
             .unwrap();
@@ -754,14 +765,17 @@ async fn delayed_upload_must_match_the_fragment_in_a_snapshot() {
             fault: Fault::DelayFragmentAck,
             ..Default::default()
         });
-        let storage = Arc::new(s3wal::Storage::new(store.clone()));
+        let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
         let first = open(&storage, "first").await;
         let append = first.append_with_options_outcome(vec![1], None);
         let race = async {
             store.stored.notified().await;
             if replace {
                 // Simulate loss of the first upload before the peer opens.
-                let key = s3wal::prefixed_fragment_path(PREFIX, s3wal::FragmentSeqNo::BEGIN);
+                let key = s3wal::low_level::prefixed_fragment_path(
+                    PREFIX,
+                    s3wal::low_level::FragmentSeqNo::BEGIN,
+                );
                 storage.delete(&key).await.unwrap();
             }
             let peer = open(&storage, "peer").await;
@@ -791,7 +805,7 @@ async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
         fault: Fault::DeleteUnavailable,
         ..Default::default()
     });
-    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
     let stale = open_or_initialize(store.clone(), "test", "stale")
         .await
         .unwrap();
@@ -839,10 +853,10 @@ async fn failed_retired_delete_preserves_outcome_and_next_recoverable_slot() {
     ));
     // The log is empty. The next valid fragment is #2, even though its
     // first record is #4. A sweep must leave this unpublished PUT alone.
-    s3wal::upload_fragment(
+    s3wal::low_level::upload_fragment(
         &storage,
         "test",
-        s3wal::FragmentSeqNo::from_u64(2),
+        s3wal::low_level::FragmentSeqNo::from_u64(2),
         next,
         vec![vec![4]],
         None,
@@ -867,10 +881,12 @@ async fn receipt_retirement_bounds_active_updates_and_leaves_the_writer_availabl
         ..Default::default()
     });
     let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
-    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let seed = crate::handles::open(store.inner.clone(), "test")
+        .await
+        .unwrap();
     let positions = seed.append_keyed(records.clone()).await.unwrap();
     seed.close().await.unwrap();
-    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    let writer = crate::handles::open(store.clone(), "test").await.unwrap();
     let two = NonZeroUsize::new(2).unwrap();
     let options = s3wal::ReceiptCompactionOptions::default().with_page_concurrency(two);
     {
@@ -882,7 +898,7 @@ async fn receipt_retirement_bounds_active_updates_and_leaves_the_writer_availabl
             _ = store.stored.notified() => {}
         }
         assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
-        let reader = s3wal::open_reader(store.inner.clone(), "test")
+        let reader = crate::handles::open_reader(store.inner.clone(), "test")
             .await
             .unwrap();
         assert!(reader
@@ -897,14 +913,16 @@ async fn receipt_retirement_bounds_active_updates_and_leaves_the_writer_availabl
     // Dropping the compaction releases its admission before the flush.
     writer.flush().await.unwrap();
     writer.close().await.unwrap();
-    let storage = s3wal::Storage::new(store.inner.clone());
+    let storage = s3wal::low_level::Storage::new(store.inner.clone());
     assert_eq!(
-        s3wal::compact_receipts_with_options(&storage, "test", options)
+        s3wal::low_level::compact_receipts_with_options(&storage, "test", options)
             .await
             .unwrap(),
         5
     );
-    let reopened = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let reopened = crate::handles::open(store.inner.clone(), "test")
+        .await
+        .unwrap();
     assert_eq!(reopened.append_keyed(records).await.unwrap(), positions);
 }
 
@@ -916,19 +934,21 @@ async fn receipt_retirement_resumes_after_partial_failure() {
         ..Default::default()
     });
     let records: Vec<_> = (0..5).map(|i| (format!("key-{i}"), vec![i])).collect();
-    let seed = s3wal::open(store.inner.clone(), "test").await.unwrap();
+    let seed = crate::handles::open(store.inner.clone(), "test")
+        .await
+        .unwrap();
     let positions = seed.append_keyed(records.clone()).await.unwrap();
     seed.close().await.unwrap();
-    let storage = s3wal::Storage::new(store.clone());
+    let storage = s3wal::low_level::Storage::new(store.clone());
     let options =
         s3wal::ReceiptCompactionOptions::default().with_page_concurrency(NonZeroUsize::MIN);
     assert!(matches!(
-        s3wal::compact_receipts_with_options(&storage, "test", options).await,
+        s3wal::low_level::compact_receipts_with_options(&storage, "test", options).await,
         Err(s3wal::Error::StorageError(_))
     ));
     assert_eq!(store.page_writes.load(Ordering::SeqCst), 2);
     assert_eq!(crate::receipts::live_receipts(&storage, "test").await, 4);
-    let writer = s3wal::open(store.clone(), "test").await.unwrap();
+    let writer = crate::handles::open(store.clone(), "test").await.unwrap();
     assert_eq!(
         writer.append_keyed(records.clone()).await.unwrap(),
         positions
@@ -951,7 +971,7 @@ async fn sweep_falls_back_when_delimiter_listing_is_unsupported() {
         fault: Fault::FlatListingOnly,
         ..Default::default()
     });
-    super::gc_recovery::check_sparse_sweep(s3wal::Storage::new(store)).await;
+    super::gc_recovery::check_sparse_sweep(s3wal::low_level::Storage::new(store)).await;
 }
 
 #[tokio::test]
@@ -960,9 +980,9 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
         fault: Fault::SecondDeleteUnavailable,
         ..Default::default()
     });
-    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
     let writer = super::gc_recovery::seed(&storage, 1_002).await;
-    let gc = s3wal::GarbageCollectionOptions::default();
+    let gc = s3wal::low_level::GarbageCollectionOptions::default();
     let prepared = writer
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await
@@ -993,7 +1013,7 @@ async fn sweep_resumes_after_a_full_thousand_key_batch() {
     let reader = writer.reader(Default::default()).await.unwrap();
     reader.scrub(Limits::UNLIMITED).await.unwrap();
     assert_eq!(
-        reader.oldest_timestamp().await.unwrap(),
+        reader.oldest_position().await.unwrap(),
         LogPosition::from_offset(1_002)
     );
 }
@@ -1009,15 +1029,15 @@ async fn recovery_survives_a_failed_probe_then_a_lost_manifest_ack() {
         .unwrap();
     log.close().await.unwrap();
     let first = LogPosition::from_offset(1);
-    let storage = s3wal::Storage::new(store.clone());
-    s3wal::upload_fragment(
+    let storage = s3wal::low_level::Storage::new(store.clone());
+    s3wal::low_level::upload_fragment(
         &storage,
         "test",
-        s3wal::FragmentSeqNo::from_u64(1),
+        s3wal::low_level::FragmentSeqNo::from_u64(1),
         first,
         vec![vec![1], vec![2]],
         None,
-        s3wal::now_micros(),
+        s3wal::testing::now_micros(),
     )
     .await
     .unwrap();
@@ -1061,9 +1081,9 @@ async fn cancelling_after_one_delete_batch_preserves_the_plan() {
         fault: Fault::BlockSecondBatch,
         ..Default::default()
     });
-    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
     let writer = seed(&storage, 1_002).await;
-    let gc = s3wal::GarbageCollectionOptions::default();
+    let gc = s3wal::low_level::GarbageCollectionOptions::default();
     // Cancel after one successful batch, while the second is in flight.
     tokio::select! {
         result = writer.garbage_collect(&gc, None) => panic!("unexpected completion: {result:?}"),
@@ -1099,10 +1119,14 @@ async fn multi_writer_resolves_its_own_hidden_fragment_retry() {
         fault: Fault::FragmentConflict,
         ..Default::default()
     });
-    let writer =
-        s3wal::open_with_profile(store.clone(), "test", "writer", s3wal::Profile::MultiWriter)
-            .await
-            .unwrap();
+    let writer = crate::handles::open_with_profile(
+        store.clone(),
+        "test",
+        "writer",
+        s3wal::Profile::MultiWriter,
+    )
+    .await
+    .unwrap();
     let records = || vec![vec![1], vec![2]];
     let first = writer.append_many_once("batch", records()).await.unwrap();
     assert!(store.triggered.load(Ordering::SeqCst));
@@ -1118,16 +1142,16 @@ async fn multi_writer_resolves_its_own_hidden_fragment_retry() {
 
 #[tokio::test]
 async fn destroy_can_resume_after_a_full_batch_of_deletes() {
-    use s3wal::ManifestManagerFactory;
+    use s3wal::low_level::ManifestManagerFactory;
 
     let store = Arc::new(FaultStore {
         fault: Fault::SecondDeleteUnavailable,
         ..Default::default()
     });
-    let storage = Arc::new(s3wal::Storage::new(store.clone()));
-    let log = s3wal::open(store, "resume").await.unwrap();
+    let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
+    let log = crate::handles::open(store, "resume").await.unwrap();
     log.close().await.unwrap();
-    let (_, manifests) = s3wal::create_s3_factories(
+    let (_, manifests) = s3wal::low_level::create_s3_factories(
         Default::default(),
         Default::default(),
         storage.clone(),
@@ -1137,7 +1161,10 @@ async fn destroy_can_resume_after_a_full_batch_of_deletes() {
         Arc::new(()),
     );
     for n in 1..=1_001 {
-        let path = s3wal::prefixed_fragment_path("resume", s3wal::FragmentSeqNo::from_u64(n));
+        let path = s3wal::low_level::prefixed_fragment_path(
+            "resume",
+            s3wal::low_level::FragmentSeqNo::from_u64(n),
+        );
         storage
             .put_bytes(&path, vec![1], Default::default())
             .await
@@ -1145,12 +1172,12 @@ async fn destroy_can_resume_after_a_full_batch_of_deletes() {
     }
     let publisher = manifests.open_publisher().await.unwrap();
     assert!(matches!(
-        s3wal::destroy(&publisher).await,
+        s3wal::low_level::destroy(&publisher).await,
         Err(s3wal::Error::StorageError(_))
     ));
     assert_eq!(storage.list_prefix("resume/log").await.unwrap().len(), 1);
     let reopened = manifests.open_publisher().await.unwrap();
-    s3wal::destroy(&reopened).await.unwrap();
+    s3wal::low_level::destroy(&reopened).await.unwrap();
     assert!(storage.list_prefix("resume").await.unwrap().is_empty());
 }
 

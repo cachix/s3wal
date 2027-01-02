@@ -70,6 +70,8 @@ crash.
    A batch receipt is deletable only after publication of every answer
    in the archive. Readers holding older views can still encounter
    deleted objects.
+6. **V6 retirement.** Every published keyed operation below `first` has
+   a durable answer in a claim page, shared receipt or archive.
 
 ## Publication and recovery
 
@@ -83,7 +85,7 @@ current state.
 | Upload | `F[s]` absent at conditional create | Store the encoded fragment at `s`. Leave `H` unchanged. |
 | Publish or recover | Current manifest ETag, `s = next`, valid fragment starting at `high` | Append the fragment to `H`, increment `next` and set `high = end`. |
 | Roll over metadata | Durable snapshot covering adjacent references | Replace those references with the snapshot pointer in the same manifest update. Preserve their order and ranges. |
-| Retire | Current manifest ETag and a valid plan covering complete leading fragments | Advance `first` and `low` together. Preserve the remaining suffix. |
+| Retire | Current manifest ETag, a valid plan covering complete leading fragments and, on v6, durable answers for all retiring winners | Advance `first` and `low` together. Preserve the remaining suffix. |
 | Reclaim | Published boundaries cover the exact deletion plan | Remove retired objects. Clear the plan only with its matching ETag. |
 
 **Why two writers cannot publish different winners at one slot.** Before
@@ -128,13 +130,72 @@ digest. There are three separate decisions.
 2. **Identify the winner.** If the proposed slot has already been
    published, read the object and then refresh the retention boundary.
    Only a still-retained, verified fragment can supply new evidence.
-   A match authorizes completion. Only a different published winner
-   authorizes moving the claim to a later slot. Both changes require
-   the exact pending row and its page's current ETag.
-3. **Preserve the result.** A writer with publication evidence can
-   finish the receipt even after retirement. A retry lacking that
-   evidence checks for a concurrent receipt change before reporting
-   `IdempotencyExpired`. Expiry leaves the claim unresolved.
+   The writer and GC check the same upload identity, timestamp and
+   payload. A matching upload ID with inconsistent data stops recovery
+   with `InvalidReceipt`. Only a different winner permits a move while
+   the fragment is retained. Both completion and movement require the
+   exact pending row and its page ETag.
+3. **Preserve the result.** On v6, [the collector](../src/writer/once/retirement.rs)
+   checks the outstanding range. If that range intersects the retiring
+   prefix, it reads covered primary claim pages and follows all four
+   child paths of each sealed page. It skips completed rows,
+   pending rows outside the retiring range and members with a verified
+   shared completion. For other pending claims it verifies the published
+   fragment and its upload ID as a retry would. It conditionally completes
+   each winning row and rechecks any competing update. The collector then
+   reserves the boundary and publishes against the reserved manifest
+   ETag. If an append wins the race, the collector can [recheck the plan
+   against the new tail](DESIGN.md#garbage-collection) and reserve again.
+
+**When the collector can skip reads.** If the manifest restricts checks
+to the last fragment, all earlier answers are durable. A collector
+retaining that fragment has no work. A publisher that finished **all**
+its receipts can also skip the scan for that exact store, prefix and
+manifest ETag. Finishing a single member of someone else's batch never
+creates this proof. A later manifest update can remove the completed
+tail from coverage under the same ETag precondition. A stale proof,
+crash or different writer leaves the persisted coverage in force. After
+partial GC, the original tail proof still applies if the tail is the
+only retained fragment. A publication batched with GC changes the tail,
+so the old proof cannot certify the newly added fragment.
+
+The scan caches up to 32 immutable groups and 32 verified slots.
+Slot entries are keyed by sequence number and starting position within
+one base manifest. Each stores the winning upload ID, timestamp, whole
+payload digest and per-record digests. The first claim seen for a slot
+may be a loser. Every later claim must still match the winning identity
+and payload, including the index for a batch member. Eviction causes a
+fresh verification. A conditional update still requires the exact pending
+row even when the evidence came from the cache.
+
+For a wide set of shards GC probes one page before scheduling parallel
+reads. A verified group proves completion for its entire range because
+only the publisher of a winning batch can create that group. GC can stop
+if groups found through one page form an unbroken chain from the first
+outstanding position to the retirement boundary. A gap may hide a
+pending winner on any other page. In that case the scan continues.
+The [gap test](../tests/s3/receipt_gc/groups.rs) crashes a solo writer
+between two completed groups and verifies its position after collection.
+
+**Why the scan covers every winner.** The claim exists before upload.
+Publication adds its shard to the root in the same conditional write.
+An orphan publisher covers all shards. A page must be permanently sealed
+before a child can hold a claim. Thus every winning claim is reachable
+by exact GETs from the base manifest until completion or archival. A
+claim added after its page was read cannot have won a slot already in
+that manifest. Concurrent appends change the manifest ETag. The collector
+can reuse the scan only if the retiring prefix is unchanged.
+
+**Why retirement is sufficient on v6.** A winning claim must have a durable
+answer before its slot leaves the manifest. Compaction preserves answers
+before deleting rows or groups. A retry rereads the claim after observing
+retirement and checks for a shared group followed by its archive if needed.
+A still-pending, unarchived row can only belong to a displaced upload.
+This also covers a delayed initial claim written after retirement. The
+conditional move fails if the row has changed. A crash during GC can
+leave some answers durable and the original fragment live, which is safe
+to retry. On v5 a retired slot gives no such proof, so an unresolved
+claim returns `IdempotencyExpired`.
 
 **Why moving a claim is safe.** The previous slot already has a different
 published winner. No delayed request can displace it in `H`. Two writers
@@ -215,7 +276,7 @@ answer directly under the original ETag.
 The compactor publishes the answers in the archive before deleting
 the group or retiring the claim rows. Concurrent compactors can repeat
 the same answers. A retry that missed completion before reading the
-fragment must check the group again before reporting expiry, even if
+fragment must check the group again before moving or reporting v5 expiry, even if
 the claim page is unchanged. If the group has disappeared, a subsequent
 manifest read observes any archive publication that allowed its removal.
 The [batch receipt tests](../tests/s3/receipt_gc/groups.rs) pause retries
@@ -246,7 +307,7 @@ coordinate its side effects and checkpoint separately.
 Progress requires a responsive store, valid data and a writer that keeps
 trying. Retry budgets can run out. Admission tickets do not guarantee
 fairness. Neither eventual success under sustained contention nor recovery
-of every expired receipt follows from these safety properties.
+of every expired v5 receipt follows from these safety properties.
 
 ## Bounded model
 
@@ -266,14 +327,15 @@ It assumes atomic successful manifest updates and abstracts away failed
 updates, snapshot layout, batch membership, cursor selection, archive
 pages and scheduling. It checks safety only.
 
-Two negative controls remove one check at a time **in the model only**.
+Three negative controls remove one check at a time **in the model only**.
 The [implementation tests](../tests/s3/receipt_gc.rs) exercise the
-corresponding races with both checks enabled.
+corresponding races with these checks enabled.
 
 | Missing check | Counterexample | Implementation test |
 | --- | --- | --- |
+| Completion before retirement | A retry moves an already published key after the collector discarded its evidence. | `unresolved_key_is_never_reissued_after_gc` |
 | Archive after claim | A retry sees a free tail. Compaction archives the completed key and removes its receipt. A delayed claim recreates the receipt and publishes the key again. | `archived_key_cannot_claim_a_free_tail` |
-| Retention after GET | A retry selects a published slot. Collection retires it and a late PUT recreates the path. Trusting that object can move a winning claim or complete a losing one. | `recreated_fragment_with_matching_setsum_cannot_displace_a_key` |
+| Retention after GET | A retry selects a published slot. Collection retires it and a late PUT recreates the path. Trusting that object can complete a losing claim. | `recreated_fragment_with_matching_setsum_cannot_displace_a_key` |
 
 ### Two independent keys
 
@@ -290,17 +352,16 @@ uploads, expressed as a slot and record index. Each key must appear at
 most once. Its pending receipt must still identify its winning upload,
 and completed and archived receipts must point to its exact position.
 
-The model also checks the same half-completed batch with and without a
-publisher that retained proof of publication. After collection, a fresh
-retry cannot resolve the pending member. A publisher with proof and the
-matching ETag can still finish it. The implementation test
-`half_completed_batch_survives_compaction_and_collection` exercises both
-outcomes.
+The model checks a half-completed batch with and without a surviving
+publisher. GC can complete the remaining row while the fragment is live.
+After retirement both members have durable answers. The implementation test
+`half_completed_batch_survives_compaction_and_collection` covers the race.
 
-Three more negative controls change only the batch model.
+Four more negative controls change only the batch model.
 
 | Missing check | Counterexample | Implementation test |
 | --- | --- | --- |
+| Completion of every member | A retry duplicates the unresolved member of a retired pair. | `half_completed_batch_survives_compaction_and_collection` |
 | Individual upload IDs | A member wins alone and is published again after a group move. | `displaced_batch_never_moves_a_member_that_won_alone` |
 | Every member update succeeded | A group publishes with only one matching receipt. The other member retries at a new position. | `partial_move_with_a_free_slot_requires_individual_recovery` |
 | Exact claim and page ETag on completion | A provisional index still names a record with identical bytes, but it belongs to the other key. | `stale_member_index_cannot_complete_an_identical_neighbor` |

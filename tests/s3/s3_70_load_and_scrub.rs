@@ -2,7 +2,7 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
+use s3wal::low_level::{
     create_s3_factories, LogReader, LogReaderOptions, LogWriter, LogWriterOptions, Manifest,
     ManifestManagerFactory, S3ManifestManagerFactory, SnapshotOptions,
 };
@@ -57,5 +57,10 @@ async fn test_70_load_and_scrub() {
     )
     .await
     .unwrap();
-    println!("{:?}", log.scrub(s3wal::Limits::default()).await.unwrap());
+    println!(
+        "{:?}",
+        log.scrub(s3wal::low_level::Limits::default())
+            .await
+            .unwrap()
+    );
 }

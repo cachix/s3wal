@@ -2,10 +2,12 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, now_micros, upload_fragment, Error, FragmentSeqNo, LogPosition,
-    LogReaderOptions, LogWriter, LogWriterOptions, ManifestManagerFactory, ManifestPublisher,
+use s3wal::low_level::{
+    create_s3_factories, upload_fragment, FragmentSeqNo, LogReaderOptions, LogWriter,
+    LogWriterOptions, ManifestManagerFactory, ManifestPublisher,
 };
+use s3wal::testing::now_micros;
+use s3wal::{Error, LogPosition};
 
 #[tokio::test]
 async fn test_07_open_or_initialize_recovers_orphan() {
@@ -49,11 +51,11 @@ async fn test_07_open_or_initialize_recovers_orphan() {
 }
 
 fn refreshing_factory(
-    storage: Arc<s3wal::Storage>,
+    storage: Arc<s3wal::low_level::Storage>,
     prefix: &str,
     writer: &str,
-) -> s3wal::S3ManifestManagerFactory {
-    s3wal::S3ManifestManagerFactory {
+) -> s3wal::low_level::S3ManifestManagerFactory {
+    s3wal::low_level::S3ManifestManagerFactory {
         write: {
             let mut options = LogWriterOptions::default();
             options.test_refresh(true);
@@ -72,10 +74,10 @@ fn refreshing_factory(
 async fn stale_recovery_adopts_both_cursors_and_rechecks_the_new_slot() {
     let store = support::store();
     let prefix = "refresh-race";
-    let writer = s3wal::open_or_initialize(store.clone(), prefix, "winner")
+    let writer = crate::handles::open_or_initialize(store.clone(), prefix, "winner")
         .await
         .unwrap();
-    let storage = Arc::new(s3wal::Storage::new(store));
+    let storage = Arc::new(s3wal::low_level::Storage::new(store));
     let factory = refreshing_factory(storage.clone(), prefix, "recovering");
     let mut stale = factory.open_publisher().await.unwrap();
     let mut also_stale = factory.open_publisher().await.unwrap();
@@ -107,16 +109,15 @@ async fn stale_recovery_adopts_both_cursors_and_rechecks_the_new_slot() {
         Err(Error::LogContentionRetry)
     ));
     let latest = factory.open_publisher().await.unwrap().latest();
-    assert_eq!(
-        latest.manifest.next_write_timestamp(),
-        LogPosition::from_offset(4)
-    );
+    assert_eq!(latest.manifest.next_position(), LogPosition::from_offset(4));
     assert_eq!(latest.manifest.writer, "recovering");
 }
 
-async fn manager_with_orphan(factory: &s3wal::S3ManifestManagerFactory) -> s3wal::ManifestManager {
+async fn manager_with_orphan(
+    factory: &s3wal::low_level::S3ManifestManagerFactory,
+) -> s3wal::low_level::ManifestManager {
     factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let manager = factory.open_publisher().await.unwrap();
@@ -137,9 +138,9 @@ async fn manager_with_orphan(factory: &s3wal::S3ManifestManagerFactory) -> s3wal
 #[tokio::test]
 async fn recovery_keeps_the_conditional_write_after_refresh() {
     // Let a competing recovery win between the refresh and the manifest PUT.
-    struct Race(s3wal::S3ManifestManagerFactory);
+    struct Race(s3wal::low_level::S3ManifestManagerFactory);
     #[async_trait::async_trait]
-    impl s3wal::MarkDirty for Race {
+    impl s3wal::low_level::MarkDirty for Race {
         async fn mark_dirty(&self, _: LogPosition, _: usize) -> Result<(), Error> {
             let mut other = self.0.open_publisher().await?;
             assert!(matches!(
@@ -161,15 +162,12 @@ async fn recovery_keeps_the_conditional_write_after_refresh() {
     ));
     let latest = factory.open_publisher().await.unwrap().latest();
     assert_eq!(latest.manifest.writer, "winner");
-    assert_eq!(
-        latest.manifest.next_write_timestamp(),
-        LogPosition::from_offset(2)
-    );
+    assert_eq!(latest.manifest.next_position(), LogPosition::from_offset(2));
 }
 
 #[tokio::test]
 async fn missing_manifest_during_refresh_prevents_publication() {
-    let storage = Arc::new(s3wal::Storage::in_memory());
+    let storage = Arc::new(s3wal::low_level::Storage::in_memory());
     let prefix = "refresh-missing";
     let factory = refreshing_factory(storage.clone(), prefix, "recovering");
     let mut manager = manager_with_orphan(&factory).await;

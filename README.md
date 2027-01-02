@@ -7,14 +7,13 @@ Multiple writers can append to the same log using S3 conditional writes,
 without a separate coordination service. Each append returns a position
 you can use to replay records after a restart.
 
-**Version 0.1.0 uses [storage format v5](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format).**
-Start each log on a fresh prefix. Earlier experimental formats are
-unsupported. Use the same version for all writers and maintenance jobs.
+**New logs use [storage format v6](https://github.com/cachix/s3wal/blob/main/docs/operations.md#storage-format).**
+Existing v5 logs retain v5 behavior. Start each new log on a fresh prefix. Use the same version for all writers and maintenance jobs.
 
 ## Try it locally
 
 For a local checkout, run `cargo add s3wal --path /path/to/s3wal` in
-your application. Once 0.1.0 is published, use `cargo add s3wal@0.1.0`
+your application. Once 0.2.0 is published, use `cargo add s3wal@0.2.0`
 instead. The example also needs Futures and Tokio.
 
 ```sh
@@ -48,6 +47,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Save `record.checkpoint()` after processing a record. Pass that position to
 `replay_from` to resume, or `tail_from` to keep following new records.
 For new records only, call `log.tail().await?` before the next write.
+
+## Open a log
+
+`s3wal::open(store, prefix)` returns a `Writer` and creates the log if
+needed. For a service that must only write to an existing log, use
+`open_existing`. Both writer modes recover unpublished uploads.
+
+```rust,no_run
+# use std::sync::Arc;
+# async fn run(store: Arc<dyn s3wal::object_store::ObjectStore>) -> Result<(), s3wal::Error> {
+let log = s3wal::builder(store.clone(), "orders")
+    .writer_id("ingest")
+    .profile(s3wal::Profile::Throughput)
+    .open_existing()
+    .await?;
+let position = log.append_once("order-42-paid", b"paid".to_vec()).await?;
+log.close().await?;
+
+let reader = s3wal::open_reader(store, "orders").await?;
+let info = reader.info().await?;
+assert!(position < info.next_position);
+let mut records = reader.replay_from(position);
+# Ok(()) }
+```
+
+Use `open_reader` with read-only credentials or `log.reader()` to share
+an open writer's snapshot cache. Call `reader.info().await?` to read
+`oldest_position`, `next_position` and `storage_format` from one manifest.
+Replay streams own their reader and can outlive either handle.
+`log.close().await?` drains admitted writes before stopping the worker.
+Use `log.shutdown().await?` when sharing the writer through `Arc`.
+
+For custom storage, imports and direct fragment access, see
+`s3wal::low_level`. The [0.2 migration guide](https://github.com/cachix/s3wal/blob/main/CHANGELOG.md#migrating-from-010)
+lists the public API changes.
 
 ## Use S3
 
@@ -164,8 +198,9 @@ Each prefix has its own order and checkpoints.
 If you plan to retry, use `log.append_once("order-42-paid", data).await?`
 on the first attempt.
 s3wal stores a receipt so a retry with the same key and bytes can return
-the original position. Completed receipts survive garbage collection.
-Keep records long enough to [resolve pending retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#when-collection-overtakes-a-retry).
+the original position. On v6 logs, garbage collection completes pending
+receipts for published writes before retiring their records. On v5 logs,
+keep records long enough to [resolve pending retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#when-collection-overtakes-a-retry).
 
 For [batch retries](https://github.com/cachix/s3wal/blob/main/docs/operations.md#batch-retries),
 use `append_many_once` when the whole batch must commit together or
@@ -182,9 +217,12 @@ after an interrupted compaction.
 Replay verifies each fragment and yields records in position order.
 Save `record.checkpoint()` alongside the state changes from that record.
 If you run garbage collection, also keep a cursor for each consumer at
-the first position it still needs. Replay alone does not protect records
+the first position it still needs. Use `log.cursors()` to access the
+registry and `Cursor::at(position)` to create a checkpoint. Replay alone does not protect records
 from collection. The collector uses the lowest cursor and removes only
 whole fragments, updating the manifest before deleting objects.
+After registering cursors, run `log.garbage_collect().await?` to retire
+records that all consumers have processed.
 
 ## Guides
 

@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
-use s3wal::{FragmentSeqNo, Garbage, LogPosition};
+use s3wal::low_level::{FragmentSeqNo, Garbage};
+use s3wal::LogPosition;
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -9,7 +10,7 @@ fn main() {
         std::process::exit(13);
     }
     let manifest_bytes = std::fs::read(&args[0]).unwrap();
-    let manifest = s3wal::Manifest::decode(&manifest_bytes).unwrap();
+    let manifest = s3wal::low_level::Manifest::decode(&manifest_bytes).unwrap();
     let seq_no = u64::from_str(&args[1]).unwrap();
     let offset = u64::from_str(&args[2]).unwrap();
     eprintln!("{manifest:#?}");

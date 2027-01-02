@@ -280,18 +280,18 @@ impl<FC: FragmentConsumer, MC: ManifestConsumer> LogReader<FC, MC> {
         self.manifest_consumer.manifest_bounds_and_witness().await
     }
 
-    pub async fn oldest_timestamp(&self) -> Result<LogPosition, Error> {
+    pub async fn oldest_position(&self) -> Result<LogPosition, Error> {
         let Some((manifest, _)) = self.manifest_consumer.manifest_load().await? else {
             return Err(Error::UninitializedLog);
         };
-        Ok(manifest.oldest_timestamp())
+        Ok(manifest.oldest_position())
     }
 
-    pub async fn next_write_timestamp(&self) -> Result<LogPosition, Error> {
+    pub async fn next_position(&self) -> Result<LogPosition, Error> {
         let Some((manifest, _)) = self.manifest_consumer.manifest_load().await? else {
             return Err(Error::UninitializedLog);
         };
-        Ok(manifest.next_write_timestamp())
+        Ok(manifest.next_position())
     }
 
     /// Scan up to:
@@ -360,13 +360,13 @@ impl<FC: FragmentConsumer, MC: ManifestConsumer> LogReader<FC, MC> {
         // A pointer cannot prove sequence adjacency across different leaves.
         let first = fragments
             .first()
-            .filter(|f| f.start == manifest.oldest_timestamp())
+            .filter(|f| f.start == manifest.oldest_position())
             .map(|_| manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN));
         crate::manifest::check_sequence(&fragments, first)?;
         let covered_until = fragments
             .last()
-            .map_or_else(|| from.max(manifest.oldest_timestamp()), |f| f.limit);
-        *short_read |= covered_until < manifest.next_write_timestamp();
+            .map_or_else(|| from.max(manifest.oldest_position()), |f| f.limit);
+        *short_read |= covered_until < manifest.next_position();
         Ok(fragments)
     }
 
@@ -510,7 +510,7 @@ impl<FC: FragmentConsumer, MC: ManifestConsumer> LogReader<FC, MC> {
             return Err(vec![Error::UninitializedLog]);
         };
         let manifest_scrub_success = manifest.scrub().map_err(|x| vec![x.into()])?;
-        let from = manifest.oldest_timestamp();
+        let from = manifest.oldest_position();
         let mut short_read = false;
         let fragments = self
             .scan_manifest(&manifest, from, limits, &mut short_read, false)
@@ -658,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn reader_throttle_is_local_to_each_manifest_consumer() {
         let store = Arc::new(object_store::memory::InMemory::new());
-        let writer = crate::open(store, "log").await.unwrap();
+        let writer = crate::open(store, "log").await.unwrap().into_low_level();
         let options: LogReaderOptions =
             serde_json::from_str(r#"{"throttle":{"throughput":500,"headroom":25}}"#).unwrap();
         let custom = writer.reader(options.clone()).await.unwrap();
@@ -948,8 +948,8 @@ mod tests {
         let partial_calls = Arc::new(AtomicUsize::new(0));
         let expected = ManifestBoundsAndWitness {
             bounds: ManifestBounds {
-                oldest_timestamp: LogPosition::from_offset(5),
-                next_write_timestamp: LogPosition::from_offset(42),
+                oldest_position: LogPosition::from_offset(5),
+                next_position: LogPosition::from_offset(42),
             },
             witness: ETag("test-etag".to_string()),
         };
@@ -1151,6 +1151,7 @@ mod tests {
 
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1249,6 +1250,7 @@ mod tests {
         // Boundary case 7: Empty manifest
         let empty_manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1283,6 +1285,7 @@ mod tests {
     fn scan_from_manifest_rejects_non_contiguous_fragments() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1331,6 +1334,7 @@ mod tests {
     fn scan_from_manifest_accepts_overlapping_contiguous_fragments() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -1389,6 +1393,7 @@ mod tests {
     fn obo_in_manifest_code() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),

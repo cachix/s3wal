@@ -1,6 +1,7 @@
 //! Independent keyed producers with a concurrent replay and collection loop.
 mod profile;
-mod soak;
+pub(crate) mod soak;
+#[cfg(test)]
 mod wide;
 
 use std::{
@@ -12,17 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::TryStreamExt;
-use s3wal::{
-    Error, Limits, LogPosition, LogReader, Profile, S3LogWriter, SnapshotOptions, Storage,
+use crate::pressure_api::{
+    oldest_position, Limits, LogReader, S3LogWriter, SnapshotOptions, Storage,
 };
+use futures::TryStreamExt;
+use s3wal::{Error, LogPosition, Profile};
 use tokio::{
     sync::{mpsc, Barrier},
     task::JoinSet,
 };
 
-use crate::gc_recovery::{open_with_profile, PREFIX, SMALL_SNAPSHOTS};
 use crate::requests::Requests;
+use crate::writer_setup::{open_with_profile, PREFIX, SMALL_SNAPSHOTS};
 
 const WRITERS: usize = 4;
 
@@ -166,7 +168,7 @@ async fn audit(
     history: BTreeMap<u64, usize>,
 ) {
     let next = history.len() as u64 + 1;
-    assert_eq!(reader.oldest_timestamp().await.unwrap().offset(), next);
+    assert_eq!(oldest_position(reader).await.unwrap().offset(), next);
     reader.scrub(Limits::UNLIMITED).await.unwrap();
     let remaining = storage.list_prefix(&format!("{PREFIX}/log")).await.unwrap();
     assert!(
@@ -227,6 +229,7 @@ async fn check_replay(reader: &LogReader, history: &BTreeMap<u64, usize>, start:
     }
 }
 
+#[cfg(test)]
 async fn workload(rounds: usize, snapshots: SnapshotOptions, mode: Workload) {
     let mut stats = profile::Profile::new();
     let requests = Requests::default();
@@ -300,7 +303,7 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, mode: Workload) {
         }
         if round + 1 == rounds {
             limit = (rounds * keys_per_round(WRITERS)) as u64 + 1;
-            assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), limit);
+            assert_eq!(reader.next_position().await.unwrap().offset(), limit);
         } else if mode == Workload::Unpaced {
             continue;
         }
@@ -308,7 +311,7 @@ async fn workload(rounds: usize, snapshots: SnapshotOptions, mode: Workload) {
         check_replay(&reader, &history, next, limit).await;
         next = limit;
         gc_retries += collect(&storage, &reader, limit, snapshots, &mut stats).await;
-        let current = reader.oldest_timestamp().await.unwrap().offset();
+        let current = reader.oldest_position().await.unwrap().offset();
         assert!((oldest..=limit).contains(&current));
         advances += usize::from(current > oldest);
         oldest = current;
@@ -380,6 +383,7 @@ async fn continuous_keyed_unpaced() {
     run(SMALL_SNAPSHOTS, Workload::Unpaced).await;
 }
 
+#[cfg(test)]
 async fn run(snapshots: SnapshotOptions, mode: Workload) {
     let rounds = std::env::var("S3WAL_STRESS_ROUNDS").map_or(6, |n| n.parse().unwrap());
     assert!(rounds >= 3);

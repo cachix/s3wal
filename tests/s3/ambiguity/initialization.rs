@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
+use crate::handles::{open, open_reader};
 use futures::TryStreamExt;
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, LogWriter, S3FragmentManagerFactory,
+    S3ManifestManagerFactory, Storage,
+};
 use s3wal::{
-    create_s3_factories,
     object_store::{memory::InMemory, ObjectStore},
-    open, open_reader, Error, FragmentManagerFactory, LogPosition, LogWriter,
-    S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
+    Error, LogPosition,
 };
 
 fn destination(
@@ -52,7 +55,7 @@ async fn rejected_copy_cannot_extend_an_existing_log_on_reopen() {
     let (fragments, manifest) = destination(store.clone());
     let publisher = fragments.make_publisher().await.unwrap();
     let next = LogPosition::from_offset(2);
-    let result = s3wal::copy(&reader, next, &publisher, manifest, None).await;
+    let result = s3wal::low_level::copy(&reader, next, &publisher, manifest, None).await;
     assert!(matches!(result, Err(Error::AlreadyInitialized)));
     let reopened = open(store, "target").await.unwrap();
     assert!(reopened
@@ -166,7 +169,7 @@ async fn copy_checks_both_destinations_before_reserving_or_uploading() {
     let other = Arc::new(InMemory::new());
     for target in [manifest, destination(other.clone()).1] {
         assert!(matches!(
-            s3wal::copy(&reader, start, &publisher, target, None).await,
+            s3wal::low_level::copy(&reader, start, &publisher, target, None).await,
             Err(Error::MismatchedLogTarget)
         ));
     }
@@ -180,4 +183,35 @@ async fn copy_checks_both_destinations_before_reserving_or_uploading() {
     ));
     let log = open(store, "target").await.unwrap();
     assert_eq!(log.append(vec![2]).await.unwrap(), start);
+}
+
+#[tokio::test]
+async fn copying_a_keyed_fragment_starts_a_fresh_key_namespace() {
+    let store = Arc::new(InMemory::new());
+    let source = open(store.clone(), "source").await.unwrap();
+    let start = source.append_once("a", vec![7]).await.unwrap();
+    let reader = open_reader(store.clone(), "source").await.unwrap();
+    let (fragments, manifest) = destination(store.clone());
+    let publisher = fragments.make_publisher().await.unwrap();
+    s3wal::low_level::copy(&reader, start, &publisher, manifest, None)
+        .await
+        .unwrap();
+    let target = open(store.clone(), "target").await.unwrap();
+    let reader = open_reader(store, "target").await.unwrap();
+    reader
+        .scrub(s3wal::low_level::Limits::UNLIMITED)
+        .await
+        .unwrap();
+    reader
+        .update_intrinsic_cursor(start + 1usize, 1, "gc", false)
+        .await
+        .unwrap();
+    target
+        .garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        target.append_once("a", vec![8]).await.unwrap(),
+        start + 1usize
+    );
 }

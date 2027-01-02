@@ -6,7 +6,8 @@ use crate::{
 };
 use futures::{StreamExt, TryStreamExt};
 use object_store::{path::Path, ObjectStore};
-use s3wal::{compact_receipts, Error, LogPosition, Storage};
+use s3wal::low_level::{compact_receipts, Storage};
+use s3wal::{Error, LogPosition};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Instant,
@@ -27,7 +28,7 @@ fn keyed_entries(start: usize, n: usize) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-async fn check_batch(writer: &s3wal::S3LogWriter, start: usize, n: usize) {
+async fn check_batch(writer: &s3wal::low_level::S3LogWriter, start: usize, n: usize) {
     let at = writer.append_keyed(keyed_entries(start, n)).await.unwrap();
     assert_eq!(at.len(), n);
     for (i, p) in at.iter().enumerate() {
@@ -40,7 +41,7 @@ async fn mixed_retry_after_retirement_keeps_new_keys_together() {
     use s3wal::Profile;
     for profile in [Profile::Latency, Profile::MultiWriter] {
         let (disk, counts) = crate::meter::metered(support::store());
-        let writer = s3wal::open_with_profile(disk.clone(), PREFIX, "owner", profile)
+        let writer = crate::handles::open_with_profile(disk.clone(), PREFIX, "owner", profile)
             .await
             .unwrap();
         let old = writer.append_once("old", vec![7]).await.unwrap();
@@ -78,11 +79,11 @@ async fn interleaved_retries_read_each_live_group_once_per_pass() {
     // Separate writers leave all eight groups live on disk, exceeding
     // the reader's four-entry cache. Alternate groups on every record.
     for group in 0..8 {
-        let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        let writer = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
         check_batch(&writer, group * 64, 64).await;
         writer.close().await.unwrap();
     }
-    let reader = s3wal::open(disk, PREFIX).await.unwrap();
+    let reader = crate::handles::open(disk, PREFIX).await.unwrap();
     // Opening a writer probes for an unpublished tail fragment.
     counts.fragment_gets.store(0, Ordering::Relaxed);
     let ids = (0..512).map(|i| (i % 8) * 64 + i / 8).collect::<Vec<u64>>();
@@ -110,7 +111,7 @@ async fn interleaved_retries_read_each_live_group_once_per_pass() {
 #[ignore = "claim page traffic at increasing live receipt counts"]
 async fn claim_page_writes() {
     let (disk, counts) = crate::meter::metered(support::store());
-    let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+    let writer = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
     let report = |phase: &str, start: usize, batches: usize, width: usize| {
         let gets = counts.claim_gets.swap(0, Ordering::Relaxed);
         let puts = counts.claim_puts.swap(0, Ordering::Relaxed);
@@ -137,7 +138,7 @@ async fn claim_page_writes() {
     }
     assert_eq!(writer.compact_receipts().await.unwrap(), next);
     report("retire", next, 1, next);
-    let reader = s3wal::open(disk, PREFIX).await.unwrap();
+    let reader = crate::handles::open(disk, PREFIX).await.unwrap();
     check_batch(&reader, 0, next).await;
     assert_eq!(counts.claim_puts.load(Ordering::Relaxed), 0);
     assert_eq!(counts.claim_gets.load(Ordering::Relaxed), 0);
@@ -174,7 +175,7 @@ async fn compacted_keys_survive_collection_and_mixed_retries() {
     next.garbage_collect(&Default::default(), None)
         .await
         .unwrap();
-    assert_eq!(reader.oldest_timestamp().await.unwrap().offset(), 6);
+    assert_eq!(reader.oldest_position().await.unwrap().offset(), 6);
     let mut mixed = entries.clone();
     mixed.insert(1, ("new", vec![6]));
     let positions = next.append_keyed(mixed).await.unwrap();
@@ -201,7 +202,7 @@ async fn compacted_keys_survive_collection_and_mixed_retries() {
         audit.append_once("new", vec![6]).await.unwrap(),
         positions[1]
     );
-    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), 7);
+    assert_eq!(reader.next_position().await.unwrap().offset(), 7);
 }
 
 #[tokio::test]
@@ -230,17 +231,23 @@ async fn scale_costs() {
         let writes = requests.take();
         eprintln!("ingest records={} requests={writes:?}", (n - prior) * 16);
         prior = n;
-        let reader =
-            s3wal::LogReader::open_classic(Default::default(), store.clone(), PREFIX.into())
-                .await
-                .unwrap();
+        let reader = s3wal::low_level::LogReader::open_classic(
+            Default::default(),
+            store.clone(),
+            PREFIX.into(),
+        )
+        .await
+        .unwrap();
         requests.rtt_ms.store(rtt.into(), Ordering::Relaxed);
         requests.take();
         // A direct scan followed by verified serial GETs is the control.
         let start = Instant::now();
         let mut count = 0;
         for f in reader
-            .scan(LogPosition::from_offset(1), s3wal::Limits::UNLIMITED)
+            .scan(
+                LogPosition::from_offset(1),
+                s3wal::low_level::Limits::UNLIMITED,
+            )
             .await
             .unwrap()
         {
@@ -356,7 +363,7 @@ async fn two_compactors_with_an_active_writer_and_collector() {
         result => result.unwrap(),
     }
     let reader = collector.reader(Default::default()).await.unwrap();
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), at + 1u64);
+    assert_eq!(reader.oldest_position().await.unwrap(), at + 1u64);
     let rows = reader
         .replay_from(at + 1u64)
         .try_collect::<Vec<_>>()
@@ -392,7 +399,7 @@ async fn receipt_page_costs() {
             ..Default::default()
         };
         let disk = support::store_with_connector(requests.clone());
-        let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        let writer = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
         let entry = |i: usize| (format!("order-{i}"), (i as u64).to_be_bytes().to_vec());
         let n = batches * width;
         requests.take();
@@ -417,7 +424,7 @@ async fn receipt_page_costs() {
         let compact = requests.take();
         let after = footprint(disk.as_ref()).await;
         writer.close().await.unwrap();
-        let reader = s3wal::open(disk, PREFIX).await.unwrap();
+        let reader = crate::handles::open(disk, PREFIX).await.unwrap();
         for i in [0, n / 2, n - 1] {
             let (key, data) = entry(i);
             assert_eq!(
@@ -435,8 +442,8 @@ async fn receipt_page_costs() {
 async fn alternating_writer_completion_costs() {
     let (disk, counts) = crate::meter::metered(support::store());
     let writers = [
-        s3wal::open(disk.clone(), PREFIX).await.unwrap(),
-        s3wal::open(disk.clone(), PREFIX).await.unwrap(),
+        crate::handles::open(disk.clone(), PREFIX).await.unwrap(),
+        crate::handles::open(disk.clone(), PREFIX).await.unwrap(),
     ];
     let store = Storage::new(disk.clone());
     counts.claim_gets.store(0, Ordering::Relaxed);
@@ -458,7 +465,7 @@ async fn alternating_writer_completion_costs() {
     let (_, archived) = footprint(disk.as_ref()).await;
     let compact_puts = counts.puts.swap(0, Ordering::Relaxed);
     let compact_bytes = counts.put_bytes.swap(0, Ordering::Relaxed);
-    let audit = s3wal::open(disk, PREFIX).await.unwrap();
+    let audit = crate::handles::open(disk, PREFIX).await.unwrap();
     check_batch(&audit, 0, 1024).await;
     assert_eq!(counts.puts.load(Ordering::Relaxed), 0);
     eprintln!(
@@ -476,8 +483,8 @@ async fn receipt_completion_costs() {
     for seed in [0, 4096] {
         let requests = Requests::default();
         let (disk, counts) = crate::meter::metered(support::store_with_connector(requests.clone()));
-        let writer = s3wal::open(disk.clone(), PREFIX).await.unwrap();
-        let stale = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        let writer = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
+        let stale = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
         let report = |phase: Option<&str>| {
             let [gets, lists, deletes, other] = requests.take();
             let puts = counts.puts.swap(0, Ordering::Relaxed);
@@ -526,9 +533,9 @@ async fn receipt_completion_costs() {
                 .garbage_collect(&Default::default(), None)
                 .await
                 .unwrap();
-            let cold = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+            let cold = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
             let reader = cold.reader(Default::default()).await.unwrap();
-            assert_eq!(reader.oldest_timestamp().await.unwrap(), end);
+            assert_eq!(reader.oldest_position().await.unwrap(), end);
             report(None);
             assert_eq!(cold.append_once("7", vec![23]).await.unwrap().offset(), 8);
             report(Some("cold_key"));
@@ -542,7 +549,7 @@ async fn receipt_completion_costs() {
                 Err(Error::IdempotencyConflict)
             ));
         }
-        let cold = s3wal::open(disk.clone(), PREFIX).await.unwrap();
+        let cold = crate::handles::open(disk.clone(), PREFIX).await.unwrap();
         report(None);
         let start = if seed == 0 { 256 } else { total - 128 };
         check_batch(&cold, start, 128).await;
@@ -554,7 +561,7 @@ async fn receipt_completion_costs() {
         assert_eq!(writer.compact_receipts().await.unwrap(), live);
         report(Some("compact"));
         assert_eq!(crate::receipts::live_receipts(&store, PREFIX).await, 0);
-        let audit = s3wal::open(disk, PREFIX).await.unwrap();
+        let audit = crate::handles::open(disk, PREFIX).await.unwrap();
         report(None);
         check_batch(&audit, 0, total).await;
         assert_eq!(counts.puts.load(Ordering::Relaxed), 0);

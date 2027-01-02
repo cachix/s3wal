@@ -2,11 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStore, CursorStoreOptions, Error,
-    GarbageCollectionOptions, LogPosition, LogReaderOptions, LogWriter, LogWriterOptions,
+use s3wal::low_level::{
+    create_s3_factories, GarbageCollectionOptions, LogReaderOptions, LogWriter, LogWriterOptions,
     SnapshotOptions,
 };
+use s3wal::{Cursor, CursorName, CursorStore, CursorStoreOptions, Error, LogPosition};
 
 #[tokio::test]
 async fn test_90_garbage_collect() {

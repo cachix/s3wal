@@ -1,5 +1,6 @@
 use crate::{gc_recovery::open_with_profile, meter::metered, requests::Requests, support};
-use s3wal::{Limits, LogPosition, Profile, SnapshotOptions, Storage};
+use s3wal::low_level::{Limits, SnapshotOptions, Storage};
+use s3wal::{LogPosition, Profile};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
 const SMALL: SnapshotOptions = SnapshotOptions {
@@ -15,7 +16,7 @@ async fn fresh_batch_manifest_requests() {
     for (width, expected_gets) in [(16, 2), (128, 1)] {
         let requests = Requests::default();
         let (disk, counts) = metered(support::store_with_connector(requests.clone()));
-        let writer = s3wal::open(disk, "fresh").await.unwrap();
+        let writer = crate::handles::open(disk, "fresh").await.unwrap();
         requests.rtt_ms.store(rtt_ms.into(), Relaxed);
         for batch in 0..2 {
             let first = batch * width;
@@ -44,7 +45,8 @@ async fn fresh_batch_manifest_requests() {
 #[tokio::test]
 async fn multi_writer_uses_its_tail_read_before_claiming_archived_keys() {
     let (disk, counts) = metered(support::store());
-    let client = |name| s3wal::open_with_profile(disk.clone(), "retry", name, Profile::MultiWriter);
+    let client =
+        |name| crate::handles::open_with_profile(disk.clone(), "retry", name, Profile::MultiWriter);
     let solo = client("solo").await.unwrap();
     let batch = client("batch").await.unwrap();
     let conflict = client("conflict").await.unwrap();
@@ -67,8 +69,8 @@ async fn multi_writer_uses_its_tail_read_before_claiming_archived_keys() {
 #[tokio::test]
 async fn wide_batch_filters_archived_keys_before_assigning_new_positions() {
     let (disk, counts) = metered(support::store());
-    let writer = s3wal::open(disk.clone(), "mixed").await.unwrap();
-    let stale = s3wal::open(disk.clone(), "mixed").await.unwrap();
+    let writer = crate::handles::open(disk.clone(), "mixed").await.unwrap();
+    let stale = crate::handles::open(disk.clone(), "mixed").await.unwrap();
     let mut entries: Vec<_> = (0..17).map(|i| (i.to_string(), vec![i])).collect();
     let mut positions = writer.append_keyed(entries.clone()).await.unwrap();
     assert_eq!(writer.compact_receipts().await.unwrap(), 17);
@@ -92,8 +94,8 @@ async fn archived_batch_retry_cost_scales_with_claim_pages() {
     use aws_lc_rs::digest::{digest, SHA256};
     for single_page in [false, true] {
         let (disk, counts) = metered(support::store());
-        let stale = s3wal::open(disk.clone(), "retry").await.unwrap();
-        let writer = s3wal::open(disk.clone(), "retry").await.unwrap();
+        let stale = crate::handles::open(disk.clone(), "retry").await.unwrap();
+        let writer = crate::handles::open(disk.clone(), "retry").await.unwrap();
         let entries: Vec<_> = (0..)
             .map(|n| n.to_string())
             .filter(|key| !single_page || digest(&SHA256, key.as_bytes()).as_ref()[0] < 4)
@@ -108,7 +110,7 @@ async fn archived_batch_retry_cost_scales_with_claim_pages() {
             .await
             .unwrap()
             .len();
-        let fresh = s3wal::open(disk, "retry").await.unwrap();
+        let fresh = crate::handles::open(disk, "retry").await.unwrap();
         for (name, client) in [("stale", stale), ("fresh", fresh)] {
             counts.claim_puts.store(0, Relaxed);
             counts.claim_gets.store(0, Relaxed);
@@ -175,7 +177,7 @@ async fn limited_scan_only_reads_the_first_branch() {
 struct Pause(tokio::sync::Semaphore);
 
 #[async_trait::async_trait]
-impl s3wal::MarkDirty for Pause {
+impl s3wal::low_level::MarkDirty for Pause {
     async fn mark_dirty(&self, _: LogPosition, _: usize) -> std::result::Result<(), s3wal::Error> {
         let _permit = self.0.acquire().await.unwrap();
         Ok(())
@@ -184,7 +186,7 @@ impl s3wal::MarkDirty for Pause {
 
 #[tokio::test]
 async fn copy_limits_in_flight_data_and_rolls_over_across_pages() {
-    use s3wal::{create_s3_factories, FragmentManagerFactory, LogWriterOptions};
+    use s3wal::low_level::{create_s3_factories, FragmentManagerFactory, LogWriterOptions};
     for (n, size, in_flight) in [
         (273, 1, 8),
         (3, 2 * 1024 * 1024, 1),
@@ -209,7 +211,8 @@ async fn copy_limits_in_flight_data_and_rolls_over_across_pages() {
         );
         let publisher = ff.make_publisher().await.unwrap();
         counts.fragment_gets.store(0, Relaxed);
-        let copy = s3wal::copy(&reader, LogPosition::from_offset(1), &publisher, mf, None);
+        let copy =
+            s3wal::low_level::copy(&reader, LogPosition::from_offset(1), &publisher, mf, None);
         // The only pending operation should be the blocked dirty hook,
         // even if Tokio's cooperative budget is exhausted by the scan.
         let copy = tokio::task::unconstrained(copy);
@@ -219,10 +222,10 @@ async fn copy_limits_in_flight_data_and_rolls_over_across_pages() {
         pause.0.add_permits(1);
         copy.await.unwrap();
         assert_eq!(counts.fragment_gets.load(Relaxed), n);
-        let dest = s3wal::open_reader(disk, "dest").await.unwrap();
+        let dest = crate::handles::open_reader(disk, "dest").await.unwrap();
         let root = dest.manifest().await.unwrap().unwrap();
         assert!(root.fragments.len() <= SMALL.fragment_rollover_threshold);
-        assert_eq!(root.next_write_timestamp().offset(), n as u64 + 1);
+        assert_eq!(root.next_position().offset(), n as u64 + 1);
         assert_eq!(
             root.setsum,
             reader.manifest().await.unwrap().unwrap().setsum

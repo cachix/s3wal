@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use object_store::client::ReqwestConnector;
-use s3wal::Storage;
+use s3wal::low_level::Storage;
 
 #[path = "client.rs"]
 mod client;

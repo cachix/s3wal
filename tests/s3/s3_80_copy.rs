@@ -2,10 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, FragmentManagerFactory, LogPosition, LogReader, LogReaderOptions,
-    LogWriter, LogWriterOptions, ManifestManagerFactory, SnapshotOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, LogReader, LogReaderOptions, LogWriter,
+    LogWriterOptions, ManifestManagerFactory, SnapshotOptions,
 };
+use s3wal::LogPosition;
 
 #[tokio::test]
 async fn test_80_copy() {
@@ -24,7 +25,7 @@ async fn test_80_copy() {
         Arc::new(()),
     );
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -57,7 +58,10 @@ async fn test_80_copy() {
     )
     .await
     .unwrap();
-    let scrubbed_source = reader.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_source = reader
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     let target_prefix = "test_80_copy_target";
     let (target_fragment_factory, target_manifest_factory) = create_s3_factories(
         LogWriterOptions::default(),
@@ -72,7 +76,7 @@ async fn test_80_copy() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -89,7 +93,10 @@ async fn test_80_copy() {
     )
     .await
     .unwrap();
-    let scrubbed_target = copied.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_target = copied
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     assert_eq!(
         scrubbed_source.calculated_setsum,
         scrubbed_target.calculated_setsum,

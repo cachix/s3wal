@@ -3,10 +3,11 @@ use crate::support;
 use std::sync::Arc;
 use tokio::sync::Barrier;
 
-use s3wal::{
-    create_s3_factories, FragmentManagerFactory, LogPosition, LogReader, LogReaderOptions,
-    LogWriter, LogWriterOptions, ManifestManagerFactory, S3ManifestManagerFactory, ThrottleOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, LogReader, LogReaderOptions, LogWriter,
+    LogWriterOptions, ManifestManagerFactory, S3ManifestManagerFactory, ThrottleOptions,
 };
+use s3wal::LogPosition;
 
 #[tokio::test]
 async fn test_85_copy_race_condition() {
@@ -63,7 +64,7 @@ async fn run_single_attempt(attempt: usize, delay_ms: u64) -> bool {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
 
@@ -76,7 +77,7 @@ async fn run_single_attempt(attempt: usize, delay_ms: u64) -> bool {
     .unwrap();
 
     let manifest_before = reader.manifest().await.unwrap().unwrap();
-    let next_write_before = manifest_before.next_write_timestamp();
+    let next_write_before = manifest_before.next_position();
     let next_seq_no_before = manifest_before.next_fragment_seq_no();
 
     let barrier_start = Arc::new(Barrier::new(2));
@@ -133,7 +134,7 @@ async fn run_single_attempt(attempt: usize, delay_ms: u64) -> bool {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -159,13 +160,13 @@ async fn run_single_attempt(attempt: usize, delay_ms: u64) -> bool {
     // - Copied log has 0 fragments (scan() saw empty log)
     // - BUT copied log has updated next_write/next_seq_no (second manifest load saw writer's changes)
     let race_detected = copied_manifest.fragments.is_empty()
-        && (copied_manifest.next_write_timestamp() != next_write_before
+        && (copied_manifest.next_position() != next_write_before
             || copied_manifest.next_fragment_seq_no() != next_seq_no_before);
 
     if race_detected {
         println!("  Race detected: fragments={}, next_write={:?} (expected {:?}), next_seq_no={:?} (expected {:?})",
             copied_manifest.fragments.len(),
-            copied_manifest.next_write_timestamp(),
+            copied_manifest.next_position(),
             next_write_before,
             copied_manifest.next_fragment_seq_no(),
             next_seq_no_before);

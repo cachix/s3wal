@@ -2,11 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStore, CursorStoreOptions, Error,
-    GarbageCollectionOptions, LogPosition, LogReaderOptions, LogWriter, LogWriterOptions,
+use s3wal::low_level::{
+    create_s3_factories, GarbageCollectionOptions, LogReaderOptions, LogWriter, LogWriterOptions,
     SnapshotOptions,
 };
+use s3wal::{Cursor, CursorName, CursorStore, CursorStoreOptions, Error, LogPosition};
 
 /// GC fails with NoSuchCursor when no cursors exist, but succeeds when only the intrinsic cursor
 /// (compaction cursor) is present.
@@ -151,7 +151,7 @@ async fn test_91_gc_cutoff_prefers_lower_intrinsic_cursor() {
 
     // After GC, verify the log is still readable from offset 50.
     let reader = log.reader(LogReaderOptions::default()).await.unwrap();
-    let oldest = reader.oldest_timestamp().await.unwrap();
+    let oldest = reader.oldest_position().await.unwrap();
     assert!(
         oldest.offset() <= 50,
         "oldest timestamp ({}) should be at or below the intrinsic cursor (50)",
@@ -228,7 +228,7 @@ async fn test_91_log_reader_update_intrinsic_cursor() {
 async fn intrinsic_cursor_at_zero_protects_the_first_bootstrapped_record() -> Result<(), Error> {
     use futures::TryStreamExt;
     let store = support::store();
-    let storage = Arc::new(s3wal::Storage::new(store.clone()));
+    let storage = Arc::new(s3wal::low_level::Storage::new(store.clone()));
     let (fragments, manifests) = create_s3_factories(
         Default::default(),
         Default::default(),
@@ -249,7 +249,7 @@ async fn intrinsic_cursor_at_zero_protects_the_first_bootstrapped_record() -> Re
         None,
     )
     .await?;
-    let log = s3wal::open(store, "zero").await?;
+    let log = crate::handles::open(store, "zero").await?;
     let reader = log.reader(Default::default()).await.unwrap();
     let first = LogPosition::MIN;
     let next = first + 1u64;
@@ -284,6 +284,6 @@ async fn intrinsic_cursor_at_zero_protects_the_first_bootstrapped_record() -> Re
         .await?
         .is_none());
     log.garbage_collect(&Default::default(), None).await?;
-    assert_eq!(reader.oldest_timestamp().await?, next);
+    assert_eq!(reader.oldest_position().await?, next);
     Ok(())
 }

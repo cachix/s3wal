@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use setsum::Setsum;
 
 use crate::mocks::MockManifestPublisher;
-use s3wal::{
-    unprefixed_snapshot_path, Error, Fragment, FragmentIdentifier, FragmentSeqNo, Garbage,
-    LogPosition, Snapshot, SnapshotCache, SnapshotPointer,
+use s3wal::low_level::{
+    unprefixed_snapshot_path, Fragment, FragmentIdentifier, FragmentSeqNo, Garbage, Snapshot,
+    SnapshotCache, SnapshotPointer,
 };
+use s3wal::{Error, LogPosition};
 
 // Mock implementations for testing
 #[derive(Default)]

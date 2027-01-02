@@ -2,7 +2,8 @@
 //! changing the writer count, and retain every call latency through drain.
 use super::{check_replay, clients, entry, PREFIX};
 use crate::requests::{Requests, WriterRequests};
-use s3wal::{Error, LogPosition, Profile, Storage};
+use s3wal::low_level::Storage;
+use s3wal::{Error, LogPosition, Profile};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{atomic::Ordering::Relaxed, Arc, OnceLock};
@@ -55,7 +56,7 @@ async fn run(writers: usize, widths: &[usize]) {
     let clock = Arc::new(OnceLock::new());
     let mut tasks = JoinSet::new();
     for writer in 0..writers {
-        let log = s3wal::open_with_profile(
+        let log = crate::handles::open_with_profile(
             disk(),
             PREFIX,
             &format!("writer-{writer}"),
@@ -149,15 +150,17 @@ async fn run(writers: usize, widths: &[usize]) {
         .unwrap()
         .len();
     assert!(groups <= batches);
-    let reader = s3wal::open_reader(disk(), PREFIX).await.unwrap();
+    let reader = crate::handles::open_reader(disk(), PREFIX).await.unwrap();
     let next = history.len() as u64 + 1;
-    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), next);
+    assert_eq!(reader.next_position().await.unwrap().offset(), next);
     check_replay(&reader, &history, 1, next).await;
     assert_eq!(
-        s3wal::compact_receipts(&store, PREFIX).await.unwrap(),
+        s3wal::low_level::compact_receipts(&store, PREFIX)
+            .await
+            .unwrap(),
         history.len()
     );
-    let audit = s3wal::open(disk(), PREFIX).await.unwrap();
+    let audit = crate::handles::open(disk(), PREFIX).await.unwrap();
     let positions = audit
         .append_keyed(history.into_values().map(entry).collect())
         .await
@@ -167,7 +170,7 @@ async fn run(writers: usize, widths: &[usize]) {
         .iter()
         .enumerate()
         .all(|(i, p)| p.offset() == i as u64 + 1));
-    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), next);
+    assert_eq!(reader.next_position().await.unwrap().offset(), next);
     audit.close().await.unwrap();
 
     let mut latencies: Vec<_> = samples.iter().map(|s| s.end - s.begin).collect();

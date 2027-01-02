@@ -39,7 +39,7 @@ async fn replay_is_inclusive_and_stops_at_the_first_manifest() -> Result<(), Err
             })
         );
     }
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader();
     assert_eq!(
         reader.replay_from(position).try_next().await?.unwrap().data,
         vec![3]
@@ -75,17 +75,17 @@ async fn same_key_across_writers_restarts_and_gc() -> Result<(), Error> {
     assert_eq!(log.append_once(key, vec![1]).await?, first);
     let records = log.replay_from(first).try_collect::<Vec<_>>().await?;
     assert_eq!(records.len(), 4);
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     reader
         .update_intrinsic_cursor(first + 3u64, 10, "test", false)
         .await?;
-    log.garbage_collect(&Default::default(), None).await?;
+    log.garbage_collect().await?;
     assert!(matches!(
         log.replay_from(first).try_next().await,
         Err(Error::GarbageCollected)
     ));
     assert_eq!(log.append_once(key, vec![1]).await?, first);
-    assert_eq!(reader.next_write_timestamp().await?, first + 4u64);
+    assert_eq!(reader.next_position().await?, first + 4u64);
     let other = open(store, "other").await?;
     assert_eq!(other.append_once(key, vec![2]).await?, first);
     Ok(())
@@ -93,7 +93,7 @@ async fn same_key_across_writers_restarts_and_gc() -> Result<(), Error> {
 
 #[tokio::test]
 async fn replay_across_snapshots_and_large_batches() -> Result<(), Error> {
-    use s3wal::{create_s3_factories, LogWriter, LogWriterOptions, SnapshotOptions};
+    use s3wal::low_level::{create_s3_factories, LogWriter, LogWriterOptions, SnapshotOptions};
     use std::sync::Arc;
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
         snapshot_rollover_threshold: 2,
@@ -132,7 +132,7 @@ async fn replay_across_snapshots_and_large_batches() -> Result<(), Error> {
 
 #[tokio::test]
 async fn damaged_receipt_cannot_authorize_another_append() -> Result<(), Error> {
-    use s3wal::Storage;
+    use s3wal::low_level::Storage;
     let store = support::store();
     let log = open(store.clone(), "orders").await?;
     let first = log.append_once("paid", vec![42]).await?;
@@ -165,8 +165,10 @@ async fn atomic_batch_retries_check_boundaries_and_keep_the_first_position() -> 
     ));
     let batch = vec![b"ab".to_vec(), b"c".to_vec(), vec![]];
     let first = writer.append_many_once("group", batch.clone()).await?;
-    let reader = writer.reader(Default::default()).await.unwrap();
-    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    let reader = writer.reader().into_low_level();
+    let fragments = reader
+        .scan(first, s3wal::low_level::Limits::UNLIMITED)
+        .await?;
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].limit, first + 3u64);
     assert_eq!(writer.append(vec![42]).await?, first + 3u64);
@@ -195,9 +197,9 @@ async fn atomic_batch_retries_check_boundaries_and_keep_the_first_position() -> 
     reader
         .update_intrinsic_cursor(first + 3u64, 42, "reader", false)
         .await?;
-    reopened.garbage_collect(&Default::default(), None).await?;
+    reopened.garbage_collect().await?;
     assert_eq!(reopened.append_many_once("group", batch).await?, first);
-    assert_eq!(reader.next_write_timestamp().await?, first + 5u64);
+    assert_eq!(reader.next_position().await?, first + 5u64);
     Ok(())
 }
 
@@ -224,8 +226,10 @@ async fn individual_keys_share_a_fragment_and_can_be_retried_in_any_order() -> R
         positions,
         (0..20usize).map(|i| first + i).collect::<Vec<_>>()
     );
-    let reader = log.reader(Default::default()).await.unwrap();
-    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    let reader = log.reader().into_low_level();
+    let fragments = reader
+        .scan(first, s3wal::low_level::Limits::UNLIMITED)
+        .await?;
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].limit, first + entries.len());
     log.close().await?;
@@ -253,10 +257,10 @@ async fn individual_keys_share_a_fragment_and_can_be_retried_in_any_order() -> R
     reader
         .update_intrinsic_cursor(first + 20u64, 42, "reader", false)
         .await?;
-    reopened.garbage_collect(&Default::default(), None).await?;
+    reopened.garbage_collect().await?;
     let fresh = open(store, "many").await?;
     assert_eq!(fresh.append_keyed(entries).await?, positions);
-    assert_eq!(reader.next_write_timestamp().await?, first + 21u64);
+    assert_eq!(reader.next_position().await?, first + 21u64);
     Ok(())
 }
 
@@ -279,8 +283,10 @@ async fn mixed_retries_after_reopen_share_one_new_fragment_across_claim_chunks()
         expected.extend([original[i], first + 20usize + i, first + 20usize + i]);
     }
     assert_eq!(reopened.append_keyed(entries.clone()).await?, expected);
-    let reader = reopened.reader(Default::default()).await.unwrap();
-    let fragments = reader.scan(first, s3wal::Limits::UNLIMITED).await?;
+    let reader = reopened.reader().into_low_level();
+    let fragments = reader
+        .scan(first, s3wal::low_level::Limits::UNLIMITED)
+        .await?;
     assert_eq!(fragments.len(), 2);
     assert_eq!(fragments[1].start, first + 20usize);
     assert_eq!(fragments[1].limit, first + 40usize);
@@ -300,10 +306,10 @@ async fn mixed_retries_after_reopen_share_one_new_fragment_across_claim_chunks()
 
 #[tokio::test]
 async fn zero_record_scan_inside_a_batch_is_empty() -> Result<(), Error> {
-    use s3wal::{scan_from_manifest, Limits};
+    use s3wal::low_level::{scan_from_manifest, Limits};
     let log = open(support::store(), "empty-range").await?;
     let start = log.append_many(vec![vec![1], vec![2], vec![3]]).await?;
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     let manifest = reader.manifest().await?.unwrap();
     let limits = Limits {
         max_records: Some(0),
@@ -312,7 +318,7 @@ async fn zero_record_scan_inside_a_batch_is_empty() -> Result<(), Error> {
     let middle = start + 1u64;
     assert!(reader.scan(middle, limits).await?.is_empty());
     assert_eq!(scan_from_manifest(&manifest, middle, limits), Some(vec![]));
-    for (from, expected) in [(middle, true), (manifest.next_write_timestamp(), false)] {
+    for (from, expected) in [(middle, true), (manifest.next_position(), false)] {
         let mut short = false;
         let fragments = reader
             .scan_with_cache(&manifest, from, limits, &mut short)
@@ -325,11 +331,11 @@ async fn zero_record_scan_inside_a_batch_is_empty() -> Result<(), Error> {
 
 #[tokio::test]
 async fn record_limit_reports_omitted_fragments() -> Result<(), Error> {
-    use s3wal::Limits;
+    use s3wal::low_level::Limits;
     let log = open(support::store(), "short-read").await?;
     let start = log.append_many(vec![vec![1], vec![2], vec![3]]).await?;
     log.append_many(vec![vec![4], vec![5]]).await?;
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     let manifest = reader.manifest().await?.unwrap();
     // Ending inside the last fragment still returns it in full.
     for (records, count, expected) in [(3, 1, true), (4, 2, false), (5, 2, false)] {

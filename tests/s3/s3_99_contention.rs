@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use s3wal::{
-    create_s3_factories, Error, LogReaderOptions, LogWriter, LogWriterOptions, Manifest,
+use s3wal::low_level::{
+    create_s3_factories, LogReaderOptions, LogWriter, LogWriterOptions, Manifest,
     ManifestManagerFactory, S3ManifestManagerFactory,
 };
+use s3wal::Error;
 
-type DefaultLogWriter = s3wal::S3LogWriter;
+type DefaultLogWriter = s3wal::low_level::S3LogWriter;
 
 async fn writer_thread(
     writer: Arc<DefaultLogWriter>,

@@ -2,11 +2,12 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentManagerFactory,
-    GarbageCollectionOptions, Limits, LogPosition, LogReader, LogReaderOptions, LogWriter,
-    LogWriterOptions, ManifestManagerFactory, S3ManifestManagerFactory, SnapshotOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, GarbageCollectionOptions, Limits, LogReader,
+    LogReaderOptions, LogWriter, LogWriterOptions, ManifestManagerFactory,
+    S3ManifestManagerFactory, SnapshotOptions,
 };
+use s3wal::{Cursor, CursorName, CursorStoreOptions, LogPosition};
 
 #[tokio::test]
 async fn test_copy_single_fragment() {
@@ -23,7 +24,7 @@ async fn test_copy_single_fragment() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default();
@@ -63,7 +64,7 @@ async fn test_copy_single_fragment() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -101,7 +102,7 @@ async fn test_copy_immediately_after_initialization() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let reader = LogReader::open_classic(
@@ -126,7 +127,7 @@ async fn test_copy_immediately_after_initialization() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -149,8 +150,8 @@ async fn test_copy_immediately_after_initialization() {
         "Newly initialized log should have no fragments"
     );
     assert_eq!(
-        source_manifest.next_write_timestamp(),
-        manifest.next_write_timestamp(),
+        source_manifest.next_position(),
+        manifest.next_position(),
         "Next write timestamp should be preserved"
     );
     assert_eq!(
@@ -231,7 +232,7 @@ async fn test_copy_after_garbage_collection_leaves_empty() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -274,7 +275,7 @@ async fn test_copy_preserves_fragment_boundaries() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -327,7 +328,7 @@ async fn test_copy_preserves_fragment_boundaries() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -348,8 +349,14 @@ async fn test_copy_preserves_fragment_boundaries() {
         manifest_after.fragments.len() >= manifest_before.fragments.len(),
         "Target should have at least as many fragments (may have more if snapshots were expanded)"
     );
-    let scrub_before = reader.scrub(s3wal::Limits::default()).await.unwrap();
-    let scrub_after = copied.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrub_before = reader
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
+    let scrub_after = copied
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     assert_eq!(
         scrub_before.calculated_setsum, scrub_after.calculated_setsum,
         "Data integrity should be preserved despite fragment count differences"
@@ -371,7 +378,7 @@ async fn test_copy_with_partial_offset_splits_correctly() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -418,7 +425,7 @@ async fn test_copy_with_partial_offset_splits_correctly() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         mid_offset,
         &target_fragment_publisher,
@@ -461,7 +468,7 @@ async fn test_copy_multiple_times_creates_independent_copies() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default();
@@ -504,7 +511,7 @@ async fn test_copy_multiple_times_creates_independent_copies() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target1_fragment_publisher,
@@ -527,7 +534,7 @@ async fn test_copy_multiple_times_creates_independent_copies() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target2_fragment_publisher,

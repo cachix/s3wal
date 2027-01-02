@@ -4,13 +4,13 @@
 pub(super) mod archive;
 mod batch;
 pub(super) mod hot;
+pub(crate) mod retirement;
 pub(super) mod turn;
 use hot::Row;
 use turn::Turn;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{digest, Context, SHA256};
@@ -18,11 +18,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::now_micros;
+use crate::fragment::Decoded;
 use crate::interfaces::{ManifestManagerFactory, ManifestPublisher};
 use crate::storage::FragmentConflict;
 use crate::{
     prefixed_fragment_path, unprefixed_fragment_path, Error, FragmentSeqNo, Limits, LogPosition,
-    Manifest, ManifestAndWitness, ManifestManager, S3LogWriter, Setsum,
+    Manifest, ManifestAndWitness, ManifestManager, S3LogWriter,
 };
 
 // Shared by keyed writers and receipt maintenance on this handle. Ordinary
@@ -100,16 +101,17 @@ fn hex(bytes: &[u8]) -> String {
 
 // Keep the original single-record digest. The prefix separates batches
 // from arbitrary single-record data, even if it encodes the same lengths.
-fn payload_hash(records: &[Vec<u8>]) -> Result<String, Error> {
-    if records.is_empty() {
+fn payload_hash<'a>(records: impl ExactSizeIterator<Item = &'a [u8]>) -> Result<String, Error> {
+    let count = records.len();
+    if count == 0 {
         return Err(Error::EmptyBatch);
     }
-    u32::try_from(records.len()).map_err(|_| Error::Overflow("record count".into()))?;
+    u32::try_from(count).map_err(|_| Error::Overflow("record count".into()))?;
     let mut ctx = Context::new(&SHA256);
     for record in records {
         let length =
             u32::try_from(record.len()).map_err(|_| Error::Overflow("record length".into()))?;
-        if records.len() == 1 {
+        if count == 1 {
             return Ok(hash(record));
         }
         ctx.update(&length.to_be_bytes());
@@ -142,16 +144,76 @@ struct Receipt {
     member: Option<Member>,
 }
 
-struct PublishedSlot {
-    bytes: Arc<Vec<u8>>,
-    decoded: crate::fragment::Decoded,
+async fn load_slot(
+    reader: &crate::LogReader,
+    manifest: &Manifest,
+    receipt: &Receipt,
+) -> Result<(Option<Decoded>, ManifestAndWitness), Error> {
+    let slot = receipt.slot;
+    let position = receipt.position;
+    // Publication won the race, possibly via orphan recovery.
+    // Compare the entire object, including its upload identity.
+    let limits = Limits {
+        max_records: Some(1),
+        ..Limits::UNLIMITED
+    };
+    let fragments = reader
+        .scan_with_cache(manifest, position, limits, &mut false)
+        .await?;
+    let fragment = fragments.first().ok_or(Error::InvalidReceipt)?;
+    if fragment.start != position || fragment.seq_no != slot {
+        return Err(Error::InvalidReceipt);
+    }
+    // Collection can delete the object between the scan and GET.
+    // A stale PUT can also recreate the key with different bytes.
+    // Check retention after the GET before interpreting either result.
+    let actual = reader.read_bytes(fragment).await;
+    let current = reader
+        .manifest_and_witness()
+        .await?
+        .ok_or(Error::UninitializedLog)?;
+    if position < current.manifest.oldest_position() {
+        return Ok((None, current));
+    }
+    let actual = actual?;
+    let decoded = crate::fragment::decode(&actual, Some(position), true)?;
+    fragment.verify_contents(decoded.setsum, decoded.records.len(), actual.len() as u64)?;
+    Ok((Some(decoded), current))
 }
 
 impl Receipt {
+    // Only a different upload proves displacement. A matching ID with
+    // contradictory contents must never move the claim to another slot.
+    fn winner(
+        &self,
+        upload_id: [u8; 16],
+        timestamp: u64,
+        matches_records: impl FnOnce() -> bool,
+        member_digest: impl FnOnce(usize) -> Option<String>,
+    ) -> Result<Option<LogPosition>, Error> {
+        let index = if self.upload_id == upload_id {
+            if timestamp != self.timestamp || !matches_records() {
+                return Err(Error::InvalidReceipt);
+            }
+            0
+        } else if let Some(member) = self.member.as_ref().filter(|m| m.upload_id == upload_id) {
+            let index = member.index as usize;
+            if timestamp != self.timestamp || member_digest(index).as_deref() != Some(&self.payload)
+            {
+                return Err(Error::InvalidReceipt);
+            }
+            index
+        } else {
+            return Ok(None);
+        };
+        // Decoding checked the range and the claim's start.
+        Ok(Some(self.position + index))
+    }
+
     fn pending(payload: String, manifest: &Manifest, count: usize) -> Result<Self, Error> {
         let slot = manifest.next_fragment_seq_no().ok_or(Error::LogFull)?;
         slot.successor().ok_or(Error::LogFull)?;
-        let position = manifest.next_write_timestamp();
+        let position = manifest.next_position();
         if position.offset().checked_add(count as u64).is_none() {
             return Err(Error::LogFull);
         }
@@ -195,8 +257,8 @@ impl S3LogWriter {
     /// Each key has its own row in a shared receipt page. Throughput can coalesce
     /// concurrent calls on this writer into one fragment. GC retains
     /// completed receipts. Every profile reads a fresh tail before a new
-    /// claim. If GC overtakes a pending claim, [Error::IdempotencyExpired]
-    /// prevents an unsafe retry. After an I/O or
+    /// claim. On v6 GC completes winning claims before retirement. A v5
+    /// retry may return [Error::IdempotencyExpired]. After an I/O or
     /// contention error retry with the **same key and bytes**.
     pub async fn append_once(&self, key: &str, data: Vec<u8>) -> Result<LogPosition, Error> {
         let _timer = crate::metrics::timer("append_once");
@@ -243,7 +305,7 @@ impl S3LogWriter {
         let storage = &factory.storage;
         let key_hash = hash(key.as_bytes());
 
-        let payload = payload_hash(&records)?;
+        let payload = payload_hash(records.iter().map(Vec::as_slice))?;
         let mut checked = self.receipt_index().await?;
         if let Some(position) = self.archived(&key_hash, &payload).await? {
             return Ok(position);
@@ -369,47 +431,59 @@ impl S3LogWriter {
             let manifest = &view.manifest;
             let slot = receipt.slot;
             let position = receipt.position;
-            if position < manifest.oldest_timestamp() {
-                self.observe_keyed_publication(view);
-                // The receipt was read before the manifest. A peer may have
-                // completed it or moved it to another slot before GC advanced.
-                if !tag.unchanged(storage, &key_hash).await? {
-                    continue;
-                }
-                return self.expired_claim(&key_hash, &payload, &receipt).await;
-            }
-            let (bytes, sum) = crate::fragment::encode_with_id(
-                position,
-                &records,
-                receipt.timestamp,
-                receipt.upload_id,
-            )?;
-            let published = if position < manifest.next_write_timestamp() {
-                let (matched, current) = match self.identify_slot(manifest, &receipt, &bytes).await
-                {
-                    // GC can split a snapshot while leaving this fragment
-                    // live. Only retry a bad snapshot if retention advanced.
-                    Err(Error::CorruptManifest(_))
-                        if self.stream_reader().oldest_timestamp().await?
-                            > manifest.oldest_timestamp() =>
-                    {
+            let mut completed_tail = None;
+            let published = if position < manifest.next_position() {
+                let (matched, current) = if position < manifest.oldest_position() {
+                    // Retirement in v6 proves all winning rows were completed.
+                    // A shared completion can be archived without changing
+                    // this page, so check the group then a fresh archive.
+                    if !tag.unchanged(storage, &key_hash).await? {
                         continue;
                     }
-                    // A peer may have corrected a batch index, moved the
-                    // claim, or committed it while we looked up the slot.
-                    Err(Error::InvalidReceipt | Error::IdempotencyExpired)
-                        if !tag.unchanged(storage, &key_hash).await? =>
-                    {
-                        continue;
+                    if let Some(at) = self.retired_answer(&key_hash, &payload, &receipt).await? {
+                        return Ok(at);
                     }
-                    Err(Error::IdempotencyExpired) => {
-                        return self.expired_claim(&key_hash, &payload, &receipt).await;
+                    if manifest.receipt_coverage == crate::ReceiptCoverage::Legacy {
+                        return Err(Error::IdempotencyExpired);
                     }
-                    result => result?,
+                    if slot >= manifest.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN) {
+                        return Err(Error::InvalidReceipt);
+                    }
+                    (None, view)
+                } else {
+                    match self.identify_slot(manifest, &receipt, &records).await {
+                        // GC can split a snapshot while leaving this fragment
+                        // live. Only retry a bad snapshot if retention advanced.
+                        Err(Error::CorruptManifest(_))
+                            if self.stream_reader().oldest_position().await?
+                                > manifest.oldest_position() =>
+                        {
+                            continue;
+                        }
+                        // A peer may have corrected a batch index, moved the
+                        // claim, or committed it while we looked up the slot.
+                        Err(Error::InvalidReceipt | Error::IdempotencyExpired)
+                            if !tag.unchanged(storage, &key_hash).await? =>
+                        {
+                            continue;
+                        }
+                        Err(Error::IdempotencyExpired)
+                            if manifest.receipt_coverage != crate::ReceiptCoverage::Legacy =>
+                        {
+                            continue
+                        }
+                        Err(Error::IdempotencyExpired) => {
+                            return self
+                                .retired_answer(&key_hash, &payload, &receipt)
+                                .await?
+                                .ok_or(Error::IdempotencyExpired);
+                        }
+                        result => result?,
+                    }
                 };
                 let Some(actual_position) = matched else {
-                    // Only a different, published fragment can fence all late
-                    // PUTs to this slot. CAS moves the claim to the new tail.
+                    // A verified different winner or v6 retirement fences late PUTs.
+                    // CAS requires this exact pending row, including upload IDs.
                     let moved =
                         Receipt::pending(payload.clone(), &current.manifest, records.len())?;
                     if let Some(tag) = self
@@ -438,19 +512,28 @@ impl S3LogWriter {
                 receipt.position = actual_position;
                 current
             } else {
-                if position != manifest.next_write_timestamp()
+                if position != manifest.next_position()
                     || Some(slot) != manifest.next_fragment_seq_no()
                 {
                     return Err(Error::InvalidReceipt);
                 }
                 match self
-                    .publish_once(&mut publisher, &receipt, bytes, sum, records.len(), moves)
+                    .publish_once(
+                        &mut publisher,
+                        &receipt,
+                        &records,
+                        1u64 << hot::shard(&key_hash),
+                        moves,
+                    )
                     .await?
                 {
-                    Publication::Published(view) => view,
-                    Publication::Occupied(view)
-                        if position < view.manifest.next_write_timestamp() =>
-                    {
+                    Publication::Published(view) => {
+                        // Only the publisher can certify the whole fragment.
+                        // Helping one member must never certify the others.
+                        completed_tail = Some(view.witness.clone());
+                        view
+                    }
+                    Publication::Occupied(view) if position < view.manifest.next_position() => {
                         // This slot is already published. Reuse the witness
                         // and our original claim. Both moving and completing
                         // it still require a matching receipt ETag.
@@ -466,6 +549,9 @@ impl S3LogWriter {
             let update = [(key_hash.as_str(), &tag.body.rows[&key_hash], &done)];
             let commit = self.keyed().hot.update(storage, &tag, &update);
             if turn.finish_single(self, commit).await?[0].is_some() {
+                if let Some(witness) = completed_tail {
+                    publisher.record_completed_tail(witness);
+                }
                 self.remember_key(key_hash);
                 return Ok(receipt.position);
             }
@@ -476,22 +562,17 @@ impl S3LogWriter {
     // A group can finish without changing this page while we read the
     // fragment. Check the group before refreshing the archive so that
     // deleting the group during compaction cannot hide both answers.
-    async fn expired_claim(
+    async fn retired_answer(
         &self,
         key: &str,
         payload: &str,
         receipt: &Receipt,
-    ) -> Result<LogPosition, Error> {
-        if receipt.member.as_ref().is_some_and(|m| m.shared) {
-            if let Some(at) = self.group_position(key, payload, receipt).await? {
-                return Ok(at);
-            }
-            self.refresh_generation().await?;
-            if let Some(at) = self.archived(key, payload).await? {
-                return Ok(at);
-            }
+    ) -> Result<Option<LogPosition>, Error> {
+        if let Some(at) = self.group_position(key, payload, receipt).await? {
+            return Ok(Some(at));
         }
-        Err(Error::IdempotencyExpired)
+        self.refresh_generation().await?;
+        self.archived(key, payload).await
     }
 
     fn finish_claim(&self, started: Instant, moves: usize) {
@@ -530,32 +611,15 @@ impl S3LogWriter {
         &self,
         manifest: &Manifest,
         receipt: &Receipt,
-        bytes: &[u8],
+        records: &[Vec<u8>],
     ) -> Result<(Option<LogPosition>, ManifestAndWitness), Error> {
-        let position = receipt.position;
         let (slot, current) = self.read_slot(manifest, receipt).await?;
-        let matched = if slot.bytes.as_slice() == bytes {
-            Some(position)
-        } else if let Some(member) = receipt
-            .member
-            .as_ref()
-            .filter(|m| m.upload_id == slot.decoded.upload_id)
-        {
-            // A batch may have won while an individual retry was in flight.
-            // Verify membership by upload identity, index and payload. Equal
-            // bytes alone cannot identify two operations with different keys.
-            let (at, data) = slot
-                .decoded
-                .records
-                .get(member.index as usize)
-                .ok_or(Error::InvalidReceipt)?;
-            if hash(data) != receipt.payload {
-                return Err(Error::InvalidReceipt);
-            }
-            Some(*at)
-        } else {
-            None
-        };
+        let matched = receipt.winner(
+            slot.upload_id,
+            slot.timestamp,
+            || slot.records.iter().map(|(_, data)| data).eq(records),
+            |i| slot.records.get(i).map(|(_, data)| hash(data)),
+        )?;
         Ok((matched, current))
     }
 
@@ -563,61 +627,36 @@ impl S3LogWriter {
         &self,
         manifest: &Manifest,
         receipt: &Receipt,
-    ) -> Result<(PublishedSlot, ManifestAndWitness), Error> {
-        let slot = receipt.slot;
-        let position = receipt.position;
-        // Publication won the race, possibly via orphan recovery.
-        // Compare the entire object, including its upload identity.
-        let reader = self.stream_reader();
-        let limits = Limits {
-            max_records: Some(1),
-            ..Limits::UNLIMITED
-        };
-        let fragments = reader
-            .scan_with_cache(manifest, position, limits, &mut false)
-            .await?;
-        let fragment = fragments.first().ok_or(Error::InvalidReceipt)?;
-        if fragment.start != position || fragment.seq_no != slot {
-            return Err(Error::InvalidReceipt);
-        }
-        // Collection can delete the object between the scan and GET.
-        // A stale PUT can also recreate the key with different bytes.
-        // Check retention after the GET before interpreting either result.
-        let actual = reader.read_bytes(fragment).await;
-        let current = reader
-            .manifest_and_witness()
-            .await?
-            .ok_or(Error::UninitializedLog)?;
-        if position < current.manifest.oldest_timestamp() {
+    ) -> Result<(Decoded, ManifestAndWitness), Error> {
+        let (slot, current) = load_slot(&self.stream_reader(), manifest, receipt).await?;
+        if let Some(slot) = slot {
+            Ok((slot, current))
+        } else {
             self.observe_keyed_publication(current);
-            return Err(Error::IdempotencyExpired);
+            Err(Error::IdempotencyExpired)
         }
-        let actual = actual?;
-        let decoded = crate::fragment::decode(&actual, Some(position), true)?;
-        fragment.verify_contents(decoded.setsum, decoded.records.len(), actual.len() as u64)?;
-        Ok((
-            PublishedSlot {
-                bytes: actual,
-                decoded,
-            },
-            current,
-        ))
     }
 
     async fn publish_once(
         &self,
         publisher: &mut ManifestManager,
         receipt: &Receipt,
-        bytes: Vec<u8>,
-        sum: Setsum,
-        count: usize,
+        records: &[impl AsRef<[u8]>],
+        shards: u64,
         moves: usize,
     ) -> Result<Publication, Error> {
         let factory = &self.new_manifest_publisher;
         let storage = &factory.storage;
-        crate::metrics::batch("keyed", count);
         let slot = receipt.slot;
         let position = receipt.position;
+        let (bytes, sum) = crate::fragment::encode_with_id(
+            position,
+            records,
+            receipt.timestamp,
+            receipt.upload_id,
+        )?;
+        let count = records.len();
+        crate::metrics::batch("keyed", count);
         let len = bytes.len() as u64;
         let fragment = prefixed_fragment_path(&factory.prefix, slot);
         let started = (self.options.profile == crate::Profile::MultiWriter).then(Instant::now);
@@ -673,14 +712,20 @@ impl S3LogWriter {
             Err(e) => return Err(e),
         }
         super::notify_dirty(factory.mark_dirty.as_ref(), position, count).await?;
+        if let Some(active) = &self.inner.lock().unwrap().writer {
+            publisher.share_tail_with(&active.manifest_manager);
+        }
         match publisher
-            .publish_fragment(
-                &(slot, position),
-                &unprefixed_fragment_path(slot),
-                count as u64,
-                len,
-                sum,
-                Some(position),
+            .publish_descriptor(
+                crate::Fragment {
+                    seq_no: slot,
+                    start: position,
+                    limit: position + count,
+                    path: unprefixed_fragment_path(slot),
+                    num_bytes: len,
+                    setsum: sum,
+                },
+                shards,
             )
             .await
         {

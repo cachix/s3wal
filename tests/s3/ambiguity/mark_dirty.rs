@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use crate::handles::{open, open_reader};
 use futures::TryStreamExt;
-use s3wal::{
-    create_s3_factories, object_store::ObjectStore, open, open_reader, AppendOutcome, Error,
-    FragmentManagerFactory, FragmentSeqNo, FragmentUploader, LogPosition, LogWriter, MarkDirty,
-    RetryAdvice, S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
+use s3wal::low_level::{
+    create_s3_factories, AppendOutcome, FragmentManagerFactory, FragmentSeqNo, FragmentUploader,
+    LogWriter, MarkDirty, S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
 };
+use s3wal::{object_store::ObjectStore, Error, LogPosition, RetryAdvice};
 
 struct Hook(Error);
 
@@ -55,14 +56,14 @@ async fn orphan_hook_cannot_confirm_the_next_append() {
             .await
             .unwrap();
         // Another writer won the first slot and stopped before publication.
-        s3wal::upload_fragment(
+        s3wal::low_level::upload_fragment(
             &Storage::new(store.clone()),
             "target",
             FragmentSeqNo::BEGIN,
             LogPosition::from_offset(1),
             vec![vec![31]],
             None,
-            s3wal::now_micros(),
+            s3wal::testing::now_micros(),
         )
         .await
         .unwrap();
@@ -124,7 +125,7 @@ async fn failed_hook_after_upload_requires_reconciliation() {
             &(FragmentSeqNo::BEGIN, LogPosition::from_offset(1)),
             vec![vec![42]],
             None,
-            s3wal::now_micros(),
+            s3wal::testing::now_micros(),
         )
         .await
         .unwrap_err();
@@ -141,7 +142,10 @@ async fn failed_hook_after_upload_requires_reconciliation() {
         .unwrap();
     let reader = open_reader(store.clone(), "target").await.unwrap();
     let fragments = reader
-        .scan(LogPosition::from_offset(1), s3wal::Limits::UNLIMITED)
+        .scan(
+            LogPosition::from_offset(1),
+            s3wal::low_level::Limits::UNLIMITED,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -159,7 +163,7 @@ async fn failed_upload_hook_leaves_copy_incomplete() {
     let reader = open_reader(store.clone(), "source").await.unwrap();
     let (f, m) = factories(&store, Hook(Error::Backoff));
     let publisher = f.make_publisher().await.unwrap();
-    let result = s3wal::copy(&reader, start, &publisher, m, None).await;
+    let result = s3wal::low_level::copy(&reader, start, &publisher, m, None).await;
     assert!(
         matches!(result, Err(Error::InitializationIncomplete)),
         "{result:?}"

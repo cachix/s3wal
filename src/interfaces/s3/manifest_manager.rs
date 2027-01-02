@@ -10,6 +10,7 @@ use crate::interfaces::s3::read_fragment;
 use crate::interfaces::{ManifestPublisher, ManifestWitness};
 use crate::manifest::{Manifest, ManifestAndWitness, ManifestRefresh, Snapshot, SnapshotPointer};
 use crate::writer::MarkDirty;
+use crate::ReceiptCoverage;
 use crate::{
     unprefixed_fragment_path, CursorStore, CursorStoreOptions, Error, Fragment, FragmentSeqNo,
     GarbageCollectionOptions, LogPosition, LogWriterOptions, SnapshotCache, SnapshotOptions,
@@ -63,13 +64,15 @@ pub(crate) async fn install_snapshot(
 
 ////////////////////////////////////////////// Staging /////////////////////////////////////////////
 
+type Notifier = tokio::sync::oneshot::Sender<Option<Error>>;
+
 #[derive(Debug)]
 struct Staging {
     /// This is the manifest and e-tag most recently witnessed in storage.  It will be gotten at
     /// startup and will be maintained by the background thread.
     stable: ManifestAndWitness,
     /// Fragments that are waiting to be applied.  These are fragments that are in any order.
-    fragments: Vec<(Fragment, tokio::sync::oneshot::Sender<Option<Error>>)>,
+    fragments: Vec<(Fragment, u64, Notifier)>,
     /// The next timestamp to assign.
     next_log_position: LogPosition,
     /// The next fragment sequence number to assign to a not-yet completed fragment upload  .
@@ -78,7 +81,7 @@ struct Staging {
     next_seq_no_to_apply: FragmentSeqNo,
     /// A prefix of the log to be garbage collected.  This is added to the manager from somewhere
     /// else and the manager will apply the garbage to the next manifest that gets written.
-    garbage: Option<(Garbage, tokio::sync::oneshot::Sender<Option<Error>>)>,
+    garbage: Option<(Garbage, Notifier)>,
     // A plan computed here has already traversed the source snapshots.
     planned_gc_digest: Option<String>,
     /// True iff the manifest manager is closing, so we want to prevent late-arriving threads from
@@ -86,9 +89,25 @@ struct Staging {
     tearing_down: bool,
 }
 
+struct Work {
+    base: ManifestAndWitness,
+    next: Manifest,
+    snapshot: Option<Snapshot>,
+    // Only GC without local appends may follow a peer's newer tail.
+    gc_only: Option<Garbage>,
+    notifiers: Vec<Notifier>,
+}
+
 impl Staging {
+    fn idle(&self) -> bool {
+        !self.tearing_down
+            && self.garbage.is_none()
+            && self.fragments.is_empty()
+            && self.next_seq_no_to_assign == self.next_seq_no_to_apply
+    }
+
     fn new(stable: ManifestAndWitness) -> Result<Self, Error> {
-        let next_log_position = stable.manifest.next_write_timestamp();
+        let next_log_position = stable.manifest.next_position();
         let next = stable
             .manifest
             .next_fragment_seq_no()
@@ -105,158 +124,95 @@ impl Staging {
         })
     }
 
-    /// Pull work from the staging area.  This will return the stable manifest and its etag, the
-    /// new manifest and the sequence number at which to write it.  Optionally returns a snapshot
-    /// that the current log could use to trim itself.  Lastly, return a vector of notification
-    /// channels to alert every fragment waiting on this manifest that it's ready.
-    #[allow(clippy::type_complexity)]
-    fn pull_work(
-        &mut self,
-        manager: &ManifestManager,
-    ) -> Option<(
-        Manifest,
-        ETag,
-        Manifest,
-        FragmentSeqNo,
-        Option<Snapshot>,
-        Vec<tokio::sync::oneshot::Sender<Option<Error>>>,
-    )> {
-        // No fragment, no work.
-        if self.fragments.is_empty() {
-            return self.pull_gc_work_only();
-        }
-        // Iterate the fragments that are queued up and apply them to the manifest in order of
-        // sequence_number, making sure to never leave gaps.
-        let mut notifiers = vec![];
-        let mut new_manifest = self.stable.manifest.clone();
-        new_manifest.writer = manager.writer.clone();
-        let mut postpone = vec![];
+    fn pull_work(&mut self, manager: &ManifestManager) -> Option<Work> {
+        let base = &self.stable.manifest;
+        let mut next: Option<Manifest> = None;
+        let mut notifiers = Vec::new();
+        let mut seq = self.next_seq_no_to_apply;
+        // Apply only a contiguous prefix. A gap need not block GC.
         let mut fragments = std::mem::take(&mut self.fragments);
-        let mut next_seq_no_to_apply = self.next_seq_no_to_apply;
-        fragments.sort_by_key(|(fragment, _)| fragment.seq_no);
-        for (fragment, tx) in fragments.into_iter() {
-            if fragment.seq_no == next_seq_no_to_apply {
-                // A wrong offset at the expected slot cannot be fixed by
-                // waiting for an earlier submission.
-                if !new_manifest.can_apply_fragment(&fragment) {
-                    let _ = tx.send(Some(Error::CorruptManifest(format!(
-                        "invalid record range at fragment {}",
-                        fragment.seq_no
-                    ))));
-                    continue;
-                }
-                let Some(next) = next_seq_no_to_apply.successor() else {
-                    tracing::error!(
-                        "fragment sequence number exhausted at {:?}",
-                        next_seq_no_to_apply
-                    );
-                    self.fragments = postpone;
-                    return None;
-                };
-                next_seq_no_to_apply = next;
-                new_manifest.apply_fragment(fragment);
-                notifiers.push(tx);
-            } else {
-                postpone.push((fragment, tx));
+        fragments.sort_by_key(|(fragment, ..)| fragment.seq_no);
+        for (fragment, shards, tx) in fragments {
+            if fragment.seq_no != seq {
+                self.fragments.push((fragment, shards, tx));
+                continue;
             }
+            if !next.as_ref().unwrap_or(base).can_apply_fragment(&fragment) {
+                let _ = tx.send(Some(Error::CorruptManifest(format!(
+                    "invalid record range at fragment {seq}"
+                ))));
+                continue;
+            }
+            let Some(successor) = seq.successor() else {
+                let _ = tx.send(Some(Error::LogFull));
+                continue;
+            };
+            let manifest = next.get_or_insert_with(|| {
+                let mut manifest = base.clone();
+                manifest.receipt_coverage = manager.coverage(base, &self.stable.witness);
+                manifest.writer = manager.writer.clone();
+                manifest
+            });
+            manifest.apply_with_shards(fragment, shards);
+            notifiers.push(tx);
+            seq = successor;
         }
-        // The fragments that didn't make the cut.
-        self.fragments = postpone;
-        // No-one to notify, no work.
-        if notifiers.is_empty() {
-            return self.pull_gc_work_only();
-        }
-        let snapshot = if let Some((garbage, notifier)) = self.garbage.take() {
-            match new_manifest.apply_garbage(garbage) {
-                Ok(Some(manifest)) => {
-                    notifiers.push(notifier);
-                    new_manifest = manifest
+
+        let mut gc_only = None;
+        let snapshot = if let Some((plan, tx)) = self.garbage.take() {
+            match next.as_ref().unwrap_or(base).with_garbage(&plan) {
+                Ok(Some(mut manifest)) => {
+                    // GC alone preserves the last fragment or removes everything.
+                    // Never use the old proof on a tail appended with GC.
+                    if next.is_none() {
+                        manifest.receipt_coverage =
+                            manager.coverage(&manifest, &self.stable.witness);
+                        gc_only = Some(plan);
+                    }
+                    next = Some(manifest);
+                    notifiers.push(tx);
                 }
                 Ok(None) => {
-                    // A replay of an already committed collection is a no-op.
-                    let _ = notifier.send(None);
+                    // The plan was already applied. Publish any queued appends.
+                    let _ = tx.send(None);
                 }
                 Err(err) => {
-                    notifiers.push(notifier);
-                    tracing::error!("could not apply garabage: {err:?}");
-                    for notifier in notifiers {
-                        let _ = notifier.send(Some(err.clone()));
+                    notifiers.push(tx);
+                    for tx in notifiers {
+                        let _ = tx.send(Some(err.clone()));
                     }
                     return None;
                 }
-            };
+            }
             None
         } else {
-            // If the manifest can create a snapshot based upon the options.
-            let snapshot = new_manifest.generate_snapshot(manager.snapshot, &manager.writer);
-            if let Some(s) = snapshot.as_ref() {
-                if let Err(err) = new_manifest.apply_snapshot(s) {
-                    // It failed to apply, so error everyone waiting.  The backoff/retry/reseat
-                    // logic has to accommodate this use case.
-                    tracing::error!("Failed to apply snapshot: {:?}", err);
-                    for notifier in notifiers {
-                        let _ = notifier.send(Some(err.clone()));
+            let manifest = next.as_mut()?;
+            let snapshot = manifest.generate_snapshot(manager.snapshot, &manager.writer);
+            if let Some(s) = &snapshot {
+                if let Err(err) = manifest.apply_snapshot(s) {
+                    for tx in notifiers {
+                        let _ = tx.send(Some(err.clone()));
                     }
                     return None;
                 }
             }
             snapshot
         };
-        self.next_seq_no_to_apply = next_seq_no_to_apply;
-        let e_tag = &self.stable.witness;
-        Some((
-            self.stable.manifest.clone(),
-            e_tag.clone(),
-            new_manifest,
-            next_seq_no_to_apply,
+        let next = next?;
+        self.next_seq_no_to_apply = seq;
+        Some(Work {
+            base: self.stable.clone(),
+            next,
             snapshot,
+            gc_only,
             notifiers,
-        ))
-    }
-
-    /// Pull work from the staging area, focusing solely on garbage collection.
-    #[allow(clippy::type_complexity)]
-    fn pull_gc_work_only(
-        &mut self,
-    ) -> Option<(
-        Manifest,
-        ETag,
-        Manifest,
-        FragmentSeqNo,
-        Option<Snapshot>,
-        Vec<tokio::sync::oneshot::Sender<Option<Error>>>,
-    )> {
-        if let Some((garbage, notifier)) = self.garbage.take() {
-            let new_manifest = match self.stable.manifest.apply_garbage(garbage) {
-                Ok(Some(manifest)) => manifest,
-                Ok(None) => {
-                    let _ = notifier.send(None);
-                    return None;
-                }
-                Err(err) => {
-                    tracing::error!("could not apply garabage: {err:?}");
-                    let _ = notifier.send(Some(err));
-                    return None;
-                }
-            };
-            let e_tag = &self.stable.witness;
-            Some((
-                self.stable.manifest.clone(),
-                e_tag.clone(),
-                new_manifest,
-                self.next_seq_no_to_apply,
-                None,
-                vec![notifier],
-            ))
-        } else {
-            None
-        }
+        })
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        for (_, notify) in std::mem::take(&mut self.fragments).into_iter() {
+        for (_, _, notify) in std::mem::take(&mut self.fragments).into_iter() {
             let _ = notify.send(Some(Error::LogContentionFailure));
         }
     }
@@ -279,6 +235,9 @@ pub struct ManifestManager {
     writer: String,
     /// Staging area for manifests to be written.
     staging: Mutex<Staging>,
+    // Shared only by the active writer and its independent keyed publishers.
+    // The ETag certifies the final fragment, even when earlier ones need GC.
+    completed_tail: Arc<Mutex<Option<ETag>>>,
     /// Only one thread doing work at a time.
     do_work_mutex: tokio::sync::Mutex<()>,
     // Mark dirty.
@@ -309,6 +268,7 @@ impl ManifestManager {
         let do_work_mutex = tokio::sync::Mutex::new(());
         Ok(Self {
             refresh_before_recovery: false,
+            completed_tail: Default::default(),
             throttle,
             snapshot,
             storage,
@@ -326,6 +286,7 @@ impl ManifestManager {
         let staging = Staging::new(view)?;
         Ok(Self {
             refresh_before_recovery: self.refresh_before_recovery,
+            completed_tail: Arc::clone(&self.completed_tail),
             throttle: self.throttle,
             snapshot: self.snapshot,
             storage: Arc::clone(&self.storage),
@@ -391,14 +352,11 @@ impl ManifestManager {
             return;
         };
         let mut staging = self.staging.lock().unwrap();
-        if !staging.tearing_down
-            && staging.garbage.is_none()
-            && staging.fragments.is_empty()
-            && staging.next_seq_no_to_assign == staging.next_seq_no_to_apply
-            && view.manifest.next_write_timestamp() >= staging.next_log_position
-            && view.manifest.oldest_timestamp() >= staging.stable.manifest.oldest_timestamp()
-            && (view.manifest.next_write_timestamp() > staging.next_log_position
-                || view.manifest.oldest_timestamp() > staging.stable.manifest.oldest_timestamp())
+        if staging.idle()
+            && view.manifest.next_position() >= staging.next_log_position
+            && view.manifest.oldest_position() >= staging.stable.manifest.oldest_position()
+            && (view.manifest.next_position() > staging.next_log_position
+                || view.manifest.oldest_position() > staging.stable.manifest.oldest_position())
         {
             if let Ok(updated) = Staging::new(view) {
                 *staging = updated;
@@ -411,7 +369,7 @@ impl ManifestManager {
     async fn refresh_for_gc(&self, cutoff: LogPosition, force: bool) -> Result<(), Error> {
         let witness = {
             let staging = self.staging.lock().unwrap();
-            if !force && cutoff <= staging.stable.manifest.next_write_timestamp() {
+            if !force && cutoff <= staging.stable.manifest.next_position() {
                 return Ok(());
             }
             staging.stable.witness.clone()
@@ -421,18 +379,18 @@ impl ManifestManager {
             .await?
         {
             ManifestRefresh::Changed(latest) => {
-                let required = cutoff.min(latest.manifest.next_write_timestamp());
-                let oldest = latest.manifest.oldest_timestamp();
+                let required = cutoff.min(latest.manifest.next_position());
+                let oldest = latest.manifest.oldest_position();
                 self.observe_publication(*latest);
                 // An in-flight append can prevent adoption. Leave its slot
                 // intact and let the caller retry instead of using a stale tail.
                 let staging = self.staging.lock().unwrap();
-                if staging.stable.manifest.oldest_timestamp() < oldest {
+                if staging.stable.manifest.oldest_position() < oldest {
                     // This epoch is still publishing against a retired base.
                     // Fence it exactly as a failed manifest CAS would.
                     return Err(Error::LogContentionFailure);
                 }
-                if staging.stable.manifest.next_write_timestamp() < required {
+                if staging.stable.manifest.next_position() < required {
                     return Err(Error::Backoff);
                 }
             }
@@ -448,13 +406,35 @@ impl ManifestManager {
         staging.stable.clone()
     }
 
-    fn push_work(&self, fragment: Fragment, tx: tokio::sync::oneshot::Sender<Option<Error>>) {
+    pub(crate) async fn publish_descriptor(
+        &self,
+        fragment: Fragment,
+        shards: u64,
+    ) -> Result<LogPosition, Error> {
+        let log_position = fragment.start;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.push_work(fragment, shards, tx);
+        self.do_work().await;
+        match rx.await {
+            Ok(None) => Ok(log_position),
+            Ok(Some(err)) => Err(err),
+            // NOTE(rescrv):  This is an error on a channel.  We made the oneshot above.  The
+            // background push work call does not fail.  Do work does not fail.  The only way this
+            // can fail is if some other thread picks up our work and encounters a failure that
+            // causes it to enter a backoff-retry condition.
+            //
+            // See [LogWriter::handle_errors_and_contention] for more information.
+            Err(_) => Err(Error::LogContentionFailure),
+        }
+    }
+
+    fn push_work(&self, fragment: Fragment, shards: u64, tx: Notifier) {
         // SAFETY(rescrv):  Mutex poisoning.
         let mut staging = self.staging.lock().unwrap();
         if staging.tearing_down {
             let _ = tx.send(Some(Error::LogContentionFailure));
         } else {
-            staging.fragments.push((fragment, tx));
+            staging.fragments.push((fragment, shards, tx));
         }
     }
 
@@ -468,60 +448,31 @@ impl ManifestManager {
                 let mut staging = self.staging.lock().unwrap();
                 staging.pull_work(self)
             };
-            if let Some((
-                mut base,
-                old_e_tag,
-                mut new_manifest,
-                next_seq_no_to_apply,
-                snapshot,
-                notifiers,
-            )) = work
-            {
-                if let Some(snapshot) = snapshot {
-                    if let Err(err) = self.snapshot_install(&snapshot).await {
-                        for notifier in notifiers.into_iter() {
+            if let Some(mut work) = work {
+                if let Some(snapshot) = &work.snapshot {
+                    if let Err(err) = self.snapshot_install(snapshot).await {
+                        for notifier in work.notifiers {
                             let _ = notifier.send(Some(err.clone()));
                         }
                         continue;
                     }
                 }
-                let mut installed = self.install_work(&base, &old_e_tag, &new_manifest).await;
-                // Compaction can advance just the archive pointer. Rebase
-                // only when the entire remaining manifest is identical.
-                // Any other change requires the normal recovery protocol.
-                if matches!(installed, Err(Error::LogContentionFailure)) {
-                    if let Ok(ManifestRefresh::Changed(view)) =
-                        Self::refresh(&self.throttle, &self.storage, &self.prefix, &old_e_tag).await
-                    {
-                        let generation = &view.manifest.receipt_archive;
-                        if generation.is_some() && generation != &base.receipt_archive {
-                            base.receipt_archive = generation.clone();
-                            if view.manifest == base {
-                                crate::metrics::event("publication_rebase");
-                                new_manifest.receipt_archive = generation.clone();
-                                installed =
-                                    self.install_work(&base, &view.witness, &new_manifest).await;
-                            }
-                        }
-                    }
-                }
-                match installed {
+                match self.publish_work(&mut work).await {
                     Ok(e_tag) => {
                         // SAFETY(rescrv):  Mutex poisoning.
                         {
                             let mut staging = self.staging.lock().unwrap();
-                            staging.next_seq_no_to_apply = next_seq_no_to_apply;
                             staging.stable = ManifestAndWitness {
-                                manifest: new_manifest,
+                                manifest: work.next,
                                 witness: e_tag,
                             };
                         }
-                        for notifier in notifiers.into_iter() {
+                        for notifier in work.notifiers {
                             let _ = notifier.send(None);
                         }
                     }
                     Err(e) => {
-                        for notifier in notifiers.into_iter() {
+                        for notifier in work.notifiers {
                             let _ = notifier.send(Some(e.clone()));
                         }
                     }
@@ -535,18 +486,126 @@ impl ManifestManager {
         }
     }
 
-    async fn install_work(
-        &self,
-        base: &Manifest,
-        witness: &ETag,
-        next: &Manifest,
-    ) -> Result<ETag, Error> {
-        // Only apply_garbage changes the first retained fragment. Reserve
-        // against the exact conditional PUT, including a retry after
-        // compaction and a collection batched with an append.
-        if next.initial_seq_no != base.initial_seq_no {
+    pub(crate) fn share_tail_with(&mut self, writer: &Self) {
+        if self.prefix == writer.prefix && self.storage.same_store(&writer.storage) {
+            self.completed_tail = Arc::clone(&writer.completed_tail);
+        }
+    }
+
+    pub(crate) fn record_completed_tail(&self, witness: ETag) {
+        *self.completed_tail.lock().unwrap() = Some(witness);
+    }
+
+    // A successful completion covers only this exact published tail.
+    // Preserve the stored base unchanged for CAS and archive rebasing.
+    fn coverage(&self, manifest: &Manifest, tag: &ETag) -> ReceiptCoverage {
+        match manifest.receipt_coverage {
+            ReceiptCoverage::Tail(_)
+                if self.completed_tail.lock().unwrap().as_ref() == Some(tag) =>
+            {
+                ReceiptCoverage::Clean
+            }
+            other => other,
+        }
+    }
+
+    // Called with do_work_mutex held, before the registry CAS. Only a
+    // tail extension preserves the entire prefix whose receipts we checked.
+    fn rebase_gc(&self, work: &mut Work, latest: ManifestAndWitness) -> Result<(), Error> {
+        let plan = work.gc_only.as_ref().ok_or(Error::LogContentionFailure)?;
+        let old = &work.base.manifest;
+        let new = &latest.manifest;
+        if new.next_position() <= old.next_position()
+            || new.oldest_position() != old.oldest_position()
+            || new.initial_seq_no != old.initial_seq_no
+            || new.gc_plan_digest != old.gc_plan_digest
+            || new.collected != old.collected
+        {
+            return Err(Error::LogContentionFailure);
+        }
+        // Recheck the plan against the new snapshot layout and retain the
+        // new tail's own coverage, even if the old plan emptied the log.
+        let next = new.with_garbage(plan)?.ok_or(Error::LogContentionFailure)?;
+        let mut staging = self.staging.lock().unwrap();
+        if !staging.idle() {
+            return Err(Error::LogContentionFailure);
+        }
+        *staging = Staging::new(latest.clone())?;
+        work.base = latest;
+        work.next = next;
+        tracing::debug!(name: "gc_rebase", "adopted a newer tail before reserving retention");
+        Ok(())
+    }
+
+    async fn publish_work(&self, work: &mut Work) -> Result<ETag, Error> {
+        let rejected = match self.install_work(work).await {
+            Ok(Some(tag)) => return Ok(tag),
+            Ok(None) => true,
+            Err(Error::LogContentionFailure) => false,
+            Err(err) => return Err(err),
+        };
+        let Ok(ManifestRefresh::Changed(view)) = Self::refresh(
+            &self.throttle,
+            &self.storage,
+            &self.prefix,
+            &work.base.witness,
+        )
+        .await
+        else {
+            return Err(Error::LogContentionFailure);
+        };
+        if rejected
+            && work.gc_only.is_some()
+            && view.manifest.next_position() > work.base.manifest.next_position()
+        {
+            // The retiring prefix was already checked. A new base needs
+            // a new reservation and plan check. Try the PUT only once more.
+            self.rebase_gc(work, *view)?;
+            self.reserve_and_install(work)
+                .await?
+                .ok_or(Error::LogContentionFailure)
+        } else {
+            // Compaction can advance just the archive pointer.
+            let generation = &view.manifest.receipt_archive;
+            if generation.is_none() || generation == &work.base.manifest.receipt_archive {
+                return Err(Error::LogContentionFailure);
+            }
+            work.base.manifest.receipt_archive = generation.clone();
+            if view.manifest != work.base.manifest {
+                return Err(Error::LogContentionFailure);
+            }
+            crate::metrics::event("publication_rebase");
+            work.next.receipt_archive = generation.clone();
+            work.base.witness = view.witness;
+            self.install_work(work)
+                .await?
+                .ok_or(Error::LogContentionFailure)
+        }
+    }
+
+    async fn install_work(&self, work: &mut Work) -> Result<Option<ETag>, Error> {
+        let base = &work.base.manifest;
+        if work.next.initial_seq_no != base.initial_seq_no {
+            crate::writer::complete_before_retirement(
+                &self.storage,
+                &self.prefix,
+                base,
+                work.next.oldest_position(),
+                self.coverage(base, &work.base.witness),
+            )
+            .await?;
+        }
+        self.reserve_and_install(work).await
+    }
+
+    async fn reserve_and_install(&self, work: &mut Work) -> Result<Option<ETag>, Error> {
+        if work.next.initial_seq_no != work.base.manifest.initial_seq_no {
+            let witness = &work.base.witness;
+            let cutoff = work.next.oldest_position();
             self.cursor_store()
-                .reserve(witness, next.oldest_timestamp())
+                .reserve(witness.clone(), cutoff, |latest| {
+                    self.rebase_gc(work, latest)
+                })
                 .await?;
             // A replanner marks the plan before checking our reservation.
             // Check the plan after reserving, including on an archive rebase.
@@ -557,12 +616,12 @@ impl ManifestManager {
                 .map_err(Arc::new)?;
             let stored = crate::gc::StoredGarbage::decode(&bytes)?;
             if stored.resetting.is_some()
-                || next.gc_plan_digest.as_deref() != Some(stored.plan.digest()?.as_str())
+                || work.next.gc_plan_digest.as_deref() != Some(stored.plan.digest()?.as_str())
             {
                 return Err(Error::LogContentionFailure);
             }
         }
-        self.install(Some(witness), next).await
+        self.try_install(Some(&work.base.witness), &work.next).await
     }
 
     fn cursor_store(&self) -> CursorStore {
@@ -652,13 +711,25 @@ impl ManifestManager {
     }
 
     /// Install a manifest to object storage.
-    #[tracing::instrument(skip(self, new))]
     pub async fn install(&self, current: Option<&ETag>, new: &Manifest) -> Result<ETag, Error> {
+        self.try_install(current, new)
+            .await?
+            .ok_or(Error::LogContentionFailure)
+    }
+
+    // None means a definite rejection. A missing ETag or an earlier
+    // transport failure leaves publication ambiguous.
+    #[tracing::instrument(name = "install", skip(self, new))]
+    async fn try_install(
+        &self,
+        current: Option<&ETag>,
+        new: &Manifest,
+    ) -> Result<Option<ETag>, Error> {
         let exp_backoff = crate::ExponentialBackoff::from(self.throttle);
         tracing::info!(
             "installing manifest at {} {:?} {:?}",
             self.prefix,
-            new.next_write_timestamp(),
+            new.next_position(),
             current,
         );
         let path = crate::manifest::manifest_path(&self.prefix);
@@ -672,7 +743,7 @@ impl ManifestManager {
                 .await
             {
                 Ok(Some(e_tag)) => {
-                    return Ok(e_tag);
+                    return Ok(Some(e_tag));
                 }
                 Ok(None) => {
                     // Reload the manifest to obtain a witness for the next update.
@@ -681,8 +752,9 @@ impl ManifestManager {
                 Err(StorageError::AlreadyExists { path: _, source: _ })
                 | Err(StorageError::Precondition { path: _, source: _ }) => {
                     tracing::debug!(name: "manifest_conflict", "conditional manifest write rejected");
-                    // The writer must reconcile the uploaded fragment with the
-                    // winning manifest before confirming an append.
+                    if retry_count == 0 {
+                        return Ok(None);
+                    }
                     return Err(Error::LogContentionFailure);
                 }
                 Err(e) => {
@@ -712,7 +784,7 @@ impl ManifestPublisher for ManifestManager {
                 std::mem::take(&mut staging.garbage),
             )
         };
-        for (_, tx) in fragments {
+        for (_, _, tx) in fragments {
             let _ = tx.send(Some(Error::LogContentionFailure));
         }
         if let Some((_, tx)) = garbage {
@@ -727,26 +799,16 @@ impl ManifestPublisher for ManifestManager {
         // The refresh is only a hint. The conditional PUT still protects
         // against a writer that wins after our read.
         crate::metrics::event("orphan_recovery");
-        let fragment_seq_no = fragment.seq_no;
+
         crate::writer::notify_dirty(
             self.mark_dirty.as_ref(),
             fragment.start,
             (fragment.limit - fragment.start) as usize,
         )
         .await?;
-        let log_position = fragment.start;
         match self
-            .publish_fragment(
-                &(fragment_seq_no, log_position),
-                &fragment.path,
-                fragment
-                    .limit
-                    .offset()
-                    .saturating_sub(fragment.start.offset()),
-                fragment.num_bytes,
-                fragment.setsum,
-                None,
-            )
+            // Orphan bytes do not identify their keys. Cover every shard.
+            .publish_descriptor(fragment, u64::MAX)
             .instrument(tracing::debug_span!("recovery_publish"))
             .await
         {
@@ -815,7 +877,6 @@ impl ManifestPublisher for ManifestManager {
                 return Err(Error::LogContentionRetry);
             }
         }
-        let (tx, rx) = tokio::sync::oneshot::channel();
         let fragment = Fragment {
             path: path.to_string(),
             seq_no: *seq_no,
@@ -829,27 +890,14 @@ impl ManifestPublisher for ManifestManager {
             num_bytes,
             setsum,
         };
-        self.push_work(fragment, tx);
-        self.do_work().await;
-        match rx.await {
-            Ok(None) => Ok(*log_position),
-            Ok(Some(err)) => Err(err),
-            // NOTE(rescrv):  This is an error on a channel.  We made the oneshot above.  The
-            // background push work call does not fail.  Do work does not fail.  The only way this
-            // can fail is if some other thread picks up our work and encounters a failure that
-            // causes it to enter a backoff-retry condition.
-            //
-            // See [LogWriter::handle_errors_and_contention] for more information.
-            Err(_) => Err(Error::LogContentionFailure),
-        }
+        self.publish_descriptor(fragment, 0).await
     }
 
     async fn garbage_applies_cleanly(&self, garbage: &Garbage) -> Result<bool, Error> {
         // A previous collector may have committed the manifest and stopped
         // before deleting the files. Do not clear its pending cleanup.
         let (latest, _) = self.manifest_load().await?.ok_or(Error::UninitializedLog)?;
-        Ok(latest.garbage_applied(garbage)?
-            || matches!(latest.apply_garbage(garbage.clone()), Ok(Some(_))))
+        Ok(latest.garbage_applied(garbage)? || matches!(latest.with_garbage(garbage), Ok(Some(_))))
     }
 
     // Given garbage that has already been written to S3, apply the garbage collection to this
@@ -874,7 +922,7 @@ impl ManifestPublisher for ManifestManager {
         // validation before its deletion list can become authoritative.
         // Committed plans may already have deleted some source snapshots.
         if !current.garbage_applied(&garbage)? && planned.as_ref() != Some(&digest) {
-            current.apply_garbage(garbage.clone())?;
+            current.with_garbage(&garbage)?;
             let expected = if garbage.snapshot_only() {
                 Some(Garbage::bug_patch_construct_garbage_from_manifest(
                     &current,
@@ -891,7 +939,7 @@ impl ManifestPublisher for ManifestManager {
             }
         }
         garbage
-            .ensure_replacements(self, current.oldest_timestamp())
+            .ensure_replacements(self, current.oldest_position())
             .await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // SAFETY(rescrv):  Mutex poisoning.
@@ -942,7 +990,7 @@ impl ManifestPublisher for ManifestManager {
                 // traversal. Retry once, only on proof of newer retention.
                 self.refresh_for_gc(first_to_keep, true).await?;
                 let current = self.latest().manifest;
-                if current.oldest_timestamp() <= stable.oldest_timestamp() {
+                if current.oldest_position() <= stable.oldest_position() {
                     return Err(Error::ScrubError(error));
                 }
                 Garbage::new(&current, &(), self, first_to_keep).await?
@@ -995,7 +1043,7 @@ impl ManifestPublisher for ManifestManager {
 
     async fn load_intrinsic_cursor(&self) -> Result<Option<LogPosition>, Error> {
         let witness = self.cursor_store().load(&INTRINSIC_CURSOR).await?;
-        Ok(witness.map(|w| w.cursor.position))
+        Ok(witness.map(|w| w.cursor().position))
     }
 }
 
@@ -1010,9 +1058,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn collection_batched_with_an_append_keeps_the_new_tails_claims() {
+        let disk = Arc::new(object_store::memory::InMemory::new());
+        let writer = crate::open(disk.clone(), "log")
+            .await
+            .unwrap()
+            .into_low_level();
+        writer.append_once("old", vec![1]).await.unwrap();
+        let (_, factory) = create_s3_factories(
+            Default::default(),
+            Default::default(),
+            Arc::new(Storage::new(disk)),
+            "log".into(),
+            "collector".into(),
+            Arc::new(()),
+            Arc::new(()),
+        );
+        let manager = factory.open_publisher().await.unwrap();
+        manager.record_completed_tail(manager.latest().witness);
+        let (seq_no, start) = manager.assign_timestamp(1).unwrap();
+        let plan = manager
+            .compute_garbage(&Default::default(), start)
+            .await
+            .unwrap()
+            .unwrap();
+        let (append, _) = tokio::sync::oneshot::channel();
+        manager.push_work(
+            Fragment {
+                path: unprefixed_fragment_path(seq_no),
+                seq_no,
+                start,
+                limit: start + 1u64,
+                num_bytes: 1,
+                setsum: Setsum::default(),
+            },
+            8,
+            append,
+        );
+        let (collect, _) = tokio::sync::oneshot::channel();
+        let mut staging = manager.staging.lock().unwrap();
+        staging.garbage = Some((plan, collect));
+        let work = staging.pull_work(&manager).unwrap();
+        assert_eq!(work.notifiers.len(), 2);
+        assert!(work.gc_only.is_none());
+        assert_eq!(work.next.oldest_position(), start);
+        assert_eq!(work.next.receipt_coverage, ReceiptCoverage::Tail(8));
+    }
+
+    #[tokio::test]
     async fn gc_refresh_preserves_an_active_reservation() {
         let disk = Arc::new(object_store::memory::InMemory::new());
-        let peer = crate::open(disk.clone(), "log").await.unwrap();
+        let peer = crate::open(disk.clone(), "log")
+            .await
+            .unwrap()
+            .into_low_level();
         let (_, factory) = create_s3_factories(
             Default::default(),
             Default::default(),
@@ -1073,6 +1172,7 @@ mod tests {
                 limit: LogPosition::from_offset(42),
                 setsum: Setsum::default(),
             },
+            0,
             d1_tx,
         );
         let work = {
@@ -1092,6 +1192,7 @@ mod tests {
                 limit: LogPosition::from_offset(22),
                 setsum: Setsum::default(),
             },
+            0,
             d2_tx,
         );
         let work = {
@@ -1101,7 +1202,7 @@ mod tests {
         };
         // pretend to install the manifest....
         // now finish work
-        for n in work.5 {
+        for n in work.notifiers {
             n.send(None).unwrap();
         }
         assert!(d1_rx.try_recv().is_ok());
@@ -1111,6 +1212,7 @@ mod tests {
         assert_eq!(
             Manifest {
                 gc_plan_digest: None,
+                receipt_coverage: crate::ReceiptCoverage::Clean,
                 receipt_archive: None,
                 writer: "init in test".to_string(),
                 setsum: Setsum::default(),
@@ -1121,11 +1223,12 @@ mod tests {
                 initial_offset: None,
                 initial_seq_no: None,
             },
-            work.0
+            work.base.manifest
         );
         assert_eq!(
             Manifest {
                 gc_plan_digest: None,
+                receipt_coverage: crate::ReceiptCoverage::Clean,
                 receipt_archive: None,
                 writer: "manager in test".to_string(),
                 setsum: Setsum::default(),
@@ -1153,9 +1256,9 @@ mod tests {
                 initial_offset: None,
                 initial_seq_no: None,
             },
-            work.2
+            work.next
         );
-        assert_eq!(None, work.4);
+        assert_eq!(None, work.snapshot);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
+use s3wal::low_level::{
     create_s3_factories, FragmentManagerFactory, LogReaderOptions, LogWriterOptions, Manifest,
     ManifestManagerFactory,
 };

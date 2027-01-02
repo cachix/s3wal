@@ -131,16 +131,33 @@ impl S3LogWriter {
         payload: &str,
         receipt: &Receipt,
     ) -> Result<Option<LogPosition>, Error> {
+        let factory = &self.new_manifest_publisher;
+        self.keyed()
+            .archive
+            .group_position::<4>(&factory.storage, &factory.prefix, key, payload, receipt)
+            .await
+            .map(|found| found.map(|(at, _)| at))
+    }
+}
+
+impl super::Archive {
+    pub(in crate::writer::once) async fn group_position<const CAPACITY: usize>(
+        &self,
+        store: &Storage,
+        prefix: &str,
+        key: &str,
+        payload: &str,
+        receipt: &Receipt,
+    ) -> Result<Option<(LogPosition, LogPosition)>, Error> {
         let Some(member) = receipt.member.as_ref().filter(|m| m.shared) else {
             return Ok(None);
         };
-        let factory = &self.new_manifest_publisher;
-        let path = path(&factory.prefix, &member.upload_id);
+        let path = path(prefix, &member.upload_id);
         let result = cached(
-            &self.keyed().archive.groups,
+            &self.groups,
             &path,
-            4,
-            Group::load(&factory.storage, &path, &member.upload_id),
+            CAPACITY,
+            Group::load(store, &path, &member.upload_id),
         )
         .await;
         if is_missing(&result) {
@@ -158,7 +175,7 @@ impl S3LogWriter {
         if payload != receipt.payload {
             return Err(Error::IdempotencyConflict);
         }
-        Ok(Some(group.start + i))
+        Ok(Some((group.start + i, group.start + group.rows().len())))
     }
 }
 

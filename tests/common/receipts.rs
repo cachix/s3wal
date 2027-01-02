@@ -1,4 +1,4 @@
-use s3wal::Storage;
+use s3wal::low_level::Storage;
 
 // Count logical receipts separately from reusable page objects.
 pub async fn live_receipts(store: &Storage, prefix: &str) -> usize {

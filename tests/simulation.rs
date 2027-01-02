@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use futures::{stream::BoxStream, TryStreamExt};
 use object_store::{memory::InMemory, path::Path, *};
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use s3wal::{open, LogPosition, Record, S3LogWriter};
+use s3wal::open;
+use s3wal::Writer;
+use s3wal::{LogPosition, Record};
 use tokio::sync::Notify;
 
 #[path = "common/receipts.rs"]
@@ -179,16 +181,30 @@ fn pos(offset: usize) -> LogPosition {
     LogPosition::from_offset(offset as u64)
 }
 
-async fn collect(log: &S3LogWriter, from: usize) {
-    log.reader(Default::default())
-        .await
-        .unwrap()
+async fn collect(log: &Writer, from: usize) {
+    log.reader()
+        .into_low_level()
         .update_intrinsic_cursor(pos(from), from as u64, "model", false)
         .await
         .unwrap();
-    log.garbage_collect(&Default::default(), None)
-        .await
-        .unwrap();
+    log.garbage_collect().await.unwrap();
+}
+
+#[tokio::test]
+async fn info_reads_one_fresh_manifest_for_format_and_both_positions() {
+    let store = Arc::new(Network::default());
+    let writer = open(store.clone(), "log").await.unwrap();
+    let reader = s3wal::open_reader(store.clone(), "log").await.unwrap();
+    writer.append(vec![1]).await.unwrap();
+    writer.append(vec![2]).await.unwrap();
+    collect(&writer, 2).await;
+    store.requests.lock().unwrap().clear();
+
+    let info = reader.info().await.unwrap();
+    assert_eq!(info.oldest_position, pos(2));
+    assert_eq!(info.next_position, pos(3));
+    assert_eq!(info.storage_format, s3wal::StorageFormat::V6);
+    assert_eq!(*store.requests.lock().unwrap(), [Request::Get]);
 }
 
 #[tokio::test]
@@ -205,8 +221,8 @@ async fn collection_reads_the_registry_without_listing_cursors() {
         .lock()
         .unwrap()
         .contains(&Request::ListCursors));
-    let reader = log.reader(Default::default()).await.unwrap();
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(3));
+    let reader = log.reader();
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(3));
 }
 
 async fn simulate(seed: u64) {
@@ -307,9 +323,12 @@ async fn simulate(seed: u64) {
         );
         recovered.close().await.unwrap();
         if rng.gen_bool(0.35) {
-            s3wal::compact_receipts(&s3wal::Storage::new(store.clone()), "log")
-                .await
-                .unwrap();
+            s3wal::low_level::compact_receipts(
+                &s3wal::low_level::Storage::new(store.clone()),
+                "log",
+            )
+            .await
+            .unwrap();
         }
     }
 }
@@ -348,10 +367,10 @@ async fn unresolved_key_is_never_reissued_after_gc() {
     let recovered = open(store, "log").await.unwrap();
     recovered.append(vec![2]).await.unwrap();
     collect(&recovered, 2).await;
-    assert!(matches!(
-        recovered.append_once("lost", vec![42]).await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(
+        recovered.append_once("lost", vec![42]).await.unwrap(),
+        pos(1)
+    );
     assert_eq!(
         recovered
             .replay_from(pos(2))
@@ -382,17 +401,14 @@ async fn delayed_create_after_collection_cannot_resurrect_a_slot() {
     peer.append(vec![7]).await.unwrap();
     collect(&peer, 2).await;
     store.resume.notify_one();
-    assert!(matches!(
-        delayed.await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(delayed.await.unwrap(), pos(3));
     let restarted = open(store, "log").await.unwrap();
-    assert!(matches!(
-        restarted.append_once("late", vec![42]).await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(
+        restarted.append_once("late", vec![42]).await.unwrap(),
+        pos(3)
+    );
     restarted.cleanup_retired_fragments().await.unwrap();
-    assert_eq!(restarted.append(vec![8]).await.unwrap(), pos(3));
+    assert_eq!(restarted.append(vec![8]).await.unwrap(), pos(4));
     let records = restarted
         .replay_from(pos(2))
         .try_collect::<Vec<_>>()
@@ -407,6 +423,10 @@ async fn delayed_create_after_collection_cannot_resurrect_a_slot() {
             },
             Record {
                 position: pos(3),
+                data: vec![42]
+            },
+            Record {
+                position: pos(4),
                 data: vec![8]
             }
         ]
@@ -524,7 +544,12 @@ async fn every_profile_refreshes_before_claiming_new_keys_after_gc() {
 
     for profile in [Latency, Throughput, MultiWriter] {
         let store = Arc::new(Network::default());
-        let client = || s3wal::open_with_profile(store.clone(), "log", "peer", profile);
+        let client = || {
+            s3wal::builder(store.clone(), "log")
+                .writer_id("peer")
+                .profile(profile)
+                .open()
+        };
         let single = client().await.unwrap();
         let atomic = client().await.unwrap();
         let batch = client().await.unwrap();
@@ -577,7 +602,7 @@ async fn losing_every_fragment_race_is_still_retryable() {
     let store = Arc::new(Network::default());
     let writer = open(store.clone(), "log").await.unwrap();
     let peer = open(store.disk.clone(), "log").await.unwrap();
-    let mut append = Box::pin(writer.append_with_options_outcome(vec![4], None));
+    let mut append = Box::pin(writer.append(vec![4]));
     for n in 1..=3 {
         *store.cut.lock().unwrap() = Some(Cut {
             write: Write::Fragment,
@@ -592,8 +617,8 @@ async fn losing_every_fragment_race_is_still_retryable() {
         store.resume.notify_one();
     }
     assert_eq!(
-        append.await.unwrap(),
-        s3wal::AppendOutcome::Contended(s3wal::AppendContention::Retryable)
+        append.await.unwrap_err().retry_advice(),
+        s3wal::RetryAdvice::Retry
     );
     assert_eq!(writer.append(vec![4]).await.unwrap(), pos(4));
 }
@@ -797,7 +822,7 @@ async fn overlapping_groups_resolve_partial_claims_after_restart() {
 }
 
 #[tokio::test]
-async fn collection_expires_only_unresolved_members_of_a_shared_fragment() {
+async fn collection_completes_unresolved_members_of_a_shared_fragment() {
     let store = Arc::new(Network::default());
     let writer = open(store.clone(), "log").await.unwrap();
     *store.cut.lock().unwrap() = Some(Cut {
@@ -826,10 +851,10 @@ async fn collection_expires_only_unresolved_members_of_a_shared_fragment() {
         reopened.append_once("resolved", vec![42]).await.unwrap(),
         pos(2)
     );
-    assert!(matches!(
-        reopened.append_once("pending", vec![42]).await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(
+        reopened.append_once("pending", vec![42]).await.unwrap(),
+        pos(1)
+    );
     assert_eq!(reopened.append(vec![4]).await.unwrap(), pos(4));
 }
 
@@ -1011,7 +1036,7 @@ async fn frequent_retries_stay_recent_as_new_keys_arrive() {
 async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
     for after in [false, true] {
         let network = Arc::new(Network::default());
-        let store = s3wal::Storage::new(network.clone());
+        let store = s3wal::low_level::Storage::new(network.clone());
         let log = open(network.clone(), "log").await.unwrap();
         log.append_once("a", vec![1]).await.unwrap();
         log.close().await.unwrap();
@@ -1020,7 +1045,7 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
             after,
             timeout: true,
         });
-        let mut merge = Box::pin(s3wal::compact_receipts(&store, "log"));
+        let mut merge = Box::pin(s3wal::low_level::compact_receipts(&store, "log"));
         tokio::select! {
             result=&mut merge=>panic!("missed manifest write {result:?}"),
             _=network.paused.notified()=>{}
@@ -1032,15 +1057,27 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
         assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
         assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
         audit.close().await.unwrap();
-        assert_eq!(s3wal::compact_receipts(&store, "log").await.unwrap(), 2);
-        assert_eq!(s3wal::compact_receipts(&store, "log").await.unwrap(), 0);
+        assert_eq!(
+            s3wal::low_level::compact_receipts(&store, "log")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s3wal::low_level::compact_receipts(&store, "log")
+                .await
+                .unwrap(),
+            0
+        );
         let audit = open(network.clone(), "log").await.unwrap();
         assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(1));
         assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(2));
         audit.close().await.unwrap();
         // Sweep any ambiguous proposal, then corrupt each live object in
         // turn without depending on the archive's wire format.
-        s3wal::cleanup_receipt_archive(&store, "log").await.unwrap();
+        s3wal::low_level::cleanup_receipt_archive(&store, "log")
+            .await
+            .unwrap();
         let objects = store.list_prefix("log/idempotency/archive").await.unwrap();
         assert_eq!(objects.len(), 2);
         for key in objects {
@@ -1059,15 +1096,7 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
                 log.append_once("a", vec![1]).await,
                 Err(s3wal::Error::InvalidReceipt)
             ));
-            assert_eq!(
-                log.reader(Default::default())
-                    .await
-                    .unwrap()
-                    .next_write_timestamp()
-                    .await
-                    .unwrap(),
-                pos(3)
-            );
+            assert_eq!(log.reader().next_position().await.unwrap(), pos(3));
             network.disk.put(&path, original.into()).await.unwrap();
         }
     }
@@ -1076,7 +1105,7 @@ async fn interrupted_compaction_can_resume_on_both_sides_of_the_manifest_cas() {
 #[tokio::test]
 async fn archive_merges_multiple_pages_and_retains_pending_claims() {
     let network = Arc::new(Network::default());
-    let storage = s3wal::Storage::new(network.clone());
+    let storage = s3wal::low_level::Storage::new(network.clone());
     for (from, to) in [(0, 4100usize), (4100, 4150)] {
         let log = open(network.clone(), "log").await.unwrap();
         let entries = (from..to)
@@ -1097,7 +1126,9 @@ async fn archive_merges_multiple_pages_and_retains_pending_claims() {
         }
         log.close().await.unwrap();
         assert_eq!(
-            s3wal::compact_receipts(&storage, "log").await.unwrap(),
+            s3wal::low_level::compact_receipts(&storage, "log")
+                .await
+                .unwrap(),
             to - from
         );
     }
@@ -1215,7 +1246,7 @@ async fn asymmetric_partition_keeps_one_durable_history() {
 }
 
 #[tokio::test]
-async fn retry_after_many_collection_generations_cannot_reissue_a_key() {
+async fn displaced_claim_moves_once_after_many_collection_generations() {
     let network = Arc::new(Network::default());
     let delayed = open(network.clone(), "log").await.unwrap();
     *network.cut.lock().unwrap() = Some(Cut {
@@ -1239,39 +1270,44 @@ async fn retry_after_many_collection_generations_cannot_reissue_a_key() {
         collect(&peer, i + 1).await;
     }
     network.resume.notify_one();
-    assert!(matches!(
-        pending.await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(pending.await.unwrap(), pos(13));
     peer.cleanup_retired_fragments().await.unwrap();
-    assert_eq!(peer.append(vec![13]).await.unwrap(), pos(13));
+    assert_eq!(peer.append(vec![13]).await.unwrap(), pos(14));
     let audit = open(network, "log").await.unwrap();
-    assert!(matches!(
-        audit.append_once("late", vec![42]).await,
-        Err(s3wal::Error::IdempotencyExpired)
-    ));
+    assert_eq!(audit.append_once("late", vec![42]).await.unwrap(), pos(13));
     assert_eq!(
         audit
             .replay_from(pos(13))
             .try_collect::<Vec<_>>()
             .await
             .unwrap(),
-        [Record {
-            position: pos(13),
-            data: vec![13]
-        }]
+        [
+            Record {
+                position: pos(13),
+                data: vec![42]
+            },
+            Record {
+                position: pos(14),
+                data: vec![13]
+            }
+        ]
     );
 }
 
 #[tokio::test]
 async fn conflicting_batch_detects_archived_keys_before_claiming() {
     let store = Arc::new(InMemory::new());
-    let storage = s3wal::Storage::new(store.clone());
+    let storage = s3wal::low_level::Storage::new(store.clone());
     let stale = open(store.clone(), "log").await.unwrap();
     let writer = open(store.clone(), "log").await.unwrap();
     let keys = vec![("a", vec![1]), ("b", vec![2])];
     let at = writer.append_keyed(keys.clone()).await.unwrap();
-    assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 2);
+    assert_eq!(
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap(),
+        2
+    );
     assert!(matches!(
         stale
             .append_keyed(vec![("a", vec![0]), ("b", vec![2])])
@@ -1286,7 +1322,7 @@ async fn conflicting_batch_detects_archived_keys_before_claiming() {
 #[tokio::test]
 async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
     let network = Arc::new(Network::default());
-    let storage = s3wal::Storage::new(network.clone());
+    let storage = s3wal::low_level::Storage::new(network.clone());
     let stale = open(network.clone(), "log").await.unwrap();
     let writer = open(network.clone(), "log").await.unwrap();
     let at = writer.append_once("old", vec![1]).await.unwrap();
@@ -1302,7 +1338,12 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
         _ = network.paused.notified() => (),
         result = &mut delayed => panic!("missed initial claim {result:?}"),
     }
-    assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
+    assert_eq!(
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap(),
+        1
+    );
     // The failed create reloads the retired page and uses an ETag update.
     *network.cut.lock().unwrap() = Some(Cut {
         write: Write::Commit,
@@ -1325,7 +1366,12 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
         result = stale.append_once("new", vec![2]) => panic!("missed new claim {result:?}"),
     }
     assert_eq!(live_receipts(&storage, "log").await, 2);
-    assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
+    assert_eq!(
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(live_receipts(&storage, "log").await, 1);
     let audit = open(network, "log").await.unwrap();
     assert_eq!(audit.append_once("old", vec![1]).await.unwrap(), at);
@@ -1340,7 +1386,7 @@ async fn compaction_removes_interrupted_claims_only_for_archived_keys() {
 async fn delayed_claim_across_compaction_and_collection() {
     for grouped in [false, true] {
         let store = Arc::new(Network::default());
-        let storage = s3wal::Storage::new(store.clone());
+        let storage = s3wal::low_level::Storage::new(store.clone());
         let delayed = open(store.clone(), "log").await.unwrap();
         let other = open(store.clone(), "log").await.unwrap();
         *store.cut.lock().unwrap() = Some(Cut {
@@ -1359,10 +1405,20 @@ async fn delayed_claim_across_compaction_and_collection() {
         });
         tokio::select! { _=store.paused.notified()=>(),result=&mut pending=>panic!("{result:?}") }
         assert_eq!(other.append_once("a", vec![1]).await.unwrap(), pos(1));
-        assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
+        assert_eq!(
+            s3wal::low_level::compact_receipts(&storage, "log")
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(other.append_once("b", vec![2]).await.unwrap(), pos(2));
         collect(&other, 3).await;
-        assert_eq!(s3wal::compact_receipts(&storage, "log").await.unwrap(), 1);
+        assert_eq!(
+            s3wal::low_level::compact_receipts(&storage, "log")
+                .await
+                .unwrap(),
+            1
+        );
         store.resume.notify_one();
         let positions = pending.await.unwrap();
         assert_eq!(
@@ -1385,7 +1441,7 @@ async fn delayed_claim_across_compaction_and_collection() {
 async fn compaction_rebases_over_peer_gc_and_append() {
     for competing in [false, true] {
         let store = Arc::new(Network::default());
-        let storage = s3wal::Storage::new(store.clone());
+        let storage = s3wal::low_level::Storage::new(store.clone());
         let log = open(store.clone(), "log").await.unwrap();
         log.append_once("a", vec![1]).await.unwrap();
         *store.cut.lock().unwrap() = Some(Cut {
@@ -1393,16 +1449,20 @@ async fn compaction_rebases_over_peer_gc_and_append() {
             after: false,
             timeout: false,
         });
-        let mut merge = Box::pin(s3wal::compact_receipts(&storage, "log"));
+        let mut merge = Box::pin(s3wal::low_level::compact_receipts(&storage, "log"));
         tokio::select! { _=store.paused.notified()=>(),result=&mut merge=>panic!("{result:?}") }
         log.append_once("b", vec![2]).await.unwrap();
         collect(&log, 3).await;
         if competing {
-            s3wal::compact_receipts(&storage, "log").await.unwrap();
+            s3wal::low_level::compact_receipts(&storage, "log")
+                .await
+                .unwrap();
         }
         store.resume.notify_one();
         merge.await.unwrap();
-        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap();
         let reader = open(store.clone(), "log").await.unwrap();
         assert_eq!(
             reader
@@ -1418,7 +1478,7 @@ async fn compaction_rebases_over_peer_gc_and_append() {
 #[tokio::test]
 async fn flush_waits_for_detached_upload_and_shutdown_closes_all_references() {
     let store = Arc::new(Network::default());
-    let log = Arc::new(open(store.clone(), "log").await.unwrap());
+    let log = Arc::new(open(store.clone(), "log").await.unwrap().into_low_level());
     let shared = log.clone();
     *store.cut.lock().unwrap() = Some(Cut {
         write: Write::Fragment,
@@ -1541,18 +1601,20 @@ fn pause_publication(network: &Network) {
 async fn sweep_and_compaction_publish_in_either_order() {
     for sweep_wins in [false, true] {
         let network = Arc::new(Network::default());
-        let storage = s3wal::Storage::new(network.clone());
+        let storage = s3wal::low_level::Storage::new(network.clone());
         let writer = open(network.clone(), "log").await.unwrap();
         writer.append_once("a", vec![1]).await.unwrap();
-        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap();
         let stale = open(network.clone(), "log").await.unwrap();
         writer.append_once("b", vec![2]).await.unwrap();
         pause_publication(&network);
-        let mut merge = Box::pin(s3wal::compact_receipts(&storage, "log"));
+        let mut merge = Box::pin(s3wal::low_level::compact_receipts(&storage, "log"));
         tokio::select! { _=network.paused.notified()=>(),result=&mut merge=>panic!("missed merge {result:?}") }
         assert_eq!(storage.list_prefix(ARCHIVE).await.unwrap().len(), 4);
         pause_publication(&network);
-        let mut sweep = Box::pin(s3wal::cleanup_receipt_archive(&storage, "log"));
+        let mut sweep = Box::pin(s3wal::low_level::cleanup_receipt_archive(&storage, "log"));
         tokio::select! { _=network.paused.notified()=>(),result=&mut sweep=>panic!("missed sweep {result:?}") }
         // Both candidates are ready. Advance the manifest under both
         // operations, then poll only the chosen winner through its CAS.
@@ -1566,8 +1628,10 @@ async fn sweep_and_compaction_publish_in_either_order() {
             merge.await.unwrap();
             sweep.await.unwrap();
         }
-        s3wal::compact_receipts(&storage, "log").await.unwrap();
-        s3wal::cleanup_receipt_archive(&storage, "log")
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap();
+        s3wal::low_level::cleanup_receipt_archive(&storage, "log")
             .await
             .unwrap();
         let stable = storage
@@ -1575,7 +1639,7 @@ async fn sweep_and_compaction_publish_in_either_order() {
             .await
             .unwrap();
         assert_eq!(
-            s3wal::cleanup_receipt_archive(&storage, "log")
+            s3wal::low_level::cleanup_receipt_archive(&storage, "log")
                 .await
                 .unwrap(),
             0
@@ -1604,10 +1668,12 @@ async fn sweep_and_compaction_publish_in_either_order() {
 async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
     for after in [false, true] {
         let network = Arc::new(Network::default());
-        let storage = s3wal::Storage::new(network.clone());
+        let storage = s3wal::low_level::Storage::new(network.clone());
         let log = open(network.clone(), "log").await.unwrap();
         log.append_once("a", vec![1]).await.unwrap();
-        s3wal::compact_receipts(&storage, "log").await.unwrap();
+        s3wal::low_level::compact_receipts(&storage, "log")
+            .await
+            .unwrap();
         let orphan = format!("{ARCHIVE}/{}", "0".repeat(64));
         storage
             .put_bytes(&orphan, vec![42], Default::default())
@@ -1618,13 +1684,13 @@ async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
             after,
             timeout: true,
         });
-        let mut sweep = Box::pin(s3wal::cleanup_receipt_archive(&storage, "log"));
+        let mut sweep = Box::pin(s3wal::low_level::cleanup_receipt_archive(&storage, "log"));
         tokio::select! { _=network.paused.notified()=>(),result=&mut sweep=>panic!("missed sweep {result:?}") }
         network.resume.notify_one();
         assert!(sweep.await.is_err());
         assert_eq!(storage.get(&orphan).await.unwrap().as_slice(), [42]);
         assert_eq!(
-            s3wal::cleanup_receipt_archive(&storage, "log")
+            s3wal::low_level::cleanup_receipt_archive(&storage, "log")
                 .await
                 .unwrap(),
             2
@@ -1645,7 +1711,7 @@ async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
             .await
             .unwrap();
         assert!(matches!(
-            s3wal::cleanup_receipt_archive(&storage, "log").await,
+            s3wal::low_level::cleanup_receipt_archive(&storage, "log").await,
             Err(s3wal::Error::InvalidReceipt)
         ));
         assert_eq!(storage.get(&foreign).await.unwrap().as_slice(), [9]);
@@ -1657,7 +1723,7 @@ async fn sweep_retries_ambiguous_publication_and_rejects_foreign_paths() {
 #[tokio::test]
 async fn shared_page_survives_solo_retry_retirement_and_late_commit() {
     let store = Arc::new(Network::default());
-    let storage = s3wal::Storage::new(store.clone());
+    let storage = s3wal::low_level::Storage::new(store.clone());
     let writer = open(store.clone(), "log").await.unwrap();
     let peer = open(store.clone(), "log").await.unwrap();
     *store.cut.lock().unwrap() = Some(Cut {
@@ -1701,7 +1767,7 @@ async fn shared_page_survives_solo_retry_retirement_and_late_commit() {
 #[tokio::test]
 async fn retirement_rebases_over_a_neighbor_added_after_publication() {
     let store = Arc::new(Network::default());
-    let storage = s3wal::Storage::new(store.clone());
+    let storage = s3wal::low_level::Storage::new(store.clone());
     let writer = open(store.clone(), "log").await.unwrap();
     writer.append_once("order-10", vec![1]).await.unwrap();
     *store.cut.lock().unwrap() = Some(Cut {
@@ -1736,7 +1802,7 @@ async fn retirement_rebases_over_a_neighbor_added_after_publication() {
 async fn full_page_routes_new_claims_after_its_rows_are_archived() {
     use aws_lc_rs::digest::{digest, SHA256};
     let store = Arc::new(Network::default());
-    let storage = s3wal::Storage::new(store.clone());
+    let storage = s3wal::low_level::Storage::new(store.clone());
     let writer = open(store.clone(), "log").await.unwrap();
     let stale = open(store.clone(), "log").await.unwrap();
     let keys: Vec<_> = (0..)

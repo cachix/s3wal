@@ -4,13 +4,20 @@
 use super::{
     validate_paths, Error, Fragment, FragmentSeqNo, LogPosition, Manifest, Setsum, SnapshotPointer,
 };
+use crate::ReceiptCoverage;
 
-const ROOT: &[u8] = b"S3WM\x05";
+const LEGACY: &[u8] = b"S3WM\x05";
+const ROOT: &[u8] = b"S3WM\x06";
 const RESERVATION: &[u8] = b"S3WI\x05";
 const OFFSET: u8 = 1;
 const SEQUENCE: u8 = 2;
 const GC: u8 = 4;
 const ARCHIVE: u8 = 8;
+// Bits 4 and 5 are zero in v5. Encode the two common extremes inline.
+const NO_SHARDS: u8 = 16;
+const ALL_SHARDS: u8 = 32;
+const SHARD_MASK: u8 = NO_SHARDS | ALL_SHARDS;
+const TAIL_ONLY: u8 = 64;
 const FRAGMENT: usize = 8 + 8 + 32;
 const SNAPSHOT: usize = FRAGMENT + 1;
 
@@ -51,11 +58,35 @@ impl Manifest {
                 + SNAPSHOT * self.snapshots.len()
                 + FRAGMENT * self.fragments.len(),
         );
-        out.extend(ROOT);
+        out.extend(if self.receipt_coverage != ReceiptCoverage::Legacy {
+            ROOT
+        } else {
+            LEGACY
+        });
+        let (coverage, mask) = match self.receipt_coverage {
+            ReceiptCoverage::Legacy => (0, None),
+            ReceiptCoverage::Clean => (NO_SHARDS, None),
+            ReceiptCoverage::Range(mask) | ReceiptCoverage::Tail(mask) => {
+                let tail = matches!(self.receipt_coverage, ReceiptCoverage::Tail(_));
+                if mask == 0 || (tail && self.fragments.is_empty()) {
+                    return Err(corrupt("invalid receipt coverage"));
+                }
+                let bits = if mask == u64::MAX {
+                    ALL_SHARDS
+                } else {
+                    SHARD_MASK
+                };
+                (
+                    bits | (u8::from(tail) * TAIL_ONLY),
+                    (mask != u64::MAX).then_some(mask),
+                )
+            }
+        };
         let flags = (u8::from(self.initial_offset.is_some()) * OFFSET)
             | (u8::from(self.initial_seq_no.is_some()) * SEQUENCE)
             | (u8::from(self.gc_plan_digest.is_some()) * GC)
-            | (u8::from(self.receipt_archive.is_some()) * ARCHIVE);
+            | (u8::from(self.receipt_archive.is_some()) * ARCHIVE)
+            | coverage;
         out.push(flags);
         out.extend(count(self.writer.len())?);
         out.extend(count(self.snapshots.len())?);
@@ -77,6 +108,9 @@ impl Manifest {
                 return Err(corrupt("invalid manifest digest"));
             }
             out.extend(hex::decode(hash).map_err(|_| corrupt("invalid manifest digest"))?);
+        }
+        if let Some(shards) = mask {
+            out.extend(shards.to_be_bytes());
         }
         out.extend(self.writer.as_bytes());
         if let Some(first) = self.fragments.first() {
@@ -111,15 +145,20 @@ impl Manifest {
         let (body, crc) = bytes
             .split_last_chunk::<4>()
             .ok_or_else(|| corrupt("short manifest"))?;
+        let legacy = body.starts_with(LEGACY);
         let mut input = body
-            .strip_prefix(ROOT)
+            .strip_prefix(if legacy { LEGACY } else { ROOT })
             .ok_or_else(|| corrupt("unsupported manifest format"))?;
         if crc32fast::hash(body) != u32::from_be_bytes(*crc) {
             return Err(corrupt("manifest checksum mismatch"));
         }
         let [flags] = take(&mut input)?;
-        if flags & !(OFFSET | SEQUENCE | GC | ARCHIVE) != 0 {
-            return Err(corrupt("unknown manifest flags"));
+        let coverage = flags & SHARD_MASK;
+        if flags & !(OFFSET | SEQUENCE | GC | ARCHIVE | SHARD_MASK | TAIL_ONLY) != 0
+            || (flags & TAIL_ONLY != 0 && coverage & ALL_SHARDS == 0)
+            || legacy != (coverage == 0)
+        {
+            return Err(corrupt("invalid manifest flags"));
         }
         let name_len = u32::from_be_bytes(take(&mut input)?) as usize;
         let ns = u32::from_be_bytes(take(&mut input)?) as usize;
@@ -143,6 +182,29 @@ impl Manifest {
             .then(|| take::<32>(&mut input))
             .transpose()?
             .map(hex::encode);
+        let receipt_coverage = match coverage {
+            0 => ReceiptCoverage::Legacy,
+            NO_SHARDS => ReceiptCoverage::Clean,
+            _ => {
+                let mask = if coverage == ALL_SHARDS {
+                    u64::MAX
+                } else {
+                    let shards = number(&mut input)?;
+                    if matches!(shards, 0 | u64::MAX) {
+                        return Err(corrupt("noncanonical receipt shard mask"));
+                    }
+                    shards
+                };
+                if flags & TAIL_ONLY != 0 {
+                    if nf == 0 {
+                        return Err(corrupt("missing receipt tail"));
+                    }
+                    ReceiptCoverage::Tail(mask)
+                } else {
+                    ReceiptCoverage::Range(mask)
+                }
+            }
+        };
         let (name, mut input) = input
             .split_at_checked(name_len)
             .ok_or_else(|| corrupt("short writer name"))?;
@@ -191,6 +253,7 @@ impl Manifest {
         let root = Self {
             gc_plan_digest,
             receipt_archive,
+            receipt_coverage,
             setsum,
             collected,
             acc_bytes,
@@ -223,4 +286,71 @@ fn range(input: &mut &[u8]) -> Result<(LogPosition, u64, Setsum), Error> {
         number(input)?,
         Setsum::from_digest(take(input)?),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{open, Storage};
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    const MANIFEST: &str = "log/manifest/MANIFEST";
+
+    #[test]
+    fn coverage_size_and_round_trip() {
+        let mut root = Manifest::new_empty("λογ 🚀");
+        let baseline = root.encode().unwrap().len();
+        for (coverage, extra) in [
+            (ReceiptCoverage::Legacy, 0),
+            (ReceiptCoverage::Clean, 0),
+            (ReceiptCoverage::Range(1), 8),
+            (ReceiptCoverage::Range(u64::MAX), 0),
+        ] {
+            root.receipt_coverage = coverage;
+            let bytes = root.encode().unwrap();
+            assert_eq!(bytes.len(), baseline + extra);
+            assert_eq!(Manifest::decode(&bytes).unwrap(), root);
+        }
+    }
+
+    #[tokio::test]
+    async fn v6_uses_one_shard_mask_across_appends_and_keeps_v2_fragments() {
+        use aws_lc_rs::digest::{digest, SHA256};
+        let store = Arc::new(InMemory::new());
+        let storage = Storage::new(store.clone());
+        let log = open(store, "log").await.unwrap();
+        log.append(vec![0]).await.unwrap();
+        log.append_many_once("pair", vec![vec![1], vec![2]])
+            .await
+            .unwrap();
+        for width in [1, 128] {
+            let batch: Vec<_> = (0..width)
+                .map(|i| (format!("{width}/{i}"), vec![3]))
+                .collect();
+            let keys: Vec<_> = batch.iter().map(|(key, _)| key.clone()).collect();
+            log.append_keyed(batch).await.unwrap();
+            let bytes = storage.get(MANIFEST).await.unwrap();
+            assert!(bytes.starts_with(b"S3WM\x06"));
+            let mut root = Manifest::decode(&bytes).unwrap();
+            let mask = keys.iter().fold(0, |mask, key| {
+                mask | (1u64 << (digest(&SHA256, key.as_bytes()).as_ref()[0] >> 2))
+            });
+            assert_eq!(root.receipt_coverage, ReceiptCoverage::Tail(mask));
+            assert_eq!(root.encode().unwrap(), *bytes);
+            root.receipt_coverage = ReceiptCoverage::Legacy;
+            assert_eq!(root.encode().unwrap().len() + 8, bytes.len());
+            for f in &root.fragments {
+                let data = storage.get(&format!("log/{}", f.path)).await.unwrap();
+                assert_eq!(&data[..8], b"S3WAL\0\0\x02");
+            }
+            let mut body = bytes[..bytes.len() - 4].to_vec();
+            body[5] &= 0x0f;
+            body.extend(crc32fast::hash(&body).to_be_bytes());
+            assert!(matches!(
+                Manifest::decode(&body),
+                Err(Error::CorruptManifest(_))
+            ));
+        }
+    }
 }

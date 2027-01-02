@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use s3wal::{
-    create_s3_factories, AppendContention, AppendOutcome, Error, FragmentManagerFactory, Garbage,
-    GarbageCollectionOptions, Limits, LogPosition, LogReader, ManifestManagerFactory,
-    ManifestPublisher, S3FragmentManagerFactory, S3ManifestManagerFactory, Snapshot, SnapshotCache,
-    Storage,
+use s3wal::low_level::{
+    create_s3_factories, AppendContention, AppendOutcome, FragmentManagerFactory, Garbage,
+    GarbageCollectionOptions, Limits, LogReader, ManifestManagerFactory, ManifestPublisher,
+    S3FragmentManagerFactory, S3ManifestManagerFactory, Snapshot, SnapshotCache, Storage,
 };
+use s3wal::{Error, LogPosition};
 
 use crate::gc_recovery::{open, seed, PREFIX};
 use crate::s3_10_properties::TestingSnapshotCache;
@@ -39,7 +39,7 @@ async fn reader(storage: &Arc<Storage>) -> LogReader {
 // Opening a writer here would run recovery and hide a broken publication.
 async fn check(storage: &Arc<Storage>, start: u64, expected: &[u8]) {
     let reader = reader(storage).await;
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(start));
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(start));
     assert!(!reader.scrub(Limits::UNLIMITED).await.unwrap().short_read);
     let records = reader
         .replay_from(pos(start))
@@ -57,7 +57,7 @@ async fn corrupt_existing_snapshot_cannot_replace_the_direct_tail() {
     let manifest = writer.manifest_and_witness().await.unwrap().manifest;
     let path = format!(
         "{PREFIX}/{}",
-        s3wal::unprefixed_snapshot_path(manifest.setsum)
+        s3wal::low_level::unprefixed_snapshot_path(manifest.setsum)
     );
     storage
         .put_bytes(&path, b"damaged".to_vec(), Default::default())
@@ -93,7 +93,7 @@ async fn reuse_requires_matching_fragments_even_with_a_matching_pointer() {
     // Only the original sequence numbers identify the stored fragments.
     for frag in &mut snapshot.fragments {
         frag.seq_no = frag.seq_no.successor().unwrap();
-        frag.path = s3wal::unprefixed_fragment_path(frag.seq_no);
+        frag.path = s3wal::low_level::unprefixed_fragment_path(frag.seq_no);
     }
     snapshot.scrub().unwrap();
     assert_eq!(snapshot.to_pointer(), pointer);
@@ -176,7 +176,7 @@ async fn damaged_replacement_stops_gc_before_publication() {
     // The collector has a valid cached copy of the damaged object.
     let cache = TestingSnapshotCache::with_snapshots(plan.snapshots_to_make);
     let (f, m) = factories(&storage, Arc::new(cache));
-    let resumed = s3wal::LogWriter::open(Default::default(), "resumed", f, m, None)
+    let resumed = s3wal::low_level::LogWriter::open(Default::default(), "resumed", f, m, None)
         .await
         .unwrap();
     let gc = GarbageCollectionOptions::default();
@@ -238,7 +238,8 @@ async fn saved_plan_cannot_delete_the_first_retained_snapshot_fragment() {
         let saved = storage.get(&path).await.unwrap();
         let mut plan: Garbage = serde_json::from_slice(&saved).unwrap();
         assert_eq!(plan.snapshots_to_make.is_empty(), cutoff == 3);
-        let retained = s3wal::prefixed_fragment_path(PREFIX, plan.fragments_to_drop_limit);
+        let retained =
+            s3wal::low_level::prefixed_fragment_path(PREFIX, plan.fragments_to_drop_limit);
         plan.fragments_to_drop_limit = plan.fragments_to_drop_limit.successor().unwrap();
         storage
             .put_bytes(

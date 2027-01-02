@@ -3,11 +3,11 @@ use std::sync::Mutex;
 
 use setsum::Setsum;
 
-use s3wal::ManifestWitness;
-use s3wal::{
-    Error, FragmentSeqNo, Garbage, GarbageCollectionOptions, LogPosition, Manifest,
-    ManifestAndWitness, ManifestPublisher, Snapshot, SnapshotPointer,
+use s3wal::low_level::{
+    FragmentSeqNo, Garbage, GarbageCollectionOptions, Manifest, ManifestAndWitness,
+    ManifestPublisher, ManifestWitness, Snapshot, SnapshotPointer,
 };
+use s3wal::{Error, LogPosition};
 
 /// A mock ManifestPublisher that delegates snapshot_load to a SnapshotCache.
 /// Used in tests to provide snapshot loading without needing full storage infrastructure.
@@ -89,7 +89,7 @@ impl ManifestPublisher for MockManifestPublisher {
         Err(s3wal::Error::UninitializedLog)
     }
 
-    fn manifest_target(&self) -> (&s3wal::Storage, &str) {
+    fn manifest_target(&self) -> (&s3wal::low_level::Storage, &str) {
         unreachable!("this mock has no backing log")
     }
 

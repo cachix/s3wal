@@ -1,9 +1,10 @@
-use s3wal::{Limits, S3LogWriter, Storage};
+use s3wal::low_level::{Limits, S3LogWriter, Storage};
 
-use s3wal::{
-    FragmentIdentifier, FragmentPublisher, FragmentSeqNo, Garbage, LogPosition, ManifestReader,
-    Snapshot, SnapshotPointer, ThrottleOptions,
+use s3wal::low_level::{
+    FragmentIdentifier, FragmentPublisher, FragmentSeqNo, Garbage, ManifestReader, Snapshot,
+    SnapshotPointer, ThrottleOptions,
 };
+use s3wal::LogPosition;
 
 ///////////////////////////////////////////// Condition ////////////////////////////////////////////
 
@@ -130,12 +131,10 @@ impl FragmentCondition {
             .get(&key)
             .await
             .expect("post condition expects fragment to exist");
-        let (_, records, size, _) = s3wal::interfaces::s3::parse_records(
-            &bytes,
-            Some(LogPosition::from_offset(self.start)),
-        )
-        .await
-        .unwrap();
+        let (_, records, size, _) =
+            s3wal::low_level::s3::parse_records(&bytes, Some(LogPosition::from_offset(self.start)))
+                .await
+                .unwrap();
         assert_eq!(size as usize, self.num_bytes);
         assert_eq!(records, self.data);
     }
@@ -230,7 +229,7 @@ pub async fn assert_conditions(
                 println!("assert_postconditions: PathNotExist: {}", path);
                 assert!(matches!(
                     storage.get(&format!("{prefix}/{path}")).await,
-                    Err(s3wal::storage::StorageError::NotFound { .. })
+                    Err(s3wal::low_level::storage::StorageError::NotFound { .. })
                 ));
                 println!("check succeeded");
             }
@@ -265,8 +264,5 @@ pub(super) async fn assert_numbered_replay(log: &S3LogWriter, last: u8) {
         .map(|id| (LogPosition::from_offset(id.into()), vec![id]))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert_eq!(
-        reader.next_write_timestamp().await.unwrap(),
-        first + last as usize
-    );
+    assert_eq!(reader.next_position().await.unwrap(), first + last as usize);
 }

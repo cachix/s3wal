@@ -52,7 +52,7 @@ pub(super) enum Row {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rows {
-    sealed: bool,
+    pub(super) sealed: bool,
     // Removing a row must never restore a cached page's content-based ETag.
     #[serde(default, skip_serializing_if = "is_zero")]
     retirements: u64,

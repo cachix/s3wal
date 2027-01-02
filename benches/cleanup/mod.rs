@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{stream, StreamExt, TryStreamExt};
-use s3wal::{
-    upload_fragment, Cursor, CursorName, CursorStore, Error, Fragment, FragmentSeqNo, Limits,
-    LogPosition, Manifest, ManifestManagerFactory, S3LogWriter, Storage,
+use s3wal::low_level::{
+    upload_fragment, Fragment, FragmentSeqNo, Limits, Manifest, ManifestManagerFactory,
+    S3LogWriter, Storage,
 };
+use s3wal::{Cursor, CursorName, CursorStore, Error, LogPosition};
 
 use super::{Suite, PREFIX};
 

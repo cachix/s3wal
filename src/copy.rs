@@ -29,8 +29,8 @@ pub async fn copy<FP: FragmentPublisher, MF: ManifestManagerFactory>(
     fragment_attributes: Option<Attributes>,
 ) -> Result<(), Error> {
     let reference = reader.manifest().await?.ok_or(Error::UninitializedLog)?;
-    let tail = reference.next_write_timestamp();
-    let mut from = offset.max(reference.oldest_timestamp());
+    let tail = reference.next_position();
+    let mut from = offset.max(reference.oldest_position());
     let mut manifest = Manifest::new_empty("copy task");
     if from >= tail {
         crate::interfaces::validate_log_target(

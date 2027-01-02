@@ -145,7 +145,7 @@ impl ManifestConsumer for ManifestReader {
             "load_intrinsic_cursor".to_string(),
         );
         let witness = cursor_store.load(&INTRINSIC_CURSOR).await?;
-        Ok(witness.map(|w| w.cursor.position))
+        Ok(witness.map(|w| w.cursor().position))
     }
 }
 

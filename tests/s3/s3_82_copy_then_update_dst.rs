@@ -2,11 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, FragmentManagerFactory, Limits, LogPosition, LogReader, LogReaderOptions,
-    LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory, S3ManifestManagerFactory,
-    SnapshotOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, Limits, LogReader, LogReaderOptions, LogWriter,
+    LogWriterOptions, Manifest, ManifestManagerFactory, S3ManifestManagerFactory, SnapshotOptions,
 };
+use s3wal::LogPosition;
 
 #[tokio::test]
 async fn test_82_copy_then_update_dst() {
@@ -73,7 +73,7 @@ async fn test_82_copy_then_update_dst() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,

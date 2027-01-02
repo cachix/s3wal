@@ -8,6 +8,7 @@ pub(crate) use once::{
     archive::{valid_group, valid_hash},
     hash,
     hot::valid_page,
+    retirement::complete_before_retirement,
     turn::valid_ticket,
 };
 
@@ -175,17 +176,27 @@ pub struct LogWriter<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
 }
 
 impl crate::S3LogWriter {
-    /// Archive completed idempotency keys for this log. See [crate::compact_receipts].
+    pub(crate) fn cursors(&self) -> CursorStore {
+        let target = &self.new_manifest_publisher;
+        CursorStore::new(
+            CursorStoreOptions::default(),
+            target.storage.clone(),
+            target.prefix.clone(),
+            self.writer.clone(),
+        )
+    }
+
+    /// Archive completed idempotency keys for this log. See [crate::low_level::compact_receipts].
     pub async fn compact_receipts(&self) -> Result<usize, Error> {
         self.compact_receipts_with_options(ReceiptCompactionOptions::default())
             .await
     }
 
     /// Archive completed keys with a per-call limit on concurrent page operations.
-    /// See [crate::compact_receipts_with_options] for retry behavior.
+    /// See [crate::low_level::compact_receipts_with_options] for retry behavior.
     ///
     /// ```no_run
-    /// # async fn compact(log: &s3wal::S3LogWriter) -> Result<(), s3wal::Error> {
+    /// # async fn compact(log: &s3wal::Writer) -> Result<(), s3wal::Error> {
     /// use std::num::NonZeroUsize;
     /// let options = s3wal::ReceiptCompactionOptions::default()
     ///     .with_page_concurrency(NonZeroUsize::new(16).unwrap());
@@ -201,7 +212,7 @@ impl crate::S3LogWriter {
         once::archive::compact_with_cache(store, prefix, Some(self.keyed()), options).await
     }
 
-    /// Reclaim abandoned receipt pages for this log. See [crate::cleanup_receipt_archive].
+    /// Reclaim abandoned receipt pages for this log. See [crate::low_level::cleanup_receipt_archive].
     pub async fn cleanup_receipt_archive(&self) -> Result<usize, Error> {
         let _permit = self.admit().await?;
         let (store, prefix) = self.new_manifest_publisher.manifest_target();
@@ -418,23 +429,17 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
         Ok(())
     }
 
-    /// Consume the writer and stop its worker. Use [Self::shutdown] to
-    /// first drain work whose submitting future was dropped.
+    /// Drain admitted work and stop the worker as in [Self::shutdown].
+    /// Drop or submit outstanding fragment pins before closing.
     pub async fn close(self) -> Result<(), Error> {
-        // SAFETY(rescrv):  Mutex poisoning.
-        let writer = { self.inner.lock().unwrap().writer.take() };
-        if let Some(writer) = writer {
-            writer.close().await
-        } else {
-            Ok(())
-        }
+        self.shutdown().await
     }
 
     /// Append one record and return its position in the log.
     ///
     /// Repeating a call can append the same bytes twice. Check
     /// [Error::retry_advice] if the outcome is uncertain. For retries
-    /// across restarts, use [crate::S3LogWriter::append_once].
+    /// across restarts, use [crate::low_level::S3LogWriter::append_once].
     pub async fn append(&self, message: Vec<u8>) -> Result<LogPosition, Error> {
         self.append_with_options(message, None).await
     }
@@ -450,6 +455,14 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
     }
 
     /// Append a message while preserving typed contention semantics.
+    /// Even a successful call may return [AppendOutcome::Contended].
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// # async fn submit(log: &s3wal::low_level::S3LogWriter) -> Result<(), s3wal::Error> {
+    /// log.append_with_options_outcome(vec![1], None).await?;
+    /// # Ok(()) }
+    /// ```
     pub async fn append_with_options_outcome(
         &self,
         message: Vec<u8>,
@@ -460,7 +473,7 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
 
     /// Append a nonempty batch atomically and return the first position.
     /// Records occupy consecutive positions in input order. For retries
-    /// with a stable key, use [crate::S3LogWriter::append_many_once].
+    /// with a stable key, use [crate::low_level::S3LogWriter::append_many_once].
     #[tracing::instrument(skip(self, messages))]
     pub async fn append_many(&self, messages: Vec<Vec<u8>>) -> Result<LogPosition, Error> {
         self.append_many_with_options(messages, None, None).await
@@ -817,8 +830,8 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> LogWriter<FP, MP> {
             )?;
             if let Some(fragment) = uploaded {
                 let current = manifest_manager.manifest_and_witness().await?.manifest;
-                if current.oldest_timestamp() <= fragment.start
-                    && fragment.start < current.next_write_timestamp()
+                if current.oldest_position() <= fragment.start
+                    && fragment.start < current.next_position()
                 {
                     self.verify_published_fragment(&current, fragment).await?;
                     self.inner.lock().unwrap().pending = Some(Arc::new(manifest_manager));
@@ -1429,7 +1442,7 @@ impl<FP: FragmentPublisher, MP: ManifestPublisher> OnceLogWriter<FP, MP> {
         }
         if resuming {
             garbage
-                .ensure_replacements(&self.manifest_manager, manifest.oldest_timestamp())
+                .ensure_replacements(&self.manifest_manager, manifest.oldest_position())
                 .await?;
         }
         let storage = self.batch_manager.storage();
@@ -1549,7 +1562,7 @@ mod tests {
     #[tokio::test]
     async fn ordinary_appends_do_not_create_keyed_state() {
         let store = Arc::new(crate::object_store::memory::InMemory::new());
-        let writer = crate::open(store, "lazy").await.unwrap();
+        let writer = crate::open(store, "lazy").await.unwrap().into_low_level();
         writer.append(vec![0]).await.unwrap();
         writer.flush().await.unwrap();
         assert!(writer.keyed.get().is_none());

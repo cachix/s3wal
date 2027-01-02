@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use object_store::{aws::AmazonS3Builder, ClientOptions, RetryConfig};
-use s3wal::interfaces::{FragmentManagerFactory, ManifestManagerFactory};
-use s3wal::storage::{ETag, Storage, StorageError};
-use s3wal::{
-    create_s3_factories, Error, LogReader, LogReaderOptions, LogWriterOptions, Manifest,
-    ManifestAndWitness, ManifestRefresh,
+use s3wal::low_level::{
+    create_s3_factories, ETag, FragmentManagerFactory, LogReader, LogReaderOptions,
+    LogWriterOptions, Manifest, ManifestAndWitness, ManifestManagerFactory, ManifestRefresh,
+    Storage, StorageError,
 };
+use s3wal::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};

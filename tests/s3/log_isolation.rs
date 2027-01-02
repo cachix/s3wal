@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
+use crate::handles::{open, open_reader};
 use futures::TryStreamExt;
-use s3wal::{
-    create_s3_factories, destroy, object_store::ObjectStore, open, open_reader, Error,
-    FragmentManagerFactory, GarbageCollector, Limits, LogPosition, LogReader, LogWriter,
-    ManifestManagerFactory, S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
+use s3wal::low_level::{
+    create_s3_factories, destroy, FragmentManagerFactory, GarbageCollector, Limits, LogReader,
+    LogWriter, ManifestManagerFactory, S3FragmentManagerFactory, S3ManifestManagerFactory, Storage,
 };
+use s3wal::{object_store::ObjectStore, Error, LogPosition};
 
 use crate::support;
 
@@ -130,7 +131,7 @@ async fn empty_imports_also_check_the_target() {
     let publisher = fragments.make_publisher().await.unwrap();
     let start = LogPosition::from_offset(1);
     assert!(matches!(
-        s3wal::copy(&reader, start, &publisher, manifests.clone(), None).await,
+        s3wal::low_level::copy(&reader, start, &publisher, manifests.clone(), None).await,
         Err(Error::MismatchedLogTarget)
     ));
     assert!(matches!(
@@ -243,7 +244,7 @@ async fn missing_copy_source_leaves_the_destination_available_for_retry() {
     let publisher = fragments.make_publisher().await.unwrap();
     let start = LogPosition::from_offset(1);
     assert!(matches!(
-        s3wal::copy(&reader, start, &publisher, manifests.clone(), None).await,
+        s3wal::low_level::copy(&reader, start, &publisher, manifests.clone(), None).await,
         Err(Error::UninitializedLog)
     ));
     assert!(storage.list_prefix("destination").await.unwrap().is_empty());
@@ -252,7 +253,7 @@ async fn missing_copy_source_leaves_the_destination_available_for_retry() {
         .put_bytes(path, saved.as_ref().clone(), Default::default())
         .await
         .unwrap();
-    s3wal::copy(&reader, start, &publisher, manifests, None)
+    s3wal::low_level::copy(&reader, start, &publisher, manifests, None)
         .await
         .unwrap();
     assert_record(&store, "destination", 42).await;

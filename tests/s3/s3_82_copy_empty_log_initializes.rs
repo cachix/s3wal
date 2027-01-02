@@ -2,11 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentManagerFactory,
-    GarbageCollectionOptions, Limits, LogPosition, LogReader, LogReaderOptions, LogWriter,
-    LogWriterOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, GarbageCollectionOptions, Limits, LogReader,
+    LogReaderOptions, LogWriter, LogWriterOptions,
 };
+use s3wal::{Cursor, CursorName, CursorStoreOptions, LogPosition};
 
 #[tokio::test]
 async fn test_82_copy_empty_log_initializes() {
@@ -65,7 +65,10 @@ async fn test_82_copy_empty_log_initializes() {
     )
     .await
     .unwrap();
-    let scrubbed_source = reader.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_source = reader
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     let target_prefix = "test_82_copy_empty_log_initializes_target";
     let (target_fragment_factory, target_manifest_factory) = create_s3_factories(
         LogWriterOptions::default(),
@@ -80,7 +83,7 @@ async fn test_82_copy_empty_log_initializes() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -104,18 +107,9 @@ async fn test_82_copy_empty_log_initializes() {
     );
     let before_mani = reader.manifest().await.unwrap().unwrap();
     let after_mani = copied.manifest().await.unwrap().unwrap();
-    assert_eq!(
-        before_mani.oldest_timestamp(),
-        before_mani.next_write_timestamp()
-    );
-    assert_eq!(
-        before_mani.oldest_timestamp(),
-        after_mani.oldest_timestamp()
-    );
-    assert_eq!(
-        before_mani.next_write_timestamp(),
-        after_mani.next_write_timestamp()
-    );
+    assert_eq!(before_mani.oldest_position(), before_mani.next_position());
+    assert_eq!(before_mani.oldest_position(), after_mani.oldest_position());
+    assert_eq!(before_mani.next_position(), after_mani.next_position());
     assert_eq!(
         before_mani.next_fragment_seq_no(),
         after_mani.next_fragment_seq_no()

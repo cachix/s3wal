@@ -2,10 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::try_join_all;
-use s3wal::{
-    object_store::memory::InMemory, open_or_initialize, open_with_profile, AppendContention,
-    AppendOptions, AppendOutcome, Limits, LogPosition, Profile,
-};
+use s3wal::builder;
+use s3wal::low_level::{AppendContention, AppendOptions, AppendOutcome, Limits};
+use s3wal::{object_store::memory::InMemory, LogPosition, Profile};
 
 #[tokio::test]
 async fn profiles_share_positions_and_conditional_append_semantics() {
@@ -16,9 +15,13 @@ async fn profiles_share_positions_and_conditional_append_semantics() {
         .into_iter()
         .enumerate()
     {
-        let log = open_with_profile(store.clone(), "orders", "writer", profile)
+        let log = builder(store.clone(), "orders")
+            .writer_id("writer")
+            .profile(profile)
+            .open()
             .await
-            .unwrap();
+            .unwrap()
+            .into_low_level();
         let position = first + index;
         let required = |start| Some(AppendOptions::default().with_required_fragment_start(start));
         let rejected = log
@@ -38,8 +41,12 @@ async fn profiles_share_positions_and_conditional_append_semantics() {
         expected.push((position, data));
         log.close().await.unwrap();
     }
-    let log = open_or_initialize(store, "orders", "audit").await.unwrap();
-    let reader = log.reader(Default::default()).await.unwrap();
+    let log = builder(store, "orders")
+        .writer_id("audit")
+        .open_existing()
+        .await
+        .unwrap();
+    let reader = log.reader().into_low_level();
     let mut replay = Vec::new();
     for fragment in reader.scan(first, Limits::UNLIMITED).await.unwrap() {
         replay.extend(reader.read_records(&fragment).await.unwrap().1);
@@ -50,14 +57,12 @@ async fn profiles_share_positions_and_conditional_append_semantics() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn throughput_batches_ready_appends_on_an_idle_writer() {
-    let log = open_with_profile(
-        Arc::new(InMemory::new()),
-        "orders",
-        "writer",
-        Profile::Throughput,
-    )
-    .await
-    .unwrap();
+    let log = builder(Arc::new(InMemory::new()), "orders")
+        .writer_id("writer")
+        .profile(Profile::Throughput)
+        .open()
+        .await
+        .unwrap();
     // Poll all producers together, before the background flusher can run.
     let mut positions = try_join_all((0..16).map(|id| log.append(vec![id])))
         .await
@@ -68,7 +73,7 @@ async fn throughput_batches_ready_appends_on_an_idle_writer() {
         positions,
         (0..16usize).map(|i| first + i).collect::<Vec<_>>()
     );
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     let fragments = reader.scan(first, Limits::UNLIMITED).await.unwrap();
     assert_eq!(fragments.len(), 1);
     assert_eq!(
@@ -80,29 +85,27 @@ async fn throughput_batches_ready_appends_on_an_idle_writer() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cancelling_during_coalescing_still_wakes_the_flusher() {
-    let log = open_with_profile(
-        Arc::new(InMemory::new()),
-        "orders",
-        "writer",
-        Profile::Throughput,
-    )
-    .await
-    .unwrap();
-    let reader = log.reader(Default::default()).await.unwrap();
+    let log = builder(Arc::new(InMemory::new()), "orders")
+        .writer_id("writer")
+        .profile(Profile::Throughput)
+        .open()
+        .await
+        .unwrap();
+    let reader = log.reader();
     let mut submitted = Box::pin(log.append(vec![7]));
     assert!(futures::poll!(&mut submitted).is_pending());
     drop(submitted);
 
     // No second producer or pin release to wake a stalled flusher.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while reader.next_write_timestamp().await.unwrap() == LogPosition::from_offset(1) {
+        while reader.next_position().await.unwrap() == LogPosition::from_offset(1) {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("cancelled producer stranded its queued append");
     assert_eq!(
-        reader.next_write_timestamp().await.unwrap(),
+        reader.next_position().await.unwrap(),
         LogPosition::from_offset(2)
     );
     log.close().await.unwrap();
@@ -111,7 +114,10 @@ async fn cancelling_during_coalescing_still_wakes_the_flusher() {
 #[tokio::test]
 async fn throughput_coalesces_concurrent_keys_and_isolates_conflicts() {
     let store = Arc::new(InMemory::new());
-    let log = open_with_profile(store.clone(), "orders", "writer", Profile::Throughput)
+    let log = builder(store.clone(), "orders")
+        .writer_id("writer")
+        .profile(Profile::Throughput)
+        .open()
         .await
         .unwrap();
     let keys: Vec<_> = (0..16).map(|id| format!("key-{id}")).collect();
@@ -122,7 +128,7 @@ async fn throughput_coalesces_concurrent_keys_and_isolates_conflicts() {
     )
     .await
     .unwrap();
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     assert_eq!(
         reader
             .scan(LogPosition::from_offset(1), Limits::UNLIMITED)
@@ -139,23 +145,25 @@ async fn throughput_coalesces_concurrent_keys_and_isolates_conflicts() {
     assert!(matches!(a, Err(s3wal::Error::IdempotencyConflict)));
     assert_eq!(b.unwrap(), c.unwrap());
     log.close().await.unwrap();
-    let audit = open_or_initialize(store, "orders", "audit").await.unwrap();
+    let audit = builder(store, "orders")
+        .writer_id("audit")
+        .open_existing()
+        .await
+        .unwrap();
     for (i, key) in keys.iter().enumerate() {
         assert_eq!(audit.append_once(key, vec![i as u8]).await.unwrap(), at[i]);
     }
-    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), 18);
+    assert_eq!(reader.next_position().await.unwrap().offset(), 18);
 }
 
 #[tokio::test]
 async fn bounded_queue_handles_large_records_and_cancelled_waiters() {
-    let log = open_with_profile(
-        Arc::new(InMemory::new()),
-        "orders",
-        "writer",
-        Profile::Throughput,
-    )
-    .await
-    .unwrap();
+    let log = builder(Arc::new(InMemory::new()), "orders")
+        .writer_id("writer")
+        .profile(Profile::Throughput)
+        .open()
+        .await
+        .unwrap();
     let mut leader = Box::pin(log.append_once("cancelled", vec![0]));
     assert!(futures::poll!(&mut leader).is_pending());
     let mut waiters = Box::pin(try_join_all((1..=64u8).map(|id| {
@@ -196,24 +204,38 @@ fn rss_kib() -> Option<u64> {
 async fn resource_plateau() {
     let store = Arc::new(InMemory::new());
     let mut logs = Vec::new();
-    eprintln!("idle logs=0 rss_kib={:?}", rss_kib());
+    let runtime = tokio::runtime::Handle::current().metrics();
+    let sample = |stage: &str, value: u64| {
+        eprintln!(
+            "{stage}={value} rss_kib={:?} tasks={}",
+            rss_kib(),
+            runtime.num_alive_tasks()
+        );
+    };
+    sample("idle logs", 0);
     for id in 1..=2048 {
         logs.push(
-            open_or_initialize(store.clone(), &format!("log-{id}"), "idle")
+            builder(store.clone(), &format!("log-{id}"))
+                .writer_id("idle")
+                .open()
                 .await
                 .unwrap(),
         );
         if id % 512 == 0 {
-            eprintln!("idle logs={id} rss_kib={:?}", rss_kib());
+            sample("idle logs", id);
         }
     }
     for log in logs {
         log.close().await.unwrap();
     }
-    let log = open_with_profile(store, "stream", "ingest", Profile::Throughput)
+    sample("idle logs", 0);
+    let log = builder(store, "stream")
+        .writer_id("ingest")
+        .profile(Profile::Throughput)
+        .open()
         .await
         .unwrap();
-    let reader = log.reader(Default::default()).await.unwrap();
+    let reader = log.reader().into_low_level();
     for round in 1..=64u64 {
         let writes = try_join_all((0..32u8).map(|id| log.append(vec![id; 32768])));
         let keys = try_join_all((0..32u8).map(|id| {
@@ -225,20 +247,20 @@ async fn resource_plateau() {
         }));
         writes.await.unwrap();
         keys.await.unwrap();
-        let next = reader.next_write_timestamp().await.unwrap();
+        let next = reader.next_position().await.unwrap();
         assert_eq!(next.offset(), 1 + round * 64);
         reader
             .update_intrinsic_cursor(next, round, "consumer", false)
             .await
             .unwrap();
-        log.garbage_collect(&Default::default(), None)
-            .await
-            .unwrap();
+        log.garbage_collect().await.unwrap();
         if round % 8 == 0 {
-            eprintln!("ingested_mib={} rss_kib={:?}", round * 2, rss_kib());
+            sample("ingested_mib", round * 2);
         }
     }
+    drop(reader);
     log.close().await.unwrap();
+    sample("open logs", 0);
 }
 
 #[tokio::test]

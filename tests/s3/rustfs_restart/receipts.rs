@@ -1,8 +1,10 @@
 //! Interrupt the storage server at each conditional receipt write.
 use std::{sync::Arc, time::Duration};
 
+use crate::handles::open;
 use object_store::{prefix::PrefixStore, ObjectStore};
-use s3wal::{open, Error, LogPosition, Storage, StorageError};
+use s3wal::low_level::{Storage, StorageError};
+use s3wal::{Error, LogPosition};
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
