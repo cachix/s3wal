@@ -2,7 +2,8 @@
 use super::{competing_on, open, pos, At, Gate, PREFIX};
 use crate::gc_recovery::{open_with_profile, SMALL_SNAPSHOTS};
 use aws_lc_rs::digest::{digest, SHA256};
-use s3wal::{Error, LogPosition, Profile, S3LogWriter};
+use s3wal::low_level::S3LogWriter;
+use s3wal::{Error, LogPosition, Profile};
 use std::{collections::BTreeMap, future::Future, sync::atomic::Ordering::Relaxed};
 
 fn primaries(batch: u8) -> Vec<(String, Vec<u8>)> {

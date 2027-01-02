@@ -50,6 +50,7 @@ struct State {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Protocol {
     Normal,
+    SkipCompletion,
     SkipArchiveCheck,
     SkipRetentionCheck,
 }
@@ -89,6 +90,9 @@ impl State {
             return false;
         }
         if let Some(slot) = winner {
+            if slot < self.first && done.is_none() && self.archived.is_none() {
+                violations.retired_winner.get_or_insert(*self);
+            }
             if self.archived.is_none()
                 && done.is_none()
                 && self.receipt != Some(Receipt::Pending(slot))
@@ -124,7 +128,24 @@ impl State {
         }
         // Any permitted cursor advance. Retiring a slot and deleting its
         // bytes are separate steps. A crash can leave either state on disk.
-        if self.first < tail {
+        // Retire only once the winning claim has a durable answer.
+        // GC can help a crashed client complete it while the slot is live.
+        if self.first < tail
+            && self.history[self.first] == Some(Upload::Key)
+            && self.archived.is_none()
+            && self.receipt == Some(Pending(self.first))
+        {
+            emit(Self {
+                receipt: Some(Done(self.first)),
+                ..self
+            });
+        }
+        if self.first < tail
+            && (protocol == Protocol::SkipCompletion
+                || self.history[self.first] != Some(Upload::Key)
+                || self.archived == Some(self.first)
+                || self.receipt == Some(Done(self.first)))
+        {
             emit(Self {
                 first: self.first + 1,
                 ..self
@@ -187,6 +208,11 @@ impl State {
                     } else if s >= self.first {
                         next.clients[i] = ReadPublished(s);
                         emit(next);
+                    } else if tail < SLOTS {
+                        // A delayed claim can arrive after retirement. Its
+                        // exact pending row is still the CAS precondition.
+                        next.clients[i] = Move { from: s, to: tail };
+                        emit(next);
                     }
                 }
                 Put(s) if self.objects[s].is_none() => {
@@ -224,6 +250,7 @@ impl State {
 
 #[derive(Debug, Default, PartialEq)]
 struct Violations {
+    retired_winner: Option<State>,
     duplicate: Option<State>,
     lost_claim: Option<State>,
     wrong_receipt: Option<State>,
@@ -270,6 +297,13 @@ fn omitting_archive_check_can_duplicate_a_key() {
 fn trusting_retired_objects_can_misidentify_the_winner() {
     let violations = explore(Protocol::SkipRetentionCheck);
     assert!(violations.wrong_receipt.is_some());
-    assert!(violations.lost_claim.is_some());
-    assert!(violations.duplicate.is_some());
+    // Winning rows are already fenced by completion. A recreated object
+    // can still make a losing client report a false success.
+}
+
+#[test]
+fn retiring_before_completion_allows_a_duplicate() {
+    let v = explore(Protocol::SkipCompletion);
+    assert!(v.retired_winner.is_some());
+    assert!(v.duplicate.is_some());
 }

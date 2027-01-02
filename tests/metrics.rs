@@ -1,6 +1,8 @@
 //! Exercise the same instrumentation sites with a local tracing subscriber.
 use futures::TryStreamExt;
-use s3wal::{compact_receipts, object_store::memory::InMemory, open, Storage};
+use s3wal::low_level::{compact_receipts, Storage};
+use s3wal::object_store::memory::InMemory;
+use s3wal::open;
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::{prelude::*, Layer};
 
@@ -25,7 +27,7 @@ async fn measurements_are_emitted_without_private_labels() {
     let at = log.append_once("private-key", vec![42]).await.unwrap();
     compact_receipts(&store, "private-prefix").await.unwrap();
     assert_eq!(
-        s3wal::cleanup_receipt_archive(&store, "private-prefix")
+        s3wal::low_level::cleanup_receipt_archive(&store, "private-prefix")
             .await
             .unwrap(),
         0

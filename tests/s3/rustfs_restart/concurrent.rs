@@ -7,15 +7,14 @@ use std::{
     time::Duration,
 };
 
+use crate::handles::{open_or_initialize, open_with_profile};
 use futures::{future::join_all, stream, StreamExt};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     ReqwestConnector,
 };
-use s3wal::{
-    open_or_initialize, open_with_profile, AppendContention, AppendOptions, AppendOutcome, Limits,
-    LogPosition, Profile, S3LogWriter,
-};
+use s3wal::low_level::{AppendContention, AppendOptions, AppendOutcome, Limits, S3LogWriter};
+use s3wal::{LogPosition, Profile};
 use tokio::sync::{mpsc, Barrier};
 
 use super::RustFs;
@@ -128,10 +127,7 @@ impl History {
                 AppendOutcome::Contended(AppendContention::Indeterminate) => {}
             }
         }
-        assert_eq!(
-            reader.next_write_timestamp().await.unwrap(),
-            first + replay.len()
-        );
+        assert_eq!(reader.next_position().await.unwrap(), first + replay.len());
         self.replay = replay;
         log.close().await.unwrap();
     }

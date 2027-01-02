@@ -4,7 +4,8 @@ use crate::{
     gc_recovery::{open, replay},
     receipt_gc::{queued_on, queued_pair},
 };
-use s3wal::{LogPosition, Storage};
+use s3wal::low_level::Storage;
+use s3wal::LogPosition;
 use tokio::sync::oneshot;
 
 // Hold only the owner's background task. The same client must remain

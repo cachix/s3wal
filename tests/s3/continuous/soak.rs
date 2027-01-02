@@ -83,13 +83,15 @@ async fn start_readers(
 ) -> JoinSet<usize> {
     let mut tasks = JoinSet::new();
     for _ in 0..2 {
-        let store = crate::support::storage();
+        let store = Storage::new(crate::support::store_with_connector(
+            object_store::client::ReqwestConnector::default(),
+        ));
         let size = 256 * 1024;
         store
             .put_bytes(
                 "load",
                 vec![42; size],
-                s3wal::storage::PutMode::Create.into(),
+                crate::pressure_api::storage::PutMode::Create.into(),
             )
             .await
             .unwrap();
@@ -166,7 +168,7 @@ async fn soak(writers: usize, duration: Duration) {
             .put_bytes(
                 &format!("{PREFIX}/{}", crate::requests::STRANDED),
                 vec![],
-                s3wal::storage::PutMode::Create.into(),
+                crate::pressure_api::storage::PutMode::Create.into(),
             )
             .await
             .unwrap();
@@ -350,7 +352,13 @@ async fn soak(writers: usize, duration: Duration) {
         .await
         .unwrap();
     let limit = key_count as u64 + 1;
-    assert_eq!(reader.next_write_timestamp().await.unwrap().offset(), limit);
+    assert_eq!(
+        crate::pressure_api::next_position(&reader)
+            .await
+            .unwrap()
+            .offset(),
+        limit
+    );
     check_replay(&reader, &history, 1, limit).await;
     collect(
         &storage,
@@ -369,9 +377,12 @@ async fn soak(writers: usize, duration: Duration) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "timed writer soak with a short smoke run under --include-ignored"]
-async fn keyed_writer_soak() {
+#[cfg_attr(test, tokio::test(flavor = "multi_thread", worker_threads = 4))]
+#[cfg_attr(
+    test,
+    ignore = "timed writer soak with a short smoke run under --include-ignored"
+)]
+pub(crate) async fn keyed_writer_soak() {
     let seconds = std::env::var("S3WAL_SOAK_SECONDS").map_or(1, |s| s.parse::<u64>().unwrap());
     assert!(seconds > 0);
     let duration = Duration::from_secs(seconds);

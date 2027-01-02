@@ -2,10 +2,12 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, now_micros, upload_fragment, FragmentManagerFactory, FragmentSeqNo,
-    LogPosition, LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
+use s3wal::low_level::{
+    create_s3_factories, upload_fragment, FragmentManagerFactory, FragmentSeqNo, LogReaderOptions,
+    LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
 };
+use s3wal::testing::now_micros;
+use s3wal::LogPosition;
 
 use crate::common::{assert_conditions, Condition, FragmentCondition, ManifestCondition};
 

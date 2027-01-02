@@ -782,7 +782,7 @@ pub async fn upload_fragment(
             if manifest
                 .initial_seq_no
                 .is_some_and(|first| fragment_identifier < first)
-                || log_position < manifest.oldest_timestamp()
+                || log_position < manifest.oldest_position()
             {
                 return Err(Error::LogContentionFailure);
             }

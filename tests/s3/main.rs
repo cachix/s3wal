@@ -7,10 +7,12 @@ mod continuous;
 mod costs;
 mod crash_recovery;
 mod gc_recovery;
+mod handles;
 mod log_isolation;
 mod meter;
 mod mocks;
 mod pins;
+mod pressure_api;
 mod randomized;
 mod receipt_gc;
 #[path = "../common/receipts.rs"]
@@ -49,3 +51,4 @@ mod scale;
 mod snapshot_integrity;
 mod storage_contract;
 mod support;
+mod writer_setup;

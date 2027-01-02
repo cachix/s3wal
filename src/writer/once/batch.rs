@@ -15,7 +15,7 @@ use crate::{Error, LogPosition, ManifestManager, ManifestManagerFactory, Profile
 const RECEIPT_CONCURRENCY: usize = 16;
 // Admission and receipt selection are independent of request concurrency.
 const WIDE_BATCH_MIN: usize = 17;
-const SHARED_MIN_PAGES: usize = 16;
+pub(super) const SHARED_MIN_PAGES: usize = 16;
 
 // A stale primary costs two extra requests (failed PUT and GET). Reading
 // first costs one. With 48 independent keys a peer touches about 34 of
@@ -514,20 +514,18 @@ impl S3LogWriter {
             return Ok(positions.into_iter().collect());
         }
         let records: Vec<_> = claims.iter().map(|c| entries[c.key.input].1).collect();
+        // Moving the batch changes only its slot and upload identity.
+        let shards = claims
+            .iter()
+            .fold(0, |mask, c| mask | (1u64 << hot::shard(&c.key.key_hash)));
         let mut attempts = 0;
         let view = loop {
             let conflict = if stale {
                 stale = false;
                 Some(manager.latest())
             } else {
-                let (bytes, sum) = crate::fragment::encode_with_id(
-                    group.position,
-                    &records,
-                    group.timestamp,
-                    group.upload_id,
-                )?;
                 match self
-                    .publish_once(&mut manager, &group, bytes, sum, claims.len(), attempts)
+                    .publish_once(&mut manager, &group, &records, shards, attempts)
                     .await?
                 {
                     Publication::Published(view) => break view,
@@ -551,6 +549,7 @@ impl S3LogWriter {
             };
             (manager, group) = moved;
         };
+        let completed_tail = view.witness.clone();
         self.observe_keyed_publication(view);
         self.finish_claim(started, attempts);
 
@@ -580,6 +579,7 @@ impl S3LogWriter {
             } else if !update_claims(self, &mut claims).await? {
                 return Ok(None);
             }
+            manager.record_completed_tail(completed_tail);
             Ok(positions.into_iter().collect())
         };
         let (result, ()) = tokio::join!(commit, turn.release(self));
@@ -601,8 +601,8 @@ impl S3LogWriter {
             Some(view) => view,
             None => self.new_manifest_publisher.open_publisher().await?.latest(),
         };
-        if group.position < latest.manifest.oldest_timestamp()
-            || group.position >= latest.manifest.next_write_timestamp()
+        if group.position < latest.manifest.oldest_position()
+            || group.position >= latest.manifest.next_position()
         {
             return Ok(None);
         }
@@ -612,7 +612,7 @@ impl S3LogWriter {
             Err(Error::IdempotencyExpired | Error::CorruptManifest(_)) => return Ok(None),
             result => result?,
         };
-        let winner = slot.decoded.upload_id;
+        let winner = slot.upload_id;
         if winner == group.upload_id
             || claims
                 .iter()

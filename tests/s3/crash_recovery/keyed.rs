@@ -2,16 +2,17 @@
 //! independent clients to compete on the same conditional receipt PUT.
 use std::{env, process, sync::Arc, time::Duration};
 
+use crate::handles::{open, open_with_profile};
 use aws_lc_rs::digest::{digest, SHA256};
 use futures::TryStreamExt;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
 use object_store::ObjectStore;
-use s3wal::{
-    open, open_with_profile, prefixed_fragment_path, ETag, Error, FragmentSeqNo, Limits,
-    LogPosition, Profile, S3LogWriter, Storage, StorageError,
+use s3wal::low_level::{
+    prefixed_fragment_path, ETag, FragmentSeqNo, Limits, S3LogWriter, Storage, StorageError,
 };
+use s3wal::{Error, LogPosition, Profile};
 use tokio::sync::{Barrier, Mutex};
 
 use super::{run_child, start_watchdog, support, CRASH, MANIFEST, WORKER};

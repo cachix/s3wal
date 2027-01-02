@@ -11,6 +11,7 @@ use object_store::{path::Path, *};
 
 use super::PREFIX;
 
+#[cfg(test)]
 mod races;
 pub(super) mod trace;
 
@@ -233,6 +234,7 @@ impl Tickets {
                 return self.disk.delete(path).await;
             }
 
+            #[cfg(test)]
             if self.crash_after_put {
                 std::process::exit(crate::crash_recovery::CRASH);
             }
@@ -336,6 +338,7 @@ impl ObjectStore for Tickets {
                     .measured(path, true, self.disk.put_opts(path, data, opts))
                     .await?;
                 self.hints.published.fetch_add(1, Relaxed);
+                #[cfg(test)]
                 if self.crash_after_put {
                     std::process::exit(crate::crash_recovery::CRASH);
                 }
@@ -774,7 +777,8 @@ async fn crash_before_ticket_cleanup() {
         support,
     };
     use object_store::client::ReqwestConnector;
-    use s3wal::{LogPosition, Storage};
+    use s3wal::low_level::Storage;
+    use s3wal::LogPosition;
 
     let endpoint = std::env::var("S3WAL_TEST_ENDPOINT").expect("use benchmarks/rustfs.sh");
     if let Ok(args) = std::env::var(WORKER) {

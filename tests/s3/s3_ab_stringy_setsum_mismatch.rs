@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentManagerFactory,
-    FragmentSeqNo, GarbageCollectionOptions, LogPosition, LogReaderOptions, LogWriter,
-    LogWriterOptions, Manifest, ManifestManagerFactory,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, FragmentSeqNo, GarbageCollectionOptions,
+    LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
 };
+use s3wal::{Cursor, CursorName, CursorStoreOptions, LogPosition};
 
 use crate::support;
 
@@ -45,7 +45,7 @@ async fn test_ab_stringy_setsum_mismatch() {
         fragments: vec![],
     })];
     assert_conditions(&fragment_publisher, &preconditions).await;
-    let options = LogWriterOptions::default().test_snapshots(s3wal::SnapshotOptions {
+    let options = LogWriterOptions::default().test_snapshots(s3wal::low_level::SnapshotOptions {
         fragment_rollover_threshold: 2,
         snapshot_rollover_threshold: 2,
     });

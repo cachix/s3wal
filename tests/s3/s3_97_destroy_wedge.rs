@@ -2,12 +2,13 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::storage::PutOptions;
+use s3wal::low_level::storage::PutOptions;
 
-use s3wal::{
-    create_s3_factories, Error, LogReaderOptions, LogWriter, LogWriterOptions, ManifestManager,
+use s3wal::low_level::{
+    create_s3_factories, LogReaderOptions, LogWriter, LogWriterOptions, ManifestManager,
     SnapshotOptions, ThrottleOptions,
 };
+use s3wal::Error;
 
 #[tokio::test]
 async fn test_97_destroy_wedge() {
@@ -67,7 +68,9 @@ async fn test_97_destroy_wedge() {
     .unwrap();
 
     assert!(matches!(
-        s3wal::destroy(&manifest_manager).await.unwrap_err(),
+        s3wal::low_level::destroy(&manifest_manager)
+            .await
+            .unwrap_err(),
         Error::GarbageCollection(_)
     ));
 }

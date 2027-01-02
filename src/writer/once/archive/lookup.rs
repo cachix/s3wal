@@ -259,7 +259,7 @@ impl SeedLog {
         assert!((1..=GROUP).contains(&n));
         let disk = Arc::new(object_store::memory::InMemory::new());
         let source = Storage::new(disk.clone());
-        let log = crate::open(disk, "log").await.unwrap();
+        let log = crate::open(disk, "log").await.unwrap().into_low_level();
         for start in [0, GROUP] {
             log.append_keyed((start..start + GROUP).map(record).collect())
                 .await
@@ -324,7 +324,7 @@ impl SeedLog {
                 );
             }
         }
-        let audit = crate::open(client, "log").await.unwrap();
+        let audit = crate::open(client, "log").await.unwrap().into_low_level();
         let first = ARCHIVED + self.n + 1;
         let mut stream = audit.replay_from(LogPosition::from_offset(first as u64));
         for i in 0..appends {
@@ -496,7 +496,10 @@ async fn foreground_trial(
         }
         None => seed.restore(requests.clone()).await,
     };
-    let writer = crate::open(client.clone(), "log").await.unwrap();
+    let writer = crate::open(client.clone(), "log")
+        .await
+        .unwrap()
+        .into_low_level();
     requests.take();
     requests.rtt_ms.store(rtt.into(), Relaxed);
     let done = std::cell::Cell::new(false);

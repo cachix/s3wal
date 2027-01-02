@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use futures::{future::try_join_all, TryStreamExt};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
-use s3wal::{
-    create_s3_factories, AppendOptions, AppendOutcome, Error, Limits, LogPosition,
-    LogWriterOptions, ManifestRefresh, Profile, S3FragmentManagerFactory, S3LogWriter,
-    S3ManifestManagerFactory,
+use s3wal::low_level::{
+    create_s3_factories, AppendOptions, AppendOutcome, Limits, LogWriterOptions, ManifestRefresh,
+    S3FragmentManagerFactory, S3LogWriter, S3ManifestManagerFactory,
 };
+use s3wal::{Error, LogPosition, Profile};
 
 mod cleanup;
 mod contention;
@@ -51,16 +51,18 @@ impl Suite {
         Requests::configured_rtt_ms(self.requests.is_some())
     }
 
-    fn storage(&self) -> Arc<s3wal::Storage> {
+    fn storage(&self) -> Arc<s3wal::low_level::Storage> {
         Arc::new(match &self.requests {
-            Some(counter) => s3wal::Storage::new(support::store_with_connector(counter.clone())),
+            Some(counter) => {
+                s3wal::low_level::Storage::new(support::store_with_connector(counter.clone()))
+            }
             None => support::storage(),
         })
     }
 
     fn factories(
         &self,
-        storage: Arc<s3wal::Storage>,
+        storage: Arc<s3wal::low_level::Storage>,
         name: &str,
     ) -> (S3FragmentManagerFactory, S3ManifestManagerFactory) {
         create_s3_factories(
@@ -80,7 +82,7 @@ impl Suite {
 
     async fn open_writer(
         &self,
-        storage: Arc<s3wal::Storage>,
+        storage: Arc<s3wal::low_level::Storage>,
         name: &str,
     ) -> Result<S3LogWriter, Error> {
         let (fragments, manifests) = self.factories(storage, name);
@@ -162,7 +164,7 @@ impl Suite {
             .await
             .expect("open reader");
         let end = first + ((self.samples + WARMUP) * count);
-        assert_eq!(reader.next_write_timestamp().await?, end);
+        assert_eq!(reader.next_position().await?, end);
         writer.close().await
     }
 

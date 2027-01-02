@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use futures::future::try_join_all;
 use rand::Rng;
-use s3wal::{
-    Error, Limits, LogPosition, LogWriter, Manifest, ManifestManagerFactory,
-    S3FragmentManagerFactory, S3LogWriter, S3ManifestManagerFactory,
+use s3wal::low_level::{
+    Limits, LogWriter, Manifest, ManifestManagerFactory, S3FragmentManagerFactory, S3LogWriter,
+    S3ManifestManagerFactory,
 };
+use s3wal::{Error, LogPosition};
 
 use super::{payload, Suite, KIB};
 
@@ -27,10 +28,10 @@ struct Manifests {
 
 #[async_trait::async_trait]
 impl ManifestManagerFactory for Manifests {
-    type Publisher = s3wal::ManifestManager;
-    type Consumer = s3wal::ManifestReader;
+    type Publisher = s3wal::low_level::ManifestManager;
+    type Consumer = s3wal::low_level::ManifestReader;
 
-    fn manifest_target(&self) -> (&s3wal::Storage, &str) {
+    fn manifest_target(&self) -> (&s3wal::low_level::Storage, &str) {
         self.initial.manifest_target()
     }
 
@@ -386,6 +387,6 @@ async fn verify(
         missing.is_empty(),
         "missing records after recovery (id, append outcome, stage): {missing:?}"
     );
-    assert_eq!(reader.next_write_timestamp().await?, next);
+    assert_eq!(reader.next_position().await?, next);
     Ok((positions, measured_fragments))
 }

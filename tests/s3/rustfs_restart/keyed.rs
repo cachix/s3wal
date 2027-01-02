@@ -12,12 +12,14 @@ use std::{
     time::Duration,
 };
 
+use crate::handles::open_with_profile;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     ReqwestConnector,
 };
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-use s3wal::{open_with_profile, Error, Limits, LogPosition, Profile, Storage};
+use s3wal::low_level::{Limits, Storage};
+use s3wal::{Error, LogPosition, Profile};
 
 use super::{
     process::{pause, Process, WORKER},
@@ -184,7 +186,7 @@ impl Process<Plan> {
 async fn exercise(server: &mut RustFs, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let prefix = format!("race-{seed}");
-    s3wal::open(server.store(server.address), &prefix)
+    crate::handles::open(server.store(server.address), &prefix)
         .await
         .unwrap()
         .close()
@@ -259,7 +261,7 @@ async fn exercise(server: &mut RustFs, seed: u64) {
     }
     // Read before opening a writer can publish an orphan.
     model.check(store.clone(), &prefix, 1, 1, false).await;
-    let audit = s3wal::open(store.clone(), &prefix).await.unwrap();
+    let audit = crate::handles::open(store.clone(), &prefix).await.unwrap();
     // Every successful upload must now be published, including any
     // orphan. A disconnect can leave additional uploads without a reply.
     let reader = audit.reader(Default::default()).await.unwrap();
@@ -268,7 +270,7 @@ async fn exercise(server: &mut RustFs, seed: u64) {
         .await
         .unwrap();
     for fragment in fragments {
-        accepted.remove(&s3wal::fragment_path(&prefix, &fragment.path));
+        accepted.remove(&s3wal::low_level::fragment_path(&prefix, &fragment.path));
     }
     assert!(
         accepted.is_empty(),

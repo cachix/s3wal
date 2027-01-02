@@ -1,5 +1,6 @@
 //! Run with cargo bench --locked --bench byte_limit. No object store required.
-use s3wal::{scan_from_manifest, Fragment, FragmentSeqNo, Limits, LogPosition, Manifest, Setsum};
+use s3wal::low_level::{scan_from_manifest, Fragment, FragmentSeqNo, Limits, Manifest, Setsum};
+use s3wal::LogPosition;
 use std::{hint::black_box, time::Instant};
 
 fn main() {
@@ -10,7 +11,7 @@ fn main() {
             let seq_no = FragmentSeqNo::from_u64(i);
             manifest.apply_fragment(Fragment {
                 seq_no,
-                path: s3wal::unprefixed_fragment_path(seq_no),
+                path: s3wal::low_level::unprefixed_fragment_path(seq_no),
                 start: LogPosition::from_offset(i),
                 limit: LogPosition::from_offset(i + 1),
                 num_bytes: 1024,

@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use s3wal::{
-    open_or_initialize, AppendOutcome, Cursor, CursorName, CursorStore, Error, Limits, LogPosition,
-    ManifestRefresh, StorageError,
-};
+use crate::handles::open_or_initialize;
+use s3wal::low_level::{AppendOutcome, Limits, ManifestRefresh, StorageError};
+use s3wal::{Cursor, CursorName, CursorStore, Error, LogPosition};
 
 use crate::support;
 
@@ -124,7 +123,7 @@ async fn unsupported_manifest_is_left_untouched() {
     use s3wal::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
     let store = Arc::new(InMemory::new());
     let path = Path::from("orders/manifest/MANIFEST");
-    let manifest = s3wal::Manifest::new_empty("another-format");
+    let manifest = s3wal::low_level::Manifest::new_empty("another-format");
     for bytes in [
         serde_json::to_vec(&manifest).unwrap(),
         serde_json::to_vec(&serde_json::json!({"s3wal-v1": manifest})).unwrap(),

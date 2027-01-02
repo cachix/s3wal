@@ -684,7 +684,10 @@ async fn alternating_small_and_full_runs_fold_into_a_readable_tree() {
 async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
     let disk = Arc::new(object_store::memory::InMemory::new());
     let store = Storage::new(disk.clone());
-    let log = crate::open(disk.clone(), "log").await.unwrap();
+    let log = crate::open(disk.clone(), "log")
+        .await
+        .unwrap()
+        .into_low_level();
     let mut keys = ["first", "second", "third", "fourth"];
     keys.sort_by_key(|key| hash(key.as_bytes()));
 
@@ -720,7 +723,10 @@ async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
         .await
         .unwrap();
     assert_eq!(log.compact_receipts().await.unwrap(), 3);
-    let stale = crate::open(disk.clone(), "log").await.unwrap();
+    let stale = crate::open(disk.clone(), "log")
+        .await
+        .unwrap()
+        .into_low_level();
     let at = log.append_once(keys[0], vec![2]).await.unwrap();
     assert_eq!(log.compact_receipts().await.unwrap(), 1);
     let root = Archive::default()
@@ -739,7 +745,13 @@ async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
     log.garbage_collect(&Default::default(), None)
         .await
         .unwrap();
-    for writer in [stale, crate::open(disk.clone(), "log").await.unwrap()] {
+    for writer in [
+        stale,
+        crate::open(disk.clone(), "log")
+            .await
+            .unwrap()
+            .into_low_level(),
+    ] {
         assert_eq!(writer.append_once(keys[0], vec![2]).await.unwrap(), at);
         assert!(matches!(
             writer.append_once(keys[0], vec![1]).await,
@@ -751,7 +763,7 @@ async fn stale_and_reopened_writers_recover_run_keys_after_collection() {
         );
         writer.close().await.unwrap();
     }
-    assert_eq!(reader.next_write_timestamp().await.unwrap(), at + 1u64);
+    assert_eq!(reader.next_position().await.unwrap(), at + 1u64);
     log.close().await.unwrap();
 }
 

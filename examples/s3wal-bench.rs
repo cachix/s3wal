@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use guacamole::combinators::*;
 use guacamole::Guacamole;
 
-use s3wal::storage::Storage;
+use s3wal::low_level::storage::Storage;
 
-use s3wal::{create_s3_factories, Error, LogReaderOptions, LogWriter, LogWriterOptions};
+use s3wal::low_level::{create_s3_factories, LogReaderOptions, LogWriter, LogWriterOptions};
+use s3wal::Error;
 
 ///////////////////////////////////////////// benchmark ////////////////////////////////////////////
 
@@ -32,7 +33,7 @@ impl Default for Options {
     }
 }
 
-type DefaultLogWriter = s3wal::S3LogWriter;
+type DefaultLogWriter = s3wal::low_level::S3LogWriter;
 
 async fn append_once(mut guac: Guacamole, log: Arc<DefaultLogWriter>) {
     let mut record = vec![0; 1 << 13];

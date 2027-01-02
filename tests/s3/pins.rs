@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use crate::handles::open_with_profile;
 use futures::poll;
-use s3wal::{open_with_profile, AppendOptions, Error, LogPosition, Profile};
+use s3wal::low_level::AppendOptions;
+use s3wal::{Error, LogPosition, Profile};
 
 const PROFILES: [Profile; 3] = [Profile::Latency, Profile::Throughput, Profile::MultiWriter];
 
@@ -17,7 +19,7 @@ async fn keyed_publication_cannot_move_a_pinned_append() {
             .unwrap();
         let reader = log.reader(Default::default()).await.unwrap();
         let pin = log.acquire_fragment_pin(1).await.unwrap();
-        let start = reader.next_write_timestamp().await.unwrap();
+        let start = reader.next_position().await.unwrap();
         assert_eq!(log.append_once("key", vec![1]).await.unwrap(), start);
         // A new pin cannot join a group bound to the old start.
         assert!(matches!(
@@ -31,7 +33,7 @@ async fn keyed_publication_cannot_move_a_pinned_append() {
             matches!(result, Err(Error::LogContentionRetry)),
             "{profile:?} {result:?}"
         );
-        assert_eq!(reader.next_write_timestamp().await.unwrap(), start + 1u64);
+        assert_eq!(reader.next_position().await.unwrap(), start + 1u64);
         let fresh = log.acquire_fragment_pin(1).await.unwrap();
         assert_eq!(
             log.append_many_with_options(vec![vec![3]], None, Some(fresh))
@@ -51,7 +53,7 @@ async fn collection_cannot_move_a_pinned_append() {
             .unwrap();
         let reader = log.reader(Default::default()).await.unwrap();
         let pin = log.acquire_fragment_pin(1).await.unwrap();
-        let peer = s3wal::open(store, "log").await.unwrap();
+        let peer = crate::handles::open(store, "log").await.unwrap();
         let end = peer.append(vec![1]).await.unwrap() + 1u64;
         reader
             .update_intrinsic_cursor(end, 1, "reader", false)
@@ -61,7 +63,7 @@ async fn collection_cannot_move_a_pinned_append() {
         log.garbage_collect(&Default::default(), None)
             .await
             .unwrap();
-        assert_eq!(reader.oldest_timestamp().await.unwrap(), end);
+        assert_eq!(reader.oldest_position().await.unwrap(), end);
         let result = log
             .append_many_with_options(vec![vec![2]], None, Some(pin))
             .await;
@@ -69,7 +71,7 @@ async fn collection_cannot_move_a_pinned_append() {
             matches!(result, Err(Error::LogContentionRetry)),
             "{profile:?} {result:?}"
         );
-        assert_eq!(reader.next_write_timestamp().await.unwrap(), end);
+        assert_eq!(reader.next_position().await.unwrap(), end);
     }
 }
 
@@ -151,9 +153,9 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
         let reader = log.reader(Default::default()).await.unwrap();
         let retired = log.acquire_fragment_pin(1).await.unwrap();
 
-        // Advance the peer between planning and publication so the
-        // conditional GC update loses and the writer reopens.
-        let cutoff = reader.next_write_timestamp().await.unwrap();
+        // A tail extension alone lets GC rebase. Have the peer cancel the
+        // plan with a stricter bound so publication retires the writer.
+        let cutoff = reader.next_position().await.unwrap();
         reader
             .update_intrinsic_cursor(cutoff, 1, "reader", false)
             .await
@@ -166,10 +168,15 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
             .unwrap()
             .unwrap();
         assert_eq!(peer.append(vec![2]).await.unwrap(), cutoff);
+        assert!(peer
+            .garbage_collect_phase1_compute_garbage(&gc, Some(LogPosition::from_offset(1)))
+            .await
+            .unwrap()
+            .is_none());
         assert!(matches!(
             log.garbage_collect_phase2_update_manifest(&gc, &prepared)
                 .await,
-            Err(Error::LogContentionFailure)
+            Err(Error::GarbageCollectionPrecondition(_))
         ));
 
         let fresh = log.acquire_fragment_pin(1).await.unwrap();
@@ -185,13 +192,15 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
             .await;
         assert_eq!(queued.await.unwrap(), cutoff + 1u64);
         assert_eq!(last.unwrap(), cutoff + 2u64);
-        assert_eq!(reader.next_write_timestamp().await.unwrap(), cutoff + 3u64);
+        assert_eq!(reader.next_position().await.unwrap(), cutoff + 3u64);
     }
 }
 
 #[tokio::test]
 async fn missing_gc_cursor_leaves_a_pin_usable() {
-    let log = s3wal::open(super::support::store(), "log").await.unwrap();
+    let log = crate::handles::open(super::support::store(), "log")
+        .await
+        .unwrap();
     let pin = log.acquire_fragment_pin(1).await.unwrap();
     assert!(matches!(
         log.garbage_collect(&Default::default(), None).await,

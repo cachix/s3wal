@@ -5,10 +5,10 @@ use setsum::Setsum;
 use proptest::prelude::{ProptestConfig, Strategy};
 use rand::RngCore;
 
-use s3wal::{
-    Error, Fragment, FragmentSeqNo, Garbage, LogPosition, Manifest, Snapshot, SnapshotOptions,
-    SnapshotPointer,
+use s3wal::low_level::{
+    Fragment, FragmentSeqNo, Garbage, Manifest, Snapshot, SnapshotOptions, SnapshotPointer,
 };
+use s3wal::{Error, LogPosition};
 
 use crate::mocks::MockManifestPublisher;
 
@@ -38,7 +38,7 @@ impl TestingSnapshotCache {
 }
 
 #[async_trait::async_trait]
-impl s3wal::SnapshotCache for TestingSnapshotCache {
+impl s3wal::low_level::SnapshotCache for TestingSnapshotCache {
     async fn get(&self, ptr: &SnapshotPointer) -> Result<Option<Snapshot>, Error> {
         Ok(self
             .snapshots
@@ -84,7 +84,7 @@ fn deltas_to_fragment_sequence(deltas: &[FragmentDelta]) -> Vec<Fragment> {
         let fragment = if let Some(recent) = fragments.last() {
             let next_seq_no = recent.seq_no.successor().expect("seq_no overflow in test");
             Fragment {
-                path: s3wal::unprefixed_fragment_path(next_seq_no),
+                path: s3wal::low_level::unprefixed_fragment_path(next_seq_no),
                 num_bytes: delta.num_bytes,
                 setsum: delta.setsum,
                 seq_no: next_seq_no,
@@ -93,7 +93,7 @@ fn deltas_to_fragment_sequence(deltas: &[FragmentDelta]) -> Vec<Fragment> {
             }
         } else {
             Fragment {
-                path: s3wal::unprefixed_fragment_path(FragmentSeqNo::from_u64(1)),
+                path: s3wal::low_level::unprefixed_fragment_path(FragmentSeqNo::from_u64(1)),
                 num_bytes: delta.num_bytes,
                 setsum: delta.setsum,
                 seq_no: FragmentSeqNo::from_u64(1),
@@ -153,8 +153,8 @@ proptest::proptest! {
             manifest.apply_fragment(fragment);
         }
         eprintln!("starting manifest = {manifest:#?}");
-        let start = manifest.oldest_timestamp();
-        let limit = manifest.next_write_timestamp();
+        let start = manifest.oldest_position();
+        let limit = manifest.next_position();
         let cache = Arc::new(TestingSnapshotCache::default());
         let mock_publisher = MockManifestPublisher::new();
         let mut count = 0;
@@ -183,7 +183,7 @@ proptest::proptest! {
             last_limit = offset;
         }
         assert!(count >= 1);
-        assert!(LogPosition::from_offset(last_limit) == manifest.next_write_timestamp());
+        assert!(LogPosition::from_offset(last_limit) == manifest.next_position());
     }
 }
 
@@ -212,8 +212,8 @@ proptest::proptest! {
             }
         }
         eprintln!("starting manifest = {manifest:#?}");
-        let start = manifest.oldest_timestamp();
-        let limit = manifest.next_write_timestamp();
+        let start = manifest.oldest_position();
+        let limit = manifest.next_position();
         let cache = Arc::new(TestingSnapshotCache::with_snapshots(snapshots.clone()));
         let mock_publisher = MockManifestPublisher::new();
         eprintln!("[{:?}, {:?})", start, limit);

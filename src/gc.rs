@@ -75,7 +75,7 @@ pub struct Garbage {
 
 /// A saved collection plan bound to the store and prefix used in phase one.
 /// Pass it to both publication and deletion. After a restart, repeat phase
-/// one with the original retention bound or use [crate::LogWriter::garbage_collect].
+/// one with the original retention bound or use [crate::Writer::garbage_collect].
 #[derive(Clone, Debug)]
 pub struct PreparedGarbage {
     storage: crate::Storage,
@@ -115,7 +115,7 @@ impl PreparedGarbage {
     // Only the persisted manifest can distinguish them.
     pub(crate) fn check_committed(&self, manifest: &Manifest) -> Result<(), Error> {
         if manifest.initial_seq_no != Some(self.limit)
-            || manifest.oldest_timestamp() != self.first_to_keep
+            || manifest.oldest_position() != self.first_to_keep
             || manifest.gc_plan_digest.as_deref() != Some(self.digest.as_str())
         {
             return Err(Error::GarbageCollectionPrecondition(self.limit.into()));
@@ -272,7 +272,7 @@ impl Garbage {
         };
         // A whole snapshot can precede a partial one. Dropping it advances
         // the actual boundary without changing the requested cutoff.
-        let mut dropped_through = manifest.oldest_timestamp();
+        let mut dropped_through = manifest.oldest_position();
         let mut first = true;
         let mut drop_acc = Setsum::default();
         for snap in dropped_snapshots {
@@ -698,6 +698,9 @@ impl Garbage {
 
 ///////////////////////////////////////// GarbageCollector /////////////////////////////////////////
 
+/// Low-level worker for planning and cleanup without opening a recovering writer.
+/// This handle cannot publish a plan. Use [crate::Writer::garbage_collect] for
+/// a full collection or [crate::Writer::publish_collection] for a prepared plan.
 pub struct GarbageCollector<FP: FragmentManagerFactory, MP: ManifestManagerFactory> {
     log: Arc<OnceLogWriter<FP::Publisher, MP::Publisher>>,
 }
@@ -726,7 +729,7 @@ impl<FP: FragmentManagerFactory, MP: ManifestManagerFactory> GarbageCollector<FP
     }
 
     /// Sweep retired fragment keys without changing the pending GC plan.
-    /// See [`crate::LogWriter::cleanup_retired_fragments`] for details.
+    /// See [`crate::Writer::cleanup_retired_fragments`] for details.
     pub async fn cleanup_retired_fragments(&self) -> Result<usize, Error> {
         self.log.cleanup_retired_fragments().await
     }
@@ -790,7 +793,7 @@ mod tests {
         );
         assert_eq!(output.first_to_keep, LogPosition::from_offset(900883));
         let repaired = manifest.apply_garbage(output.clone()).unwrap().unwrap();
-        assert_eq!(repaired.oldest_timestamp(), output.first_to_keep);
+        assert_eq!(repaired.oldest_position(), output.first_to_keep);
         assert!(repaired.garbage_applied(&output).unwrap());
         for snapshot in output.snapshots_to_drop.iter() {
             assert!(snapshot.limit <= output.first_to_keep);

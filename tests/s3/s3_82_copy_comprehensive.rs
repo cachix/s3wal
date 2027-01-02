@@ -2,11 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, FragmentManagerFactory,
-    LogPosition, LogReader, LogReaderOptions, LogWriter, LogWriterOptions, ManifestManagerFactory,
-    S3ManifestManagerFactory, SnapshotOptions,
+use s3wal::low_level::{
+    create_s3_factories, FragmentManagerFactory, LogReader, LogReaderOptions, LogWriter,
+    LogWriterOptions, ManifestManagerFactory, S3ManifestManagerFactory, SnapshotOptions,
 };
+use s3wal::{Cursor, CursorName, CursorStoreOptions, LogPosition};
 
 #[tokio::test]
 async fn test_copy_with_deep_snapshots() {
@@ -23,7 +23,7 @@ async fn test_copy_with_deep_snapshots() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -66,7 +66,10 @@ async fn test_copy_with_deep_snapshots() {
         !manifest_before.snapshots.is_empty(),
         "Expected snapshots to be created"
     );
-    let scrubbed_source = reader.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_source = reader
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     let target_prefix = "copy_with_deep_snapshots_target";
     let (target_fragment_factory, target_manifest_factory) = create_s3_factories(
         LogWriterOptions::default(),
@@ -81,7 +84,7 @@ async fn test_copy_with_deep_snapshots() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -97,7 +100,10 @@ async fn test_copy_with_deep_snapshots() {
     )
     .await
     .unwrap();
-    let scrubbed_target = copied.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_target = copied
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     assert_eq!(
         scrubbed_source.calculated_setsum, scrubbed_target.calculated_setsum,
         "Setsum should match after copy with snapshots"
@@ -124,7 +130,7 @@ async fn test_copy_at_specific_offset() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -175,7 +181,7 @@ async fn test_copy_at_specific_offset() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         offset_at_50,
         &target_fragment_publisher,
@@ -220,7 +226,7 @@ async fn test_copy_verifies_manifest_consistency() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default();
@@ -262,7 +268,7 @@ async fn test_copy_verifies_manifest_consistency() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -357,7 +363,7 @@ async fn test_copy_empty_with_advanced_manifest() {
         )
         .await
         .unwrap();
-    log.garbage_collect(&s3wal::GarbageCollectionOptions::default(), None)
+    log.garbage_collect(&s3wal::low_level::GarbageCollectionOptions::default(), None)
         .await
         .unwrap();
     let reader = LogReader::open_classic(
@@ -368,7 +374,7 @@ async fn test_copy_empty_with_advanced_manifest() {
     .await
     .unwrap();
     let manifest_before = reader.manifest().await.unwrap().unwrap();
-    let copy_offset = manifest_before.next_write_timestamp();
+    let copy_offset = manifest_before.next_position();
     let target_prefix = "copy_empty_advanced_target";
     let (target_fragment_factory, target_manifest_factory) = create_s3_factories(
         LogWriterOptions::default(),
@@ -383,7 +389,7 @@ async fn test_copy_empty_with_advanced_manifest() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         copy_offset,
         &target_fragment_publisher,
@@ -407,8 +413,8 @@ async fn test_copy_empty_with_advanced_manifest() {
     );
     assert_eq!(
         manifest_after.initial_offset,
-        Some(manifest_before.next_write_timestamp()),
-        "Initial offset should match source next_write_timestamp"
+        Some(manifest_before.next_position()),
+        "Initial offset should match source next_position"
     );
     assert_eq!(
         manifest_after.next_fragment_seq_no(),
@@ -432,7 +438,7 @@ async fn test_copy_with_large_fragments() {
         snapshot_cache: Arc::new(()),
     };
     init_manifest_factory
-        .init_manifest(&s3wal::Manifest::new_empty("init"))
+        .init_manifest(&s3wal::low_level::Manifest::new_empty("init"))
         .await
         .unwrap();
     let options = LogWriterOptions::default().test_snapshots(SnapshotOptions {
@@ -465,7 +471,10 @@ async fn test_copy_with_large_fragments() {
     )
     .await
     .unwrap();
-    let scrubbed_source = reader.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_source = reader
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     let target_prefix = "copy_large_fragments_target";
     let (target_fragment_factory, target_manifest_factory) = create_s3_factories(
         LogWriterOptions::default(),
@@ -480,7 +489,7 @@ async fn test_copy_with_large_fragments() {
         .make_publisher()
         .await
         .expect("make_publisher should succeed");
-    s3wal::copy(
+    s3wal::low_level::copy(
         &reader,
         LogPosition::default(),
         &target_fragment_publisher,
@@ -496,7 +505,10 @@ async fn test_copy_with_large_fragments() {
     )
     .await
     .unwrap();
-    let scrubbed_target = copied.scrub(s3wal::Limits::default()).await.unwrap();
+    let scrubbed_target = copied
+        .scrub(s3wal::low_level::Limits::default())
+        .await
+        .unwrap();
     assert_eq!(
         scrubbed_source.calculated_setsum, scrubbed_target.calculated_setsum,
         "Large fragment copy should preserve data integrity"

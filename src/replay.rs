@@ -24,8 +24,9 @@ impl Record {
     }
 }
 
-/// A fallible stream of records in increasing position order.
-pub type RecordStream<'a> = stream::BoxStream<'a, Result<Record, Error>>;
+/// A fallible stream of records in increasing position order. The stream
+/// owns its reader and can outlive the handle that created it.
+pub type RecordStream = stream::BoxStream<'static, Result<Record, Error>>;
 
 const MIN_POLL: Duration = Duration::from_millis(25);
 const MAX_POLL: Duration = Duration::from_secs(1);
@@ -79,7 +80,7 @@ impl Replay {
                 let rows = match rows {
                     Err(Error::StorageError(e))
                         if matches!(e.as_ref(), crate::StorageError::NotFound { .. })
-                            && reader.oldest_timestamp().await? > self.next =>
+                            && reader.oldest_position().await? > self.next =>
                     {
                         return Err(Error::GarbageCollected);
                     }
@@ -131,21 +132,19 @@ impl Replay {
             }
             let view = self.view.as_ref().unwrap();
             let manifest = &view.manifest;
-            if self.next < manifest.oldest_timestamp() {
+            if self.next < manifest.oldest_position() {
                 return Err(Error::GarbageCollected);
             }
             crate::metrics::lag(
                 manifest
-                    .next_write_timestamp()
+                    .next_position()
                     .offset()
                     .saturating_sub(self.next.offset()),
             );
             let end = if self.follow {
-                manifest.next_write_timestamp()
+                manifest.next_position()
             } else {
-                *self
-                    .end
-                    .get_or_insert_with(|| manifest.next_write_timestamp())
+                *self.end.get_or_insert_with(|| manifest.next_position())
             };
             if self.next < end {
                 // Bound snapshot traversal and metadata, even on a long log.
@@ -164,8 +163,7 @@ impl Replay {
                         // when the lower bound actually advanced.
                         match reader.refresh_manifest(view).await? {
                             ManifestRefresh::Changed(new)
-                                if new.manifest.oldest_timestamp()
-                                    > manifest.oldest_timestamp() =>
+                                if new.manifest.oldest_position() > manifest.oldest_position() =>
                             {
                                 self.view = Some(*new);
                                 continue;
@@ -202,7 +200,7 @@ fn records(
     next: LogPosition,
     follow: bool,
     view: Option<ManifestAndWitness>,
-) -> RecordStream<'static> {
+) -> RecordStream {
     let replay = Replay {
         reader: reader.for_replay(),
         next,
@@ -222,24 +220,24 @@ fn records(
 
 impl LogReader {
     /// Replay from an inclusive position through the manifest seen on first poll.
-    pub fn replay_from(&self, from: LogPosition) -> RecordStream<'_> {
+    pub fn replay_from(&self, from: LogPosition) -> RecordStream {
         records(self.clone(), from, false, None)
     }
 
     /// Replay from an inclusive position, then follow new publications.
-    pub fn tail_from(&self, from: LogPosition) -> RecordStream<'_> {
+    pub fn tail_from(&self, from: LogPosition) -> RecordStream {
         records(self.clone(), from, true, None)
     }
 
     /// Capture the current end now and follow only subsequent records.
-    pub async fn tail(&self) -> Result<RecordStream<'_>, Error> {
+    pub async fn tail(&self) -> Result<RecordStream, Error> {
         let view = self
             .manifest_and_witness()
             .await?
             .ok_or(Error::UninitializedLog)?;
         Ok(records(
             self.clone(),
-            view.manifest.next_write_timestamp(),
+            view.manifest.next_position(),
             true,
             Some(view),
         ))
@@ -249,27 +247,17 @@ impl LogReader {
 impl S3LogWriter {
     /// Replay from an inclusive position through the manifest seen on first poll.
     /// Fails with [Error::GarbageCollected] if the start has already expired.
-    pub fn replay_from(&self, from: LogPosition) -> RecordStream<'static> {
+    pub fn replay_from(&self, from: LogPosition) -> RecordStream {
         records(self.stream_reader(), from, false, None)
     }
 
     /// Resume at an inclusive checkpoint and keep following new publications.
-    pub fn tail_from(&self, from: LogPosition) -> RecordStream<'static> {
+    pub fn tail_from(&self, from: LogPosition) -> RecordStream {
         records(self.stream_reader(), from, true, None)
     }
 
     /// Capture the current end now and follow new publications. Drop to stop polling.
-    pub async fn tail(&self) -> Result<RecordStream<'static>, Error> {
-        let reader = self.stream_reader();
-        let view = reader
-            .manifest_and_witness()
-            .await?
-            .ok_or(Error::UninitializedLog)?;
-        Ok(records(
-            reader,
-            view.manifest.next_write_timestamp(),
-            true,
-            Some(view),
-        ))
+    pub async fn tail(&self) -> Result<RecordStream, Error> {
+        self.stream_reader().tail().await
     }
 }

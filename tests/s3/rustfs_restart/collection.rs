@@ -4,10 +4,11 @@ use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     ReqwestConnector,
 };
-use s3wal::{
+use s3wal::low_level::{
     prefixed_fragment_path, AppendContention, AppendOutcome, FragmentSeqNo, Garbage,
-    GarbageCollectionOptions, LogPosition, ManifestReader, Storage,
+    GarbageCollectionOptions, ManifestReader, Storage,
 };
+use s3wal::LogPosition;
 use tokio::sync::Notify;
 
 use super::RustFs;
@@ -164,9 +165,9 @@ async fn exercise(server: &mut RustFs) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(manifest.next_write_timestamp().offset(), next);
+        assert_eq!(manifest.next_position().offset(), next);
         assert_eq!(
-            manifest.oldest_timestamp().offset(),
+            manifest.oldest_position().offset(),
             if cut == Cut::Plan { oldest } else { bound }
         );
         assert_eq!(plan(&storage).await.first_to_keep.offset(), bound);

@@ -304,11 +304,7 @@ pub trait ManifestPublisher: Send + Sync + 'static {
     async fn manifest_and_witness(&self) -> Result<ManifestAndWitness, Error>;
     /// Local start for a pin acquired after the previous upload finished.
     async fn next_fragment_start(&self) -> Result<LogPosition, Error> {
-        Ok(self
-            .manifest_and_witness()
-            .await?
-            .manifest
-            .next_write_timestamp())
+        Ok(self.manifest_and_witness().await?.manifest.next_position())
     }
     /// Assign a timestamp for the next fragment that's going to be published on this manifest.
     fn assign_timestamp(&self, record_count: usize) -> Option<FragmentPointer>;
@@ -423,8 +419,8 @@ pub trait ManifestConsumer: Send + Sync + 'static {
             .await?
             .map(|(manifest, witness)| ManifestBoundsAndWitness {
                 bounds: ManifestBounds {
-                    oldest_timestamp: manifest.oldest_timestamp(),
-                    next_write_timestamp: manifest.next_write_timestamp(),
+                    oldest_position: manifest.oldest_position(),
+                    next_position: manifest.next_position(),
                 },
                 witness,
             }))

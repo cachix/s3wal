@@ -370,8 +370,7 @@ impl S3LogWriter {
         let view = manager.latest();
         match self.stream_reader().refresh_manifest(&view).await? {
             ManifestRefresh::Changed(next) => {
-                let advanced =
-                    next.manifest.next_write_timestamp() > view.manifest.next_write_timestamp();
+                let advanced = next.manifest.next_position() > view.manifest.next_position();
                 self.observe_generation(next.manifest.receipt_archive.clone());
                 *manager = manager.fork_at(*next)?;
                 Ok(advanced)

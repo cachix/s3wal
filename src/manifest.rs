@@ -295,6 +295,30 @@ impl Snapshot {
 
 ///////////////////////////////////////////// Manifest /////////////////////////////////////////////
 
+/// The manifest format used by a log. Opening a log preserves its format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StorageFormat {
+    /// Pending keyed writes may expire when records are collected.
+    V5,
+    /// Collection preserves keyed results for published records.
+    V6,
+}
+
+/// Where GC must check for incomplete receipts before retiring records.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum ReceiptCoverage {
+    /// A v5 log may already have retired unresolved writes.
+    #[default]
+    Legacy,
+    /// Every retained winner already has a durable answer.
+    Clean,
+    /// Only the last fragment may need checks on these primary shards.
+    Tail(u64),
+    /// Check these primary shards across the retiring range.
+    Range(u64),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Manifest {
     /// SHA-256 digest of the most recently committed garbage collection plan.
@@ -303,6 +327,9 @@ pub struct Manifest {
     /// Digest of the immutable receipt index on a compacted log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_archive: Option<String>,
+    /// Conservative coverage of any outstanding receipt completions.
+    #[serde(default)]
+    pub(crate) receipt_coverage: ReceiptCoverage,
     #[serde(
         deserialize_with = "super::deserialize_setsum",
         serialize_with = "super::serialize_setsum"
@@ -325,10 +352,19 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Inspect the storage format without exposing receipt bookkeeping.
+    pub fn storage_format(&self) -> StorageFormat {
+        match self.receipt_coverage {
+            ReceiptCoverage::Legacy => StorageFormat::V5,
+            _ => StorageFormat::V6,
+        }
+    }
+
     /// Generate a new manifest that's empty and suitable for initialization.
     pub fn new_empty(writer: &str) -> Self {
         Self {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             setsum: Setsum::default(),
             collected: Setsum::default(),
@@ -441,12 +477,23 @@ impl Manifest {
     /// A valid append advances both the next sequence number and the record offset.
     pub fn can_apply_fragment(&self, fragment: &Fragment) -> bool {
         Some(fragment.seq_no) == self.next_fragment_seq_no()
-            && fragment.start == self.next_write_timestamp()
+            && fragment.start == self.next_position()
             && fragment.start < fragment.limit
     }
 
     /// Modify the manifest to apply the fragment to it.
     pub fn apply_fragment(&mut self, fragment: Fragment) {
+        self.apply_with_shards(fragment, 0);
+    }
+
+    pub(crate) fn apply_with_shards(&mut self, fragment: Fragment, shards: u64) {
+        use ReceiptCoverage::*;
+        self.receipt_coverage = match self.receipt_coverage {
+            Legacy => Legacy,
+            Clean if shards == 0 => Clean,
+            Clean => Tail(shards),
+            Tail(prior) | Range(prior) => Range(prior | shards),
+        };
         self.setsum += fragment.setsum;
         self.acc_bytes = self.acc_bytes.saturating_add(fragment.num_bytes);
         self.fragments.push(fragment);
@@ -471,7 +518,7 @@ impl Manifest {
     }
 
     /// The oldest LogPosition in the manifest.
-    pub fn oldest_timestamp(&self) -> LogPosition {
+    pub fn oldest_position(&self) -> LogPosition {
         let frags = self
             .fragments
             .iter()
@@ -493,7 +540,7 @@ impl Manifest {
     }
 
     /// The LogPosition of the next record to be written.
-    pub fn next_write_timestamp(&self) -> LogPosition {
+    pub fn next_position(&self) -> LogPosition {
         let frags = self
             .fragments
             .iter()
@@ -534,14 +581,14 @@ impl Manifest {
                 return Some(fragment.start);
             }
         }
-        if position == self.next_write_timestamp() {
+        if position == self.next_position() {
             Some(position)
         } else {
             None
         }
     }
 
-    /// Check the root without I/O. Use [crate::LogReader::scrub] with
+    /// Check the root without I/O. Use [crate::low_level::LogReader::scrub] with
     /// unlimited limits to verify the complete sequence through snapshots.
     pub fn scrub(&self) -> Result<ScrubSuccess, Box<ScrubError>> {
         let first = self.initial_seq_no.unwrap_or(FragmentSeqNo::BEGIN);
@@ -601,7 +648,7 @@ impl Manifest {
             return Err(Error::CorruptGarbage("invalid deletion target".into()));
         }
         if self.initial_seq_no != Some(garbage.fragments_to_drop_limit)
-            || self.oldest_timestamp() != garbage.first_to_keep
+            || self.oldest_position() != garbage.first_to_keep
         {
             return Ok(false);
         }
@@ -613,9 +660,24 @@ impl Manifest {
         Ok(true)
     }
 
-    /// Apply the destructive operation specified by the Garbage struct.
+    /// Preview the manifest after collection. This only computes an in-memory
+    /// value. Use [crate::Writer::publish_collection] to complete pending
+    /// receipts and recheck reader cursors before advancing retention.
+    ///
+    /// ```compile_fail
+    /// # use s3wal::low_level::{Garbage, ManifestManager};
+    /// # async fn bypass(manager: &ManifestManager, plan: Garbage) {
+    /// let view = manager.latest();
+    /// let next = view.manifest.apply_garbage(plan).unwrap().unwrap();
+    /// manager.install(Some(&view.witness), &next).await.unwrap();
+    /// # }
+    /// ```
     #[allow(clippy::result_large_err)]
     pub fn apply_garbage(&self, garbage: Garbage) -> Result<Option<Self>, Error> {
+        self.with_garbage(&garbage)
+    }
+
+    pub(crate) fn with_garbage(&self, garbage: &Garbage) -> Result<Option<Self>, Error> {
         if garbage.is_empty() {
             return Err(Error::GarbageCollectionPrecondition(
                 SnapshotPointerOrFragmentIdentifier::Stringy(
@@ -623,7 +685,7 @@ impl Manifest {
                 ),
             ));
         }
-        if self.garbage_applied(&garbage)? {
+        if self.garbage_applied(garbage)? {
             return Ok(None);
         }
         let mut setsum_to_discard = Setsum::default();
@@ -680,18 +742,30 @@ impl Manifest {
         new.collected += garbage.setsum_to_discard;
         new.initial_offset = Some(garbage.first_to_keep);
         new.initial_seq_no = Some(garbage.fragments_to_drop_limit);
+        // The retiring prefix is checked before the CAS. With only one
+        // fragment left, all remaining uncertainty belongs to that tail.
+        new.receipt_coverage = match new.receipt_coverage {
+            ReceiptCoverage::Legacy => ReceiptCoverage::Legacy,
+            _ if new.oldest_position() == new.next_position() => ReceiptCoverage::Clean,
+            ReceiptCoverage::Range(mask)
+                if new.snapshots.is_empty() && new.fragments.len() == 1 =>
+            {
+                ReceiptCoverage::Tail(mask)
+            }
+            coverage => coverage,
+        };
         new.scrub()?;
 
         // Sanity check that new manifest contains valid range of logs
         // From the scrub above we know the manifest is continuous, so we only need to check endpoints
-        if new.oldest_timestamp() > garbage.first_to_keep {
-            tracing::error!("Manifest after garbage collection does not contain the first log to keep: needs logs since position {:?} to be present, but the smallest log postion available is {:?}", garbage.first_to_keep, new.oldest_timestamp());
+        if new.oldest_position() > garbage.first_to_keep {
+            tracing::error!("Manifest after garbage collection does not contain the first log to keep: needs logs since position {:?} to be present, but the smallest log postion available is {:?}", garbage.first_to_keep, new.oldest_position());
             return Err(Error::CorruptManifest(
                 "Manifest corruption detected after GC: missing first log to keep".to_string(),
             ));
         }
-        if new.next_write_timestamp() != self.next_write_timestamp() {
-            tracing::error!("Manifest after garbage collection has a different max log position: expected next log position to be {:?}, but got {:?}", self.next_write_timestamp(), new.next_write_timestamp());
+        if new.next_position() != self.next_position() {
+            tracing::error!("Manifest after garbage collection has a different max log position: expected next log position to be {:?}, but got {:?}", self.next_position(), new.next_position());
             return Err(Error::CorruptManifest(
                 "Manifest corruption detected after GC: next log position mismatch".to_string(),
             ));
@@ -722,8 +796,10 @@ pub enum ManifestRefresh {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestBounds {
-    pub oldest_timestamp: LogPosition,
-    pub next_write_timestamp: LogPosition,
+    #[serde(rename = "oldest_timestamp")]
+    pub oldest_position: LogPosition,
+    #[serde(rename = "next_write_timestamp")]
+    pub next_position: LogPosition,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -845,6 +921,7 @@ mod tests {
         };
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
@@ -889,6 +966,7 @@ mod tests {
         };
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -905,6 +983,7 @@ mod tests {
         assert!(manifest.scrub().is_ok());
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -947,6 +1026,7 @@ mod tests {
         };
         let mut manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::default(),
@@ -965,6 +1045,7 @@ mod tests {
         assert_eq!(
             Manifest {
                 gc_plan_digest: None,
+                receipt_coverage: crate::ReceiptCoverage::Clean,
                 receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
@@ -1042,6 +1123,7 @@ mod tests {
         };
         let mut manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: fragment1.setsum + fragment2.setsum,
@@ -1064,6 +1146,7 @@ mod tests {
         assert_eq!(
             Manifest {
                 gc_plan_digest: None,
+                receipt_coverage: crate::ReceiptCoverage::Clean,
                 receipt_archive: None,
                 writer: "manifest writer 1".to_string(),
                 setsum: Setsum::from_hexdigest(
@@ -1092,6 +1175,7 @@ mod tests {
     fn manifest_limiting_log_position_with_initial_offset() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1102,11 +1186,8 @@ mod tests {
             initial_offset: Some(LogPosition::from_offset(100)),
             initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
-        assert_eq!(
-            manifest.next_write_timestamp(),
-            LogPosition::from_offset(100)
-        );
-        assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
+        assert_eq!(manifest.next_position(), LogPosition::from_offset(100));
+        assert_eq!(manifest.oldest_position(), LogPosition::from_offset(100));
         assert_eq!(
             manifest.next_fragment_seq_no(),
             Some(FragmentSeqNo::from_u64(10))
@@ -1126,6 +1207,7 @@ mod tests {
         };
         let manifest_with_fragment = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1137,11 +1219,11 @@ mod tests {
             initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(
-            manifest_with_fragment.next_write_timestamp(),
+            manifest_with_fragment.next_position(),
             LogPosition::from_offset(200)
         );
         assert_eq!(
-            manifest_with_fragment.oldest_timestamp(),
+            manifest_with_fragment.oldest_position(),
             LogPosition::from_offset(100)
         );
         assert_eq!(
@@ -1154,6 +1236,7 @@ mod tests {
     fn manifest_minimum_log_position_with_initial_offset() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1164,11 +1247,8 @@ mod tests {
             initial_offset: Some(LogPosition::from_offset(100)),
             initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
-        assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
-        assert_eq!(
-            manifest.next_write_timestamp(),
-            LogPosition::from_offset(100)
-        );
+        assert_eq!(manifest.oldest_position(), LogPosition::from_offset(100));
+        assert_eq!(manifest.next_position(), LogPosition::from_offset(100));
         assert_eq!(
             manifest.next_fragment_seq_no(),
             Some(FragmentSeqNo::from_u64(10))
@@ -1184,6 +1264,7 @@ mod tests {
         };
         let manifest_with_fragment = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1195,7 +1276,7 @@ mod tests {
             initial_seq_no: Some(FragmentSeqNo::from_u64(10)),
         };
         assert_eq!(
-            manifest_with_fragment.oldest_timestamp(),
+            manifest_with_fragment.oldest_position(),
             LogPosition::from_offset(100)
         );
         assert_eq!(
@@ -1225,6 +1306,7 @@ mod tests {
 
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1236,17 +1318,15 @@ mod tests {
             initial_seq_no: Some(FragmentSeqNo::from_u64(1)),
         };
 
-        assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(50));
-        assert_eq!(
-            manifest.next_write_timestamp(),
-            LogPosition::from_offset(200)
-        );
+        assert_eq!(manifest.oldest_position(), LogPosition::from_offset(50));
+        assert_eq!(manifest.next_position(), LogPosition::from_offset(200));
     }
 
     #[test]
     fn manifest_serialization_with_initial_offset() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1272,6 +1352,7 @@ mod tests {
 
         let manifest_none = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1293,6 +1374,7 @@ mod tests {
     fn manifest_fragment_operations_with_initial_offset() {
         let mut manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1321,6 +1403,7 @@ mod tests {
 
         let expected_manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: fragment.setsum,
@@ -1360,6 +1443,7 @@ mod tests {
 
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1410,6 +1494,7 @@ mod tests {
 
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1427,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_timestamps_with_initial_offset() {
+    fn manifest_positions_with_initial_offset() {
         let fragment1 = Fragment {
             path: "path1".to_string(),
             seq_no: FragmentSeqNo::from_u64(1),
@@ -1447,6 +1532,7 @@ mod tests {
 
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1458,14 +1544,12 @@ mod tests {
             initial_seq_no: Some(FragmentSeqNo::from_u64(42)),
         };
 
-        assert_eq!(manifest.oldest_timestamp(), LogPosition::from_offset(100));
-        assert_eq!(
-            manifest.next_write_timestamp(),
-            LogPosition::from_offset(200)
-        );
+        assert_eq!(manifest.oldest_position(), LogPosition::from_offset(100));
+        assert_eq!(manifest.next_position(), LogPosition::from_offset(200));
 
         let empty_manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1478,11 +1562,11 @@ mod tests {
         };
 
         assert_eq!(
-            empty_manifest.oldest_timestamp(),
+            empty_manifest.oldest_position(),
             LogPosition::from_offset(500)
         );
         assert_eq!(
-            empty_manifest.next_write_timestamp(),
+            empty_manifest.next_position(),
             LogPosition::from_offset(500)
         );
     }
@@ -1513,6 +1597,7 @@ mod tests {
         };
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "test_writer".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -1609,6 +1694,7 @@ mod tests {
         };
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "manifest writer 1".to_string(),
             setsum: Setsum::from_hexdigest(
@@ -1658,6 +1744,7 @@ mod tests {
         };
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "snapshot-writer".to_string(),
             setsum: snapshot_setsum + fragment.setsum,
@@ -1681,6 +1768,7 @@ mod tests {
     fn manifest_and_witness_serde_round_trip_with_initial_offset() {
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "bootstrap".to_string(),
             setsum: Setsum::default(),
@@ -1716,6 +1804,7 @@ mod tests {
         .unwrap();
         let manifest = Manifest {
             gc_plan_digest: None,
+            receipt_coverage: crate::ReceiptCoverage::Clean,
             receipt_archive: None,
             writer: "gc-writer".to_string(),
             setsum: Setsum::default(),

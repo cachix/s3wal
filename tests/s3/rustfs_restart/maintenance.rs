@@ -9,13 +9,15 @@ use std::{
     time::Duration,
 };
 
+use crate::handles::{open, open_reader};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
-use s3wal::{
-    cleanup_receipt_archive, compact_receipts, open, open_reader, prefixed_fragment_path,
-    FragmentSeqNo, Garbage, LogPosition, Storage,
+use s3wal::low_level::{
+    cleanup_receipt_archive, compact_receipts, prefixed_fragment_path, FragmentSeqNo, Garbage,
+    Storage,
 };
+use s3wal::LogPosition;
 
 use super::{
     process::{pause, Process, WORKER},
@@ -116,7 +118,7 @@ async fn worker(address: SocketAddr, prefix: String, job: Job) {
             .await
             .unwrap(),
         Job::Compact(_) => {
-            s3wal::compact_receipts_with_options(
+            s3wal::low_level::compact_receipts_with_options(
                 &Storage::new(store),
                 &prefix,
                 s3wal::ReceiptCompactionOptions::default()
@@ -177,7 +179,7 @@ async fn check_objects(storage: &Storage, prefix: &str, first: u64, pages: usize
     assert_eq!(crate::receipts::live_receipts(storage, prefix).await, hot);
 }
 
-async fn retry_keys(writer: &s3wal::S3LogWriter, model: &mut Model) {
+async fn retry_keys(writer: &s3wal::low_level::S3LogWriter, model: &mut Model) {
     let ids = (0..COUNT).rev();
     let positions = writer
         .append_keyed(ids.clone().map(entry).collect())

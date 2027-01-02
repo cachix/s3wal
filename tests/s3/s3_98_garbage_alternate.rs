@@ -5,17 +5,17 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use s3wal::{
-    create_s3_factories, Cursor, CursorName, CursorStoreOptions, Error, GarbageCollectionOptions,
-    LogReaderOptions, LogWriter, LogWriterOptions, Manifest, ManifestManagerFactory,
-    S3ManifestManagerFactory,
+use s3wal::low_level::{
+    create_s3_factories, GarbageCollectionOptions, LogReaderOptions, LogWriter, LogWriterOptions,
+    Manifest, ManifestManagerFactory, S3ManifestManagerFactory,
 };
+use s3wal::{Cursor, CursorName, CursorStoreOptions, Error};
 
-type DefaultLogWriter = s3wal::S3LogWriter;
+type DefaultLogWriter = s3wal::low_level::S3LogWriter;
 
 async fn writer_thread(
     writer: Arc<DefaultLogWriter>,
-    storage: Arc<s3wal::storage::Storage>,
+    storage: Arc<s3wal::low_level::storage::Storage>,
     prefix: String,
     mutex: Arc<Mutex<()>>,
     wait: Arc<tokio::sync::Notify>,
@@ -60,7 +60,7 @@ async fn writer_thread(
                         .reader(LogReaderOptions::default())
                         .await
                         .unwrap()
-                        .scrub(s3wal::Limits::default())
+                        .scrub(s3wal::low_level::Limits::default())
                         .await
                         .unwrap();
                     break;

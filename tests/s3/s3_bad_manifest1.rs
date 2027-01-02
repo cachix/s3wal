@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use s3wal::{Garbage, LogPosition, Manifest, Snapshot, SnapshotPointer};
+use s3wal::low_level::{Garbage, Manifest, Snapshot, SnapshotPointer};
+use s3wal::LogPosition;
 
 use crate::mocks::MockManifestPublisher;
-use s3wal::SnapshotCache;
+use s3wal::low_level::SnapshotCache;
 
 struct MockSnapshotCache {
     snapshots: Mutex<HashMap<String, Snapshot>>,

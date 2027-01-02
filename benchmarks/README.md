@@ -2,12 +2,25 @@
 
 Run these commands from the repository root.
 
+For a quick check of [request and byte budgets](../docs/testing.md#check-the-public-api-and-storage-costs)
+across all writer profiles, run the cost tests in memory. With `--nocapture`
+they print fragment and manifest bytes for each payload size.
+
+```sh
+cargo test --locked --features test-support --test s3 costs:: -- --nocapture
+```
+
 To [compare two writer revisions](../docs/testing.md#compare-writer-revisions)
 on one runner, use the manual **Compare writer performance** workflow
 or run `python3 benchmarks/compare.py <baseline-commit>` on Linux.
+The same workload supports 0.1 and 0.2. To check a local redesign against
+committed HEAD without starting RustFS, run
+`python3 benchmarks/compare.py --check --worktree HEAD`.
 
 | Workload | What it measures |
 | --- | --- |
+| [GC with interrupted writers](results.md#gc-with-interleaved-claims-and-interrupted-writers) | Repeated group and fragment reads across interleaved claims |
+| [GC after keyed appends](results.md#preserving-keyed-writes-during-collection) | Full and partial collection on the original writer and on a fresh handle |
 | [Shared receipt pages](results.md#shared-receipt-pages) | Requests, time and stored bytes for independent batches before and after compaction |
 | [Reusing claim pages](results.md#reusing-claim-pages-after-compaction) | Claim PUTs, reads and submitted bytes as the log fills and after retirement |
 | [Sharing batch completion](results.md#sharing-batch-completion) | All PUTs, retained receipt bytes, retries and compaction for eight 128-key batches |

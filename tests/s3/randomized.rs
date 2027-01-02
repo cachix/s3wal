@@ -3,7 +3,8 @@ use crate::gc_recovery::{open, open_with_profile, PREFIX, SMALL_SNAPSHOTS};
 use futures::{future::join_all, stream::BoxStream, TryStreamExt};
 use object_store::{memory::InMemory, path::Path, *};
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-use s3wal::{Error as WalError, Limits, LogPosition, Profile, Storage};
+use s3wal::low_level::{Limits, Storage};
+use s3wal::{Error as WalError, LogPosition, Profile};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -187,7 +188,8 @@ impl Model {
         complete: bool,
     ) {
         let reader = s3wal::open_reader(disk, prefix).await.unwrap();
-        let start = reader.oldest_timestamp().await.unwrap().offset() as usize;
+        let info = reader.info().await.unwrap();
+        let start = info.oldest_position.offset() as usize;
         assert!(
             (lower..=upper).contains(&start),
             "retained from {start}, expected {lower}..={upper}"
@@ -200,6 +202,7 @@ impl Model {
             self.observe(record.data[0], record.position);
             next += 1;
         }
+        assert_eq!(pos(next), info.next_position, "replay disagrees with info");
         assert!(
             self.records[next - 1..].iter().all(Option::is_none),
             "acknowledged record missing at {next}"
@@ -207,7 +210,11 @@ impl Model {
         if complete {
             assert_eq!(next, self.records.len() + 1);
             assert!(self.positions.iter().all(Option::is_some));
-            reader.scrub(Limits::UNLIMITED).await.unwrap();
+            reader
+                .into_low_level()
+                .scrub(Limits::UNLIMITED)
+                .await
+                .unwrap();
         }
     }
 }
@@ -263,11 +270,12 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
             ids.shuffle(&mut rng);
             let link = Link::new(&disk, &mut rng, counts);
             // Only MultiWriter tries to move a displaced group together.
-            let profile = match seed % 3 {
+            let profile = match seed % 5 {
                 0 => Profile::Latency,
                 1 => Profile::MultiWriter,
-                _ if i % 2 == 0 => Profile::Latency,
-                _ => Profile::MultiWriter,
+                2 => [Profile::Latency, Profile::MultiWriter][i % 2],
+                3 => Profile::Throughput,
+                _ => [Profile::Latency, Profile::Throughput, Profile::MultiWriter][i % 3],
             };
             let writer = open_with_profile(
                 &Arc::new(Storage::new(link.clone())),
@@ -298,11 +306,11 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
         let (results, gc, merge, other, cleanup) = tokio::join!(biased;
             join_all(calls),
             collector_link.drive(collector.garbage_collect(&options, None)),
-            compactor.drive(s3wal::compact_receipts(&compact, PREFIX)),
-            s3wal::compact_receipts(&peer, PREFIX),
+            compactor.drive(s3wal::low_level::compact_receipts(&compact, PREFIX)),
+            s3wal::low_level::compact_receipts(&peer, PREFIX),
             async {
                 for _ in 0..pause { tokio::task::yield_now().await; }
-                s3wal::cleanup_receipt_archive(&sweep, PREFIX).await
+                s3wal::low_level::cleanup_receipt_archive(&sweep, PREFIX).await
             },
         );
         if let Some(Err(e)) = gc {
@@ -358,11 +366,13 @@ async fn run(seed: u64, counts: &Arc<Mutex<FaultCounts>>) {
             .await;
         first = cutoff;
         // Retire only a fully retried prefix at a fragment boundary.
-        // Expiration of unresolved receipts is tested in receipt_gc.
+        // Recovery of unresolved receipts during GC is tested in receipt_gc.
         cutoff = base + 1;
     }
-    s3wal::compact_receipts(&clean, PREFIX).await.unwrap();
-    s3wal::cleanup_receipt_archive(&clean, PREFIX)
+    s3wal::low_level::compact_receipts(&clean, PREFIX)
+        .await
+        .unwrap();
+    s3wal::low_level::cleanup_receipt_archive(&clean, PREFIX)
         .await
         .unwrap();
     let audit = open(&clean, "archive").await;

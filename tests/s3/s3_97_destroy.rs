@@ -2,9 +2,9 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::storage::PutOptions;
+use s3wal::low_level::storage::PutOptions;
 
-use s3wal::{
+use s3wal::low_level::{
     create_s3_factories, unprefixed_fragment_path, FragmentSeqNo, LogReaderOptions, LogWriter,
     LogWriterOptions, ManifestManager, SnapshotOptions, ThrottleOptions,
 };
@@ -73,5 +73,5 @@ async fn test_97_destroy() {
     .await
     .unwrap();
 
-    s3wal::destroy(&manifest_manager).await.unwrap();
+    s3wal::low_level::destroy(&manifest_manager).await.unwrap();
 }

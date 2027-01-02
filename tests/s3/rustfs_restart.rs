@@ -6,11 +6,12 @@ use std::{
     time::Duration,
 };
 
+use crate::handles::open_or_initialize;
 use object_store::{aws::AmazonS3Builder, ClientOptions, ObjectStore, RetryConfig};
-use s3wal::{
-    open_or_initialize, prefixed_fragment_path, AppendContention, AppendOutcome, FragmentSeqNo,
-    LogPosition, Storage, StorageError,
+use s3wal::low_level::{
+    prefixed_fragment_path, AppendContention, AppendOutcome, FragmentSeqNo, Storage, StorageError,
 };
+use s3wal::LogPosition;
 use tokio::{
     io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -382,7 +383,7 @@ async fn batch_receipt_survives_restart_without_the_fragment() {
     let mut server = RustFs::start();
     let prefix = "groups";
     let store = server.store(server.address);
-    let writer = s3wal::open(store.clone(), prefix).await.unwrap();
+    let writer = crate::handles::open(store.clone(), prefix).await.unwrap();
     let records: Vec<_> = (0..64).map(|i| (i.to_string(), vec![23])).collect();
     let positions = writer.append_keyed(records.clone()).await.unwrap();
     let end = LogPosition::from_offset(65);
@@ -410,13 +411,13 @@ async fn batch_receipt_survives_restart_without_the_fragment() {
     drop(writer);
     server.boot();
     let store = server.store(server.address);
-    let recovered = s3wal::open(store.clone(), prefix).await.unwrap();
+    let recovered = crate::handles::open(store.clone(), prefix).await.unwrap();
     assert_eq!(
         recovered.append_keyed(records.clone()).await.unwrap(),
         positions
     );
     assert_eq!(recovered.compact_receipts().await.unwrap(), records.len());
-    let audit = s3wal::open(store, prefix).await.unwrap();
+    let audit = crate::handles::open(store, prefix).await.unwrap();
     assert_eq!(audit.append_keyed(records).await.unwrap(), positions);
     assert_eq!(audit.append(vec![42]).await.unwrap(), end);
 }

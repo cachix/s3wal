@@ -2,10 +2,11 @@ use crate::support;
 
 use std::sync::Arc;
 
-use s3wal::{
-    create_s3_factories, Limits, LogPosition, LogReader, LogReaderOptions, LogWriter,
-    LogWriterOptions, SnapshotOptions,
+use s3wal::low_level::{
+    create_s3_factories, Limits, LogReader, LogReaderOptions, LogWriter, LogWriterOptions,
+    SnapshotOptions,
 };
+use s3wal::LogPosition;
 
 #[tokio::test]
 async fn test_83_bootstrap() {

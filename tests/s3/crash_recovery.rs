@@ -2,14 +2,13 @@ pub(crate) mod keyed;
 
 use std::{env, process, time::Duration};
 
+use crate::handles::{open_or_initialize, open_with_profile};
 use futures::future::try_join_all;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
-use s3wal::{
-    open_or_initialize, open_with_profile, prefixed_fragment_path, FragmentSeqNo, LogPosition,
-    Profile, Storage, StorageError,
-};
+use s3wal::low_level::{prefixed_fragment_path, FragmentSeqNo, Storage, StorageError};
+use s3wal::{LogPosition, Profile};
 
 use crate::{common::assert_numbered_replay, support};
 
@@ -221,14 +220,14 @@ async fn invalid_orphan_blocks_recovery_without_changing_the_log() {
     let seq = FragmentSeqNo::from_u64(2);
     // A valid checksum alone is insufficient. The orphan must continue the log.
     for (prefix, start) in [("orders", 2), ("gap", 3)] {
-        s3wal::upload_fragment(
+        s3wal::low_level::upload_fragment(
             &storage,
             prefix,
             seq,
             LogPosition::from_offset(start),
             vec![vec![2], vec![3]],
             None,
-            s3wal::now_micros(),
+            s3wal::testing::now_micros(),
         )
         .await
         .unwrap();
@@ -275,7 +274,7 @@ async fn receipt_compactor_crash() {
         start_watchdog();
         let (prefix, point): (String, Point) = serde_json::from_str(&args).unwrap();
         let store = Storage::new(support::s3_store(endpoint, prefix, point));
-        s3wal::compact_receipts_with_options(
+        s3wal::low_level::compact_receipts_with_options(
             &store,
             "orders",
             s3wal::ReceiptCompactionOptions::default()
@@ -295,7 +294,9 @@ async fn receipt_compactor_crash() {
             ReqwestConnector::default(),
         );
         let store = Storage::new(client.clone());
-        let log = s3wal::open(client.clone(), "orders").await.unwrap();
+        let log = crate::handles::open(client.clone(), "orders")
+            .await
+            .unwrap();
         let entries = vec![("one", vec![1]), ("two", vec![2]), ("three", vec![3])];
         let at = log.append_keyed(entries.clone()).await.unwrap();
         log.close().await.unwrap();
@@ -304,24 +305,29 @@ async fn receipt_compactor_crash() {
             &prefix,
             Point::Merge(n),
         );
-        let manifest = s3wal::Manifest::decode(&store.get(MANIFEST).await.unwrap()).unwrap();
+        let manifest =
+            s3wal::low_level::Manifest::decode(&store.get(MANIFEST).await.unwrap()).unwrap();
         assert_eq!(manifest.receipt_archive.is_some(), n >= 3);
         assert_eq!(
             crate::receipts::live_receipts(&store, "orders").await,
             3 - n.saturating_sub(3)
         );
-        let log = s3wal::open(client.clone(), "orders").await.unwrap();
+        let log = crate::handles::open(client.clone(), "orders")
+            .await
+            .unwrap();
         assert_eq!(log.append_keyed(entries.clone()).await.unwrap(), at);
         log.close().await.unwrap();
         // The first two cuts leave pages before any root exists. Cleanup
         // must fence the failed first proposal before reclaiming them.
-        let count = s3wal::cleanup_receipt_archive(&store, "orders")
+        let count = s3wal::low_level::cleanup_receipt_archive(&store, "orders")
             .await
             .unwrap();
         assert_eq!(count, if n < 3 { n } else { 0 });
-        s3wal::compact_receipts(&store, "orders").await.unwrap();
+        s3wal::low_level::compact_receipts(&store, "orders")
+            .await
+            .unwrap();
         assert_eq!(
-            s3wal::cleanup_receipt_archive(&store, "orders")
+            s3wal::low_level::cleanup_receipt_archive(&store, "orders")
                 .await
                 .unwrap(),
             0
@@ -334,7 +340,7 @@ async fn receipt_compactor_crash() {
                 .len(),
             2
         );
-        let audit = s3wal::open(client, "orders").await.unwrap();
+        let audit = crate::handles::open(client, "orders").await.unwrap();
         assert_eq!(audit.append_keyed(entries).await.unwrap(), at);
         assert_eq!(audit.append(vec![4]).await.unwrap().offset(), 4);
     }

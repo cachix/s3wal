@@ -1,55 +1,18 @@
 //! Exercise durable phase boundaries using separate handles on the same prefix.
-use s3wal::{
-    create_s3_factories, AppendContention, AppendOutcome, Cursor, CursorName, CursorStore, Error,
-    FragmentSeqNo, GarbageCollectionOptions, Limits, LogPosition, LogWriter, LogWriterOptions,
-    ManifestManagerFactory, Profile, S3LogWriter, SnapshotOptions, Storage,
+use s3wal::low_level::{
+    create_s3_factories, AppendContention, AppendOutcome, FragmentSeqNo, GarbageCollectionOptions,
+    Limits, ManifestManagerFactory, S3LogWriter, Storage,
 };
+use s3wal::{Cursor, CursorName, CursorStore, Error, LogPosition, Profile};
 use std::sync::Arc;
 
-pub(super) const PREFIX: &str = "recovery";
+pub(super) use crate::writer_setup::{open_with_profile, PREFIX, SMALL_SNAPSHOTS};
 fn pos(n: u64) -> LogPosition {
     LogPosition::from_offset(n)
 }
 
 pub(super) async fn open(storage: &Arc<Storage>, name: &str) -> S3LogWriter {
     open_with_profile(storage, name, Profile::Latency, SMALL_SNAPSHOTS).await
-}
-
-pub(super) const SMALL_SNAPSHOTS: SnapshotOptions = SnapshotOptions {
-    snapshot_rollover_threshold: 2,
-    fragment_rollover_threshold: 2,
-};
-
-pub(super) async fn open_with_profile(
-    storage: &Arc<Storage>,
-    name: &str,
-    profile: Profile,
-    snapshots: SnapshotOptions,
-) -> S3LogWriter {
-    let options = LogWriterOptions::from(profile).test_snapshots(snapshots);
-    // Opening can recover an orphan and race yet another publication.
-    // Retry only explicit pre-append contention, with a finite budget.
-    let mut retries = 0;
-    loop {
-        let (fragments, manifests) = create_s3_factories(
-            options.clone(),
-            Default::default(),
-            storage.clone(),
-            PREFIX.into(),
-            name.into(),
-            Arc::new(()),
-            Arc::new(()),
-        );
-        match LogWriter::open_or_initialize(options.clone(), name, fragments, manifests, None).await
-        {
-            Err(Error::LogContentionRetry) if retries < 3 => {
-                retries += 1;
-                tokio::task::yield_now().await;
-            }
-            Ok(writer) => return writer,
-            Err(error) => panic!("opening {name} failed: {error:?}"),
-        }
-    }
 }
 
 pub(super) async fn seed(storage: &Arc<Storage>, count: u64) -> S3LogWriter {
@@ -81,7 +44,7 @@ pub(super) async fn replay(storage: &Arc<Storage>, start: u64) -> Vec<u8> {
     let log = open(storage, "audit").await;
     let reader = log.reader(Default::default()).await.unwrap();
     reader.scrub(Limits::UNLIMITED).await.unwrap();
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(start));
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(start));
     let mut values = vec![];
     for fragment in reader.scan(pos(start), Limits::UNLIMITED).await.unwrap() {
         for (position, bytes) in reader.read_records(&fragment).await.unwrap().1 {
@@ -91,7 +54,7 @@ pub(super) async fn replay(storage: &Arc<Storage>, start: u64) -> Vec<u8> {
         }
     }
     assert_eq!(
-        reader.next_write_timestamp().await.unwrap(),
+        reader.next_position().await.unwrap(),
         pos(start + values.len() as u64)
     );
     values
@@ -133,7 +96,7 @@ async fn delayed_collector_must_not_delete_a_successors_plan() {
         .await
         .unwrap();
     // The old wait also cannot cover the new plan's reader grace period.
-    let path = s3wal::Garbage::path(PREFIX);
+    let path = s3wal::low_level::Garbage::path(PREFIX);
     let saved = storage.get_with_e_tag(&path).await.unwrap();
     assert!(matches!(
         first
@@ -142,14 +105,14 @@ async fn delayed_collector_must_not_delete_a_successors_plan() {
         Err(Error::GarbageCollectionPrecondition(_))
     ));
     assert_eq!(storage.get_with_e_tag(&path).await.unwrap(), saved);
-    let fragment = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(3));
+    let fragment = s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(3));
     storage.get(&fragment).await.unwrap();
     next.garbage_collect_phase3_delete_garbage(&gc, &prepared)
         .await
         .unwrap();
     assert!(matches!(
         storage.get(&fragment).await,
-        Err(s3wal::StorageError::NotFound { .. })
+        Err(s3wal::low_level::StorageError::NotFound { .. })
     ));
     assert_eq!(replay(&storage, 6).await, [6, 7, 8]);
 }
@@ -210,7 +173,7 @@ async fn interrupted_reset_is_restored_before_issuing_a_new_plan() -> Result<(),
         .await?
         .unwrap();
     // Simulate a resetter stopping immediately after its conditional PUT.
-    let path = s3wal::Garbage::path(PREFIX);
+    let path = s3wal::low_level::Garbage::path(PREFIX);
     let mut marked: serde_json::Value =
         serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
     marked["resetting"] = serde_json::json!("interrupted");
@@ -273,7 +236,7 @@ async fn identical_saved_plans_are_bound_to_their_store() -> Result<(), Error> {
         .garbage_collect_phase1_compute_garbage(&gc, None)
         .await?
         .unwrap();
-    let path = s3wal::Garbage::path(PREFIX);
+    let path = s3wal::low_level::Garbage::path(PREFIX);
     assert_eq!(
         left.get_with_e_tag(&path).await.unwrap(),
         right.get_with_e_tag(&path).await.unwrap()
@@ -291,7 +254,10 @@ async fn identical_saved_plans_are_bound_to_their_store() -> Result<(), Error> {
         Err(Error::MismatchedLogTarget)
     ));
     right
-        .get(&s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN))
+        .get(&s3wal::low_level::prefixed_fragment_path(
+            PREFIX,
+            FragmentSeqNo::BEGIN,
+        ))
         .await
         .unwrap();
     b.garbage_collect_phase3_delete_garbage(&gc, &local).await?;
@@ -319,7 +285,7 @@ async fn restart_after_manifest_update_finishes_physical_deletion() {
         .await
         .unwrap();
     drop(first);
-    let path = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let path = s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
     assert!(storage.get(&path).await.is_ok());
     let resumed = open(&storage, "resumed").await;
     // A late cursor cannot undo a committed retirement or block its cleanup.
@@ -333,7 +299,7 @@ async fn restart_after_manifest_update_finishes_physical_deletion() {
     resumed.garbage_collect(&gc, Some(pos(2))).await.unwrap();
     assert!(matches!(
         storage.get(&path).await,
-        Err(s3wal::StorageError::NotFound { .. })
+        Err(s3wal::low_level::StorageError::NotFound { .. })
     ));
     assert_eq!(replay(&storage, 2).await, [2, 3, 4, 5, 6, 7, 8]);
 }
@@ -358,10 +324,10 @@ async fn stale_writer_cannot_claim_a_recreated_collected_slot_is_durable() {
         result,
         AppendOutcome::Contended(AppendContention::Indeterminate)
     );
-    let path = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let path = s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
     assert!(matches!(
         storage.get(&path).await,
-        Err(s3wal::StorageError::NotFound { .. })
+        Err(s3wal::low_level::StorageError::NotFound { .. })
     ));
 
     // Simulate another stale writer dying just after the PUT. A reader
@@ -376,7 +342,7 @@ async fn stale_writer_cannot_claim_a_recreated_collected_slot_is_durable() {
 }
 
 async fn upload(storage: &Storage, seq: u64, value: u8) {
-    s3wal::upload_fragment(
+    s3wal::low_level::upload_fragment(
         storage,
         PREFIX,
         FragmentSeqNo::from_u64(seq),
@@ -414,14 +380,14 @@ async fn sweep_uses_persisted_bounds_and_preserves_recovery_and_foreign_keys() {
     upload(&storage, 1, 91).await;
     upload(&storage, 2, 92).await;
     upload(&storage, 13, 13).await;
-    let key = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
+    let key = s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN);
     let untouched = [
-        s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::ZERO),
-        s3wal::prefixed_fragment_path("recovery-other", FragmentSeqNo::BEGIN),
+        s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::ZERO),
+        s3wal::low_level::prefixed_fragment_path("recovery-other", FragmentSeqNo::BEGIN),
         key.replace("Bucket=0000000000000000", "Bucket=0000000000001000"),
         key.replace("/log/", "/log/nested/"),
         key.replace("0000000000000001.s3wal", "1.s3wal"),
-        s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(15)),
+        s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(15)),
     ];
     for path in &untouched {
         storage
@@ -455,7 +421,7 @@ pub(super) async fn check_sparse_sweep(storage: Storage) {
         Arc::new(()),
         Arc::new(()),
     );
-    let mut manifest = s3wal::Manifest::new_empty("seed");
+    let mut manifest = s3wal::low_level::Manifest::new_empty("seed");
     manifest.initial_offset = Some(pos(FIRST));
     manifest.initial_seq_no = Some(FragmentSeqNo::from_u64(FIRST));
     manifests.init_manifest(&manifest).await.unwrap();
@@ -469,7 +435,8 @@ pub(super) async fn check_sparse_sweep(storage: Storage) {
     assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 4);
     assert_eq!(writer.cleanup_retired_fragments().await.unwrap(), 0);
     assert_eq!(replay(&storage, FIRST).await, [42, 43]);
-    let future = s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(FIRST + 4096));
+    let future =
+        s3wal::low_level::prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(FIRST + 4096));
     assert!(storage.get(&future).await.is_ok());
 }
 
@@ -496,12 +463,13 @@ async fn sweep_after_interrupted_gc_while_writer_appends() {
         Arc::new(()),
         Arc::new(()),
     );
-    let collector = s3wal::GarbageCollector::open(Default::default(), fragments, manifests)
-        .await
-        .unwrap();
+    let collector =
+        s3wal::low_level::GarbageCollector::open(Default::default(), fragments, manifests)
+            .await
+            .unwrap();
     // A manual reset must not discard the snapshot deletes still owed
     // by this committed plan, even when a sweep can remove the fragments.
-    let path = s3wal::Garbage::path(PREFIX);
+    let path = s3wal::low_level::Garbage::path(PREFIX);
     let before = storage.get(&path).await.unwrap();
     assert!(matches!(
         collector.garbage_collect_phase0_reset_garbage(&gc).await,
@@ -540,7 +508,7 @@ async fn sweep_rejects_a_boundary_inside_a_live_snapshot() {
     upload(&storage, 1, 91).await;
     let path = format!("{PREFIX}/manifest/MANIFEST");
     let bytes = storage.get(&path).await.unwrap();
-    let mut root = s3wal::Manifest::decode(&bytes).unwrap();
+    let mut root = s3wal::low_level::Manifest::decode(&bytes).unwrap();
     assert_eq!(root.initial_seq_no, Some(FragmentSeqNo::from_u64(3)));
     assert!(!root.snapshots.is_empty());
     root.initial_seq_no = Some(FragmentSeqNo::from_u64(4));
@@ -553,7 +521,10 @@ async fn sweep_rejects_a_boundary_inside_a_live_snapshot() {
         Err(Error::CorruptManifest(_))
     ));
     assert!(storage
-        .get(&s3wal::prefixed_fragment_path(PREFIX, FragmentSeqNo::BEGIN))
+        .get(&s3wal::low_level::prefixed_fragment_path(
+            PREFIX,
+            FragmentSeqNo::BEGIN
+        ))
         .await
         .is_ok());
     storage
@@ -573,8 +544,9 @@ async fn write_stream(storage: &Arc<Storage>, name: &str, base: u8) -> Vec<(LogP
                 .await
                 .unwrap()
                 .manifest
-                .next_write_timestamp();
-            let opts = s3wal::AppendOptions::default().with_required_fragment_start(position);
+                .next_position();
+            let opts =
+                s3wal::low_level::AppendOptions::default().with_required_fragment_start(position);
             tokio::task::yield_now().await;
             match writer
                 .append_with_options_outcome(vec![value], Some(opts))
@@ -747,7 +719,7 @@ async fn split_promotes_the_only_surviving_child() {
             .get(&format!("{PREFIX}/{}", parent.path_to_snapshot))
             .await
             .unwrap();
-        let tree: s3wal::Snapshot = serde_json::from_slice(&bytes).unwrap();
+        let tree: s3wal::low_level::Snapshot = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(tree.snapshots.len(), 2);
 
         let gc = GarbageCollectionOptions::default();
@@ -756,8 +728,11 @@ async fn split_promotes_the_only_surviving_child() {
             .await
             .unwrap()
             .is_some());
-        let bytes = storage.get(&s3wal::Garbage::path(PREFIX)).await.unwrap();
-        let plan: s3wal::Garbage = serde_json::from_slice(&bytes).unwrap();
+        let bytes = storage
+            .get(&s3wal::low_level::Garbage::path(PREFIX))
+            .await
+            .unwrap();
+        let plan: s3wal::low_level::Garbage = serde_json::from_slice(&bytes).unwrap();
         let root = plan.snapshot_for_root.unwrap();
         assert_eq!(plan.snapshots_to_make.len(), usize::from(cutoff == 4));
         if cutoff == 3 {
@@ -809,7 +784,7 @@ async fn long_lived_collector_follows_peer_appends() -> Result<(), Error> {
                 .await?
                 .unwrap();
             collector.garbage_collect(&gc, None).await?;
-            assert_eq!(reader.oldest_timestamp().await?, next, "{profile:?}");
+            assert_eq!(reader.oldest_position().await?, next, "{profile:?}");
             assert!(storage
                 .list_prefix(&format!("{PREFIX}/log"))
                 .await
@@ -906,8 +881,8 @@ async fn collecting_every_record_must_preserve_the_next_recoverable_slot() {
         .unwrap()
         .expect("expected a collection plan");
     upload(&storage, 2, 42).await;
-    let path = s3wal::Garbage::path(PREFIX);
-    let mut plan: s3wal::Garbage =
+    let path = s3wal::low_level::Garbage::path(PREFIX);
+    let mut plan: s3wal::low_level::Garbage =
         serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
     plan.fragments_to_drop_limit = FragmentSeqNo::from_u64(3);
     storage
@@ -924,7 +899,7 @@ async fn collecting_every_record_must_preserve_the_next_recoverable_slot() {
             .await,
         Err(Error::GarbageCollectionPrecondition(_))
     ));
-    assert_eq!(reader.oldest_timestamp().await.unwrap(), pos(1));
+    assert_eq!(reader.oldest_position().await.unwrap(), pos(1));
     assert_eq!(replay(&storage, 1).await, [1, 42]);
 }
 
@@ -932,12 +907,12 @@ async fn collecting_every_record_must_preserve_the_next_recoverable_slot() {
 async fn stale_collector_cannot_block_gc_after_two_retirements() -> Result<(), Error> {
     let store = crate::support::store();
     let storage = Storage::new(store.clone());
-    let current = s3wal::open(store.clone(), PREFIX).await?;
+    let current = crate::handles::open(store.clone(), PREFIX).await?;
     let gc = Default::default();
     for i in 1..=4 {
         current.append(vec![i]).await?;
     }
-    let stale = s3wal::open(store.clone(), PREFIX).await?;
+    let stale = crate::handles::open(store.clone(), PREFIX).await?;
     let reader = current.reader(Default::default()).await?;
     let mut previous_clear = None;
     for offset in [2, 3] {
@@ -945,20 +920,23 @@ async fn stale_collector_cannot_block_gc_after_two_retirements() -> Result<(), E
             .update_intrinsic_cursor(pos(offset), offset, "reader", false)
             .await?;
         current.garbage_collect(&gc, None).await?;
-        assert_eq!(reader.oldest_timestamp().await?, pos(offset));
-        let clear = storage.get(&s3wal::Garbage::path(PREFIX)).await.unwrap();
+        assert_eq!(reader.oldest_position().await?, pos(offset));
+        let clear = storage
+            .get(&s3wal::low_level::Garbage::path(PREFIX))
+            .await
+            .unwrap();
         // Content-based ETags must also distinguish these two empty plans.
         assert_ne!(previous_clear.as_ref(), Some(&clear));
         previous_clear = Some(clear);
     }
     stale.garbage_collect(&gc, None).await?;
-    assert_eq!(reader.oldest_timestamp().await?, pos(3));
-    let fresh = s3wal::open(store, PREFIX).await?;
+    assert_eq!(reader.oldest_position().await?, pos(3));
+    let fresh = crate::handles::open(store, PREFIX).await?;
     reader
         .update_intrinsic_cursor(pos(5), 5, "reader", false)
         .await?;
     fresh.garbage_collect(&gc, None).await?;
-    assert_eq!(reader.oldest_timestamp().await?, pos(5));
+    assert_eq!(reader.oldest_position().await?, pos(5));
     Ok(())
 }
 
