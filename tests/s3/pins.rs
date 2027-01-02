@@ -153,8 +153,8 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
         let reader = log.reader(Default::default()).await.unwrap();
         let retired = log.acquire_fragment_pin(1).await.unwrap();
 
-        // Advance the peer between planning and publication so the
-        // conditional GC update loses and the writer reopens.
+        // A tail extension alone lets GC rebase. Have the peer cancel the
+        // plan with a stricter bound so publication retires the writer.
         let cutoff = reader.next_position().await.unwrap();
         reader
             .update_intrinsic_cursor(cutoff, 1, "reader", false)
@@ -168,10 +168,15 @@ async fn retired_pin_cannot_disrupt_a_recovered_writer() {
             .unwrap()
             .unwrap();
         assert_eq!(peer.append(vec![2]).await.unwrap(), cutoff);
+        assert!(peer
+            .garbage_collect_phase1_compute_garbage(&gc, Some(LogPosition::from_offset(1)))
+            .await
+            .unwrap()
+            .is_none());
         assert!(matches!(
             log.garbage_collect_phase2_update_manifest(&gc, &prepared)
                 .await,
-            Err(Error::LogContentionFailure)
+            Err(Error::GarbageCollectionPrecondition(_))
         ));
 
         let fresh = log.acquire_fragment_pin(1).await.unwrap();

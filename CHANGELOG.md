@@ -19,6 +19,7 @@ before creating new logs with 0.2.0. Existing v5 logs stay on v5.
 | `append_with_options_outcome(data, None)` | Use `writer.append(data)` and `Error::retry_advice`. Typed outcomes remain available on low-level writers. |
 | `garbage_collect(&options, None)` | `writer.garbage_collect()`. Custom retry settings and `ThrottleOptions` are in `s3wal::low_level`. |
 | Split GC phases 1, 2 and 3 | `writer.prepare_collection(keep_at_least)`, `writer.publish_collection(&plan)`, `writer.finish_collection(&plan)`. |
+| `ManifestManager::install` | Removed. Use `initialize_from_manifest` for a new log and `writer.publish_collection(&plan)` to advance retention on an existing log. |
 | `CursorName<'_>`, `witness.cursor` | `CursorName` owns its name. Read the checkpoint through `witness.cursor()`. |
 | Factories, storage, generic handles, scans, pins, raw maintenance functions | Import from `s3wal::low_level`. Convert an open handle with `into_low_level()`. |
 | Manifest literals | Construct with `low_level::Manifest::new_empty(writer)`. Inspect the format via `manifest.storage_format()` or `reader.storage_format().await?`. |

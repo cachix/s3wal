@@ -660,7 +660,18 @@ impl Manifest {
         Ok(true)
     }
 
-    /// Apply the destructive operation specified by the Garbage struct.
+    /// Preview the manifest after collection. This only computes an in-memory
+    /// value. Use [crate::Writer::publish_collection] to complete pending
+    /// receipts and recheck reader cursors before advancing retention.
+    ///
+    /// ```compile_fail
+    /// # use s3wal::low_level::{Garbage, ManifestManager};
+    /// # async fn bypass(manager: &ManifestManager, plan: Garbage) {
+    /// let view = manager.latest();
+    /// let next = view.manifest.apply_garbage(plan).unwrap().unwrap();
+    /// manager.install(Some(&view.witness), &next).await.unwrap();
+    /// # }
+    /// ```
     #[allow(clippy::result_large_err)]
     pub fn apply_garbage(&self, garbage: Garbage) -> Result<Option<Self>, Error> {
         self.with_garbage(&garbage)

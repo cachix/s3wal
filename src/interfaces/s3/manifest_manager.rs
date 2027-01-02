@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::storage::{ETag, PutMode, PutOptions, SnapshotCreate, Storage, StorageError};
+use crate::storage::{ETag, PutOptions, SnapshotCreate, Storage, StorageError};
 use setsum::Setsum;
 use tracing::Instrument;
 
@@ -621,7 +621,7 @@ impl ManifestManager {
                 return Err(Error::LogContentionFailure);
             }
         }
-        self.try_install(Some(&work.base.witness), &work.next).await
+        self.try_install(work).await
     }
 
     fn cursor_store(&self) -> CursorStore {
@@ -665,7 +665,7 @@ impl ManifestManager {
         Self::initialize_from_manifest(options, storage, prefix, initial).await
     }
 
-    /// Initialize the log with an empty manifest.
+    /// Create a log from an initial manifest. Fails if the manifest already exists.
     #[tracing::instrument(skip(storage))]
     pub async fn initialize_from_manifest(
         _: &LogWriterOptions,
@@ -710,21 +710,14 @@ impl ManifestManager {
         super::manifest_refresh(options, storage, prefix, e_tag).await
     }
 
-    /// Install a manifest to object storage.
-    pub async fn install(&self, current: Option<&ETag>, new: &Manifest) -> Result<ETag, Error> {
-        self.try_install(current, new)
-            .await?
-            .ok_or(Error::LogContentionFailure)
-    }
-
+    // Keep updates behind publication so a caller cannot advance retention
+    // without completing receipts and reserving the cursor cutoff.
     // None means a definite rejection. A missing ETag or an earlier
     // transport failure leaves publication ambiguous.
-    #[tracing::instrument(name = "install", skip(self, new))]
-    async fn try_install(
-        &self,
-        current: Option<&ETag>,
-        new: &Manifest,
-    ) -> Result<Option<ETag>, Error> {
+    #[tracing::instrument(name = "install", skip(self, work))]
+    async fn try_install(&self, work: &Work) -> Result<Option<ETag>, Error> {
+        let current = &work.base.witness;
+        let new = &work.next;
         let exp_backoff = crate::ExponentialBackoff::from(self.throttle);
         tracing::info!(
             "installing manifest at {} {:?} {:?}",
@@ -734,7 +727,7 @@ impl ManifestManager {
         );
         let path = crate::manifest::manifest_path(&self.prefix);
         let payload = object_store::PutPayload::from(new.encode()?);
-        let options = PutOptions::from(current.map_or(PutMode::Create, ETag::update));
+        let options = PutOptions::from(current.update());
         let mut retry_count = 0;
         loop {
             match self

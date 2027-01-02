@@ -348,8 +348,7 @@ async fn seeded_recovery() {
     }
 }
 
-#[tokio::test]
-async fn unresolved_key_is_never_reissued_after_gc() {
+async fn crash_before_receipt_completion() -> Arc<Network> {
     let store = Arc::new(Network::default());
     let writer = open(store.clone(), "log").await.unwrap();
     *store.cut.lock().unwrap() = Some(Cut {
@@ -364,6 +363,12 @@ async fn unresolved_key_is_never_reissued_after_gc() {
     }
     drop(pending);
     drop(writer);
+    store
+}
+
+#[tokio::test]
+async fn unresolved_key_is_never_reissued_after_gc() {
+    let store = crash_before_receipt_completion().await;
     let recovered = open(store, "log").await.unwrap();
     recovered.append(vec![2]).await.unwrap();
     collect(&recovered, 2).await;
@@ -380,6 +385,50 @@ async fn unresolved_key_is_never_reissued_after_gc() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn low_level_collection_completes_the_last_pending_receipt() {
+    use s3wal::low_level::{Garbage, ManifestManager, ManifestPublisher, Storage};
+
+    let store = crash_before_receipt_completion().await;
+    let collector = open(store.clone(), "log").await.unwrap();
+    collector
+        .reader()
+        .into_low_level()
+        .update_intrinsic_cursor(pos(2), 2, "model", false)
+        .await
+        .unwrap();
+    let prepared = collector.prepare_collection(None).await.unwrap().unwrap();
+
+    // An independent publisher must repair the receipt even when the
+    // planned manifest will contain no remaining fragments.
+    let manager = ManifestManager::new(
+        Default::default(),
+        Default::default(),
+        Arc::new(Storage::new(store.clone())),
+        "log".into(),
+        "publisher".into(),
+        Arc::new(()),
+        Arc::new(()),
+    )
+    .await
+    .unwrap();
+    let plan = Garbage::new(&manager.latest().manifest, &(), &manager, pos(2))
+        .await
+        .unwrap()
+        .unwrap();
+    manager.apply_garbage(plan).await.unwrap();
+    collector.finish_collection(&prepared).await.unwrap();
+    collector.close().await.unwrap();
+
+    let recovered = open(store, "log").await.unwrap();
+    assert_eq!(recovered.reader().oldest_position().await.unwrap(), pos(2));
+    assert_eq!(
+        recovered.append_once("lost", vec![42]).await.unwrap(),
+        pos(1)
+    );
+    assert_eq!(recovered.reader().next_position().await.unwrap(), pos(2));
 }
 
 #[tokio::test]
