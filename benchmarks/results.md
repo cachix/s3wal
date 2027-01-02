@@ -5,6 +5,120 @@ Run all commands from the repository root. Results depend on the machine,
 backend and simulated latency. The older MinIO measurements are included
 for historical comparison.
 
+## Preserving keyed writes during collection
+
+Collecting four batches of 128 keys took **14 HTTP requests** with the
+original writer and **16** with a fresh collector, down from 81 in both
+cases. The writer can reuse its proof that it completed the tail. A
+fresh collector read one claim page and one immutable group.
+
+The [workload](../tests/s3/costs.rs) appends 4 KiB per record under
+decimal keys starting at zero. It advances the cursor, times GC alone,
+then reopens and retries every key to check its original position.
+Partial GC retires the first three of four batches. The baseline uses
+the earlier v6 implementation that scanned all marked pages. Both
+versions use the same fragment format and one manifest bitmap.
+
+| Keyed appends | GC handle | HTTP requests before / after | Median ms before / after |
+| --- | --- | ---: | ---: |
+| 16 × 1 | Original | 26 / 14 | 153 / 136 |
+| 16 × 1 | Fresh | 26 / 15 | 159 / 136 |
+| 4 × 128 | Original | 81 / 14 | 251 / 145 |
+| 4 × 128 | Fresh | 81 / 16 | 220 / 138 |
+| 4 × 128, partial GC | Original | 80 / 14 | 209 / 121 |
+| 4 × 128, partial GC | Fresh | 80 / 14 | 219 / 121 |
+
+The [raw results](receipt-gc.csv) include three runs per configuration
+using debug builds, local RustFS 1.0.1 on tmpfs, two logical CPUs and
+5 ms of added delay per GC request. Each trial used a fresh prefix.
+Request counts repeated exactly. The sets of trials ran separately on
+a shared host, so the timing differences are indicative.
+
+Reopening the writer before every append loses its local proof. With
+four 128-key batches, one page identified four groups covering the
+entire range. Full GC took 19 requests and partial GC took 18. With
+16 single-key appends there were no shared groups and GC took 26
+requests. These results depend on the key distribution. A gap in group
+coverage can require scanning all 64 primaries plus overflow pages.
+
+Run the current version with the following command. Set
+`S3WAL_BENCH_REOPEN=1` to reopen between appends. The CSV column
+`cold` indicates a separate handle for GC.
+
+```sh
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 nice -n 16 taskset -c 0-1 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+  --test s3 -- --ignored --exact costs::receipt_gc_workloads --nocapture
+```
+
+### GC with interleaved claims and interrupted writers
+
+With four interrupted 128-key batches, GC read **four fragments** and
+made 154 HTTP requests. The previous scan read those same fragments
+394 times and made 1,324 requests. Both scans visited 64 primary pages.
+The improvement comes from reusing verified uploads across those pages.
+
+The [interleaved workload](../tests/s3/receipt_gc/groups.rs) reopens
+the writer before each batch and uses 4 KiB records. In the interrupted
+cases it cancels every write after manifest publication and before
+storing the shared receipt. A fresh collector retires the entire log.
+Another handle retries every key, checks all original positions and
+checks that the log did not grow.
+
+| Batches × keys | Interrupted | Group GETs before / after | Fragment GETs before / after | HTTP requests before / after | GC ms before / after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 16 × 32 | No | 381 / 16 | 0 / 0 | 459 / 94 | 3,473 / 352 |
+| 2 × 128 | Yes | 124 / 2 | 124 / 2 | 514 / 148 | 4,377 / 992 |
+| 4 × 128 | Yes | 394 / 4 | 394 / 4 | 1,324 / 154 | 11,521 / 1,068 |
+| 16 × 32 | Yes | 483 / 16 | 483 / 16 | 1,591 / 190 | 13,104 / 1,351 |
+
+The [raw results](receipt-gc-interleaved.csv) compare the previous v6
+scan with a four-group cache and one decoded fragment against a scan
+with 32 group entries and up to 32 verified slots. Each slot keeps
+digests instead of record bodies. Group GET counts include misses.
+Evictions can cause repeated reads when the working set is larger.
+
+These debug builds used local RustFS 1.0.1 on tmpfs, two logical CPUs
+and 5 ms of added delay per GC request. The baseline ran once. The
+updated build ran three times with identical request counts. The table
+uses its median elapsed time. Only GC was timed. The runs used separate
+fresh prefixes on a shared machine.
+
+```sh
+TMPDIR=/dev/shm S3WAL_BENCH_RTT_MS=5 nice -n 16 taskset -c 0-1 \
+  bash benchmarks/rustfs.sh cargo test --locked --features test-support \
+  --test s3 -- --ignored --exact receipt_gc::groups::interleaved_gc_workloads --nocapture
+```
+
+### Append overhead
+
+The [retirement cost test](../tests/s3/costs.rs) compares one append on
+an empty v5 or v6 log followed by collection on the same writer. It
+counts logical object-store requests in memory with 4 KiB per record.
+The ordinary append contains one record. Keyed calls use `append_keyed`
+with decimal keys starting at zero. All callers finish before GC starts.
+
+| Keys | Append PUTs in either format | Fragment + manifest bytes v5 / v6 |
+| ---: | ---: | ---: |
+| 0 | 2 | 4,302 / 4,302 |
+| 1 | 4 | 4,302 / 4,310 |
+| 16 | 26 | 65,802 / 65,810 |
+| 128 | 62 | 525,002 / 525,010 |
+
+Neither collector read fragments or accessed receipts in these runs.
+In the [128-key cancellation test](../tests/s3/receipt_gc/groups.rs),
+GC issued one group GET. It also read the fragment once when the
+publisher stopped before storing the group, and skipped the fragment
+when the group existed.
+
+The byte column excludes claim and group bodies. A partial set of
+shards costs eight bytes per manifest rewrite, regardless of the number
+of fragments or keys. An empty set and the full set fit in the flags.
+
+```sh
+cargo test --locked --features test-support --test s3 retirement_uses_a_fixed_shard_mask -- --nocapture
+```
+
 ## Shared receipt pages
 
 A 2,048-key append followed by one compaction took **264 HTTP requests**
@@ -2380,6 +2494,73 @@ respectively. Median p99 was still 3.54 and 10.35 seconds. Host load
 varied, and these small local samples do not establish a speedup.
 
 ## Collection contention
+
+### Following an append during receipt repair
+
+When replacing a prior reservation, the collector now uses a conditional
+GET in place of a manifest HEAD. If the tail advanced, it can recheck
+the deletion plan and reserve the newer manifest without repeating the
+receipt scan. The baseline uses the same v6 receipt checks and returns
+contention when the HEAD finds a different ETag.
+
+Four writers ran on loopback RustFS 1.0.1. With 5 ms added per request,
+we ran each workload twice per version, reversing the order in the second
+pair. Each run covered 12 rounds and 108 keys. The 30 ms check used one
+pair of six rounds and 54 keys. Counts include all clients during the
+write and collection loop. Each cell gives totals before / after.
+
+| Workload | Added delay | GC retries | Rejected GC manifest PUTs | HTTP requests |
+| --- | ---: | ---: | ---: | ---: |
+| Shared client, default snapshots | 5 ms | 28 / 15 | 4 / 15 | 6,270 / 5,245 |
+| Independent clients, small snapshots | 5 ms | 22 / 9 | 2 / 7 | 5,584 / 5,291 |
+| Shared client, small snapshots | 5 ms | 22 / 7 | 2 / 5 | 5,741 / 5,010 |
+| Independent clients, small snapshots | 30 ms | 4 / 2 | 1 / 1 | 1,279 / 1,491 |
+
+GC advanced every round and writers made no batch retries. More attempts
+reached the final conditional PUT, where a competing append can still
+win. Across the 5 ms runs GC retries fell 57% and HTTP requests fell 12%.
+The single higher-delay pair used more requests despite fewer retries.
+These short runs on a shared host do not establish a latency improvement.
+
+```sh
+S3WAL_STRESS_ROUNDS=12 S3WAL_BENCH_RTT_MS=5 bash benchmarks/rustfs.sh \
+  cargo test --locked --test s3 -- --test-threads=1 --nocapture \
+  continuous_keyed_default_snapshots continuous_keyed_independent_clients \
+  continuous_keyed_writes_with_collection
+```
+
+### A writer wins the final GC manifest write
+
+An append can invalidate the reservation between the registry write
+and the final manifest PUT. GC now makes one more conditional attempt
+when the store explicitly rejects the first write and the same plan
+still applies to a newer tail. It rechecks the reservation and the saved
+plan. The [race tests](../tests/s3/receipt_gc.rs) also force a second
+conflict and a reader registration during the retry.
+
+We compared four approaches against the implementation that already
+[follows appends during repair](#following-an-append-during-receipt-repair).
+Each row has its own baseline. The three workloads above ran on loopback
+RustFS 1.0.1 with 5 ms added per request, four writers and two pairs
+in opposite orders. We used 12 rounds per workload, except for the first
+reservation experiment which used four. Each cell gives baseline / trial.
+
+| Approach | Rejected GC manifest PUTs | Caller GC retries | HTTP requests |
+| --- | ---: | ---: | ---: |
+| Check the manifest again after adopting a newer tail | 16 / 13 | 21 / 20 | 14,225 / 14,440 |
+| Check again when the tail appeared unchanged | 17 / 15 | 25 / 22 | 14,914 / 14,818 |
+| Check before the first reservation too | 8 / 6 | 10 / 10 | 4,824 / 4,766 |
+| Retry once after a confirmed rejection | 24 / 26 | 31 / 10 | 15,755 / 14,638 |
+
+We kept the bounded retry. It adds no requests to a successful first
+attempt. In its 72 rounds, 13 calls recovered from a rejected write
+without restarting GC. The total number of rejected writes rose by two.
+GC advanced every round and writers made no batch retries.
+
+One six-round pair with independent clients and 30 ms of added delay
+had two caller retries in each version. The baseline issued 1,383 HTTP
+requests and the bounded retry issued 1,398. The number of conflicts
+varies with scheduling, so these runs give no consistent latency estimate.
 
 ### Snapshot rollover during collection
 

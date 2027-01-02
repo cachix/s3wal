@@ -2511,3 +2511,286 @@ async fn scale_recovery_requests() {
         assert_eq!(replay(&store, 1).await, [42]);
     }
 }
+
+#[tokio::test]
+async fn gc_completes_an_orphaned_atomic_batch_after_collector_restart() {
+    let (gate, store) = network();
+    let writer = open(&store, "original").await;
+    let batch = || vec![vec![1], vec![2]];
+    // Lose the publisher before it installs the descriptor. Recovery must
+    // cover every shard since the fragment does not identify its keys.
+    drop(
+        gate.hold(At::BeforeManifest, writer.append_many_once("pair", batch()))
+            .await,
+    );
+    drop(writer);
+    let helper = open(&store, "recover").await;
+    assert_eq!(helper.append(vec![3]).await.unwrap(), pos(3));
+    assert_eq!(
+        s3wal::testing::coverage(&helper.manifest_and_witness().await.unwrap().manifest),
+        s3wal::testing::ReceiptCoverage::Range(u64::MAX)
+    );
+    // Stop the collector after the receipt PUT, before the manifest CAS.
+    drop(gate.hold(At::Updated, collect(&helper, 3)).await);
+    drop(helper);
+    let peer = open(&store, "resume").await;
+    assert_eq!(peer.compact_receipts().await.unwrap(), 1);
+    peer.garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    let audit = open(&store, "audit").await;
+    assert_eq!(
+        audit.append_many_once("pair", batch()).await.unwrap(),
+        pos(1)
+    );
+    assert!(matches!(
+        audit.append_once("pair", vec![1]).await,
+        Err(s3wal::Error::IdempotencyConflict)
+    ));
+    assert_eq!(replay(&store, 3).await, [3]);
+}
+
+#[tokio::test]
+async fn bad_pending_fragment_stops_gc_before_retirement_and_repair_can_resume() {
+    let (_, store, peer) = setup().await;
+    let path = prefixed_fragment_path(PREFIX, FragmentSeqNo::from_u64(2));
+    let bytes = store.get(&path).await.unwrap();
+    let mut broken = (*bytes).clone();
+    broken[48] ^= 1;
+    let n = broken.len() - 4;
+    let crc = crc32fast::hash(&broken[..n]);
+    broken[n..].copy_from_slice(&crc.to_be_bytes());
+    store
+        .put_bytes(&path, broken, Default::default())
+        .await
+        .unwrap();
+    advance_cursor(&peer, 4).await;
+    assert!(matches!(
+        peer.garbage_collect(&Default::default(), None).await,
+        Err(s3wal::Error::CorruptFragment(_))
+    ));
+    assert_eq!(
+        peer.reader(Default::default())
+            .await
+            .unwrap()
+            .oldest_position()
+            .await
+            .unwrap(),
+        pos(1)
+    );
+    store
+        .put_bytes(&path, bytes.as_ref().clone(), Default::default())
+        .await
+        .unwrap();
+    let helper = open(&store, "resume").await;
+    helper
+        .garbage_collect(&Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(helper.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(helper.append_once("b", vec![7]).await.unwrap(), pos(3));
+}
+
+#[tokio::test]
+async fn gc_rechecks_a_winning_row_archived_during_its_completion() {
+    let (gate, store, peer) = setup().await;
+    let helper = open(&store, "helper").await;
+    let pending = gate.hold(At::BeforeReceiptUpdate, collect(&peer, 4)).await;
+    assert_eq!(helper.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(helper.append_once("b", vec![7]).await.unwrap(), pos(3));
+    helper.compact_receipts().await.unwrap();
+    gate.resume.notify_one();
+    pending.await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("a", vec![7]).await.unwrap(), pos(2));
+    assert_eq!(audit.append_once("b", vec![7]).await.unwrap(), pos(3));
+    assert_eq!(replay(&store, 4).await, [4]);
+}
+
+#[tokio::test]
+async fn wrong_fragment_size_in_a_snapshot_stops_retirement() {
+    let (_, store, peer) = setup().await;
+    let manifest = peer.manifest_and_witness().await.unwrap().manifest;
+    let path = format!("{PREFIX}/{}", manifest.snapshots[0].path_to_snapshot);
+    let mut snapshot: Snapshot = serde_json::from_slice(&store.get(&path).await.unwrap()).unwrap();
+    snapshot.fragments[1].num_bytes += 1;
+    store
+        .put_bytes(
+            &path,
+            serde_json::to_vec(&snapshot).unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    advance_cursor(&peer, 4).await;
+    assert!(peer
+        .garbage_collect(&Default::default(), None)
+        .await
+        .is_err());
+    assert_eq!(
+        peer.reader(Default::default())
+            .await
+            .unwrap()
+            .oldest_position()
+            .await
+            .unwrap(),
+        pos(1)
+    );
+}
+
+#[tokio::test]
+async fn partial_collection_preserves_coverage_for_pending_overflow_claims() {
+    use aws_lc_rs::digest::{digest, SHA256};
+    let (gate, store) = network();
+    let owner = open(&store, "owner").await;
+    owner.append(vec![0]).await.unwrap();
+    let keys: Vec<_> = (0..)
+        .map(|i| i.to_string())
+        .filter(|key| digest(&SHA256, key.as_bytes()).as_ref()[0] >> 2 == 0)
+        .take(129)
+        .map(|key| (key, vec![1]))
+        .collect();
+    drop(
+        gate.hold(At::Published, owner.append_keyed(keys.clone()))
+            .await,
+    );
+    drop(owner);
+    let helper = open(&store, "helper").await;
+    helper.append(vec![2]).await.unwrap();
+    collect(&helper, 2).await;
+    assert_eq!(
+        s3wal::testing::coverage(&helper.manifest_and_witness().await.unwrap().manifest),
+        s3wal::testing::ReceiptCoverage::Range(1)
+    );
+    collect(&helper, 131).await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(
+        audit.append_keyed(keys).await.unwrap(),
+        (2..131).map(pos).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_previous_completion_and_one_helped_member_cannot_certify_a_crashed_batch() {
+    let (gate, store) = network();
+    let owner = open(&store, "owner").await;
+    owner.append_once("previous", vec![0]).await.unwrap();
+    drop(
+        gate.hold(
+            At::Published,
+            owner.append_keyed(vec![("a", vec![1]), ("b", vec![2])]),
+        )
+        .await,
+    );
+    // The local proof still names the previous manifest. Resolving just
+    // "a" must not suppress checks for "b" in this or any later root.
+    let helper = open(&store, "helper").await;
+    assert_eq!(helper.append_once("a", vec![1]).await.unwrap(), pos(2));
+    assert_eq!(helper.append_once("next", vec![3]).await.unwrap(), pos(4));
+    let root = helper
+        .reader(Default::default())
+        .await
+        .unwrap()
+        .manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        s3wal::testing::coverage(&root),
+        s3wal::testing::ReceiptCoverage::Range(_)
+    ));
+    collect(&helper, 5).await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(3));
+    assert_eq!(audit.append(vec![4]).await.unwrap(), pos(5));
+}
+
+#[tokio::test]
+async fn partial_gc_narrows_a_range_only_with_a_proven_remaining_tail() {
+    for completed in [false, true] {
+        let (gate, store) = network();
+        let owner = open(&store, "first").await;
+        owner.append_once("old", vec![0]).await.unwrap();
+        // Keep Storage shared across writers. The new handle has no local
+        // proof of the first publication even when its manifest is unchanged.
+        let writer = open(&store, "second").await;
+        let batch = writer.append_keyed(vec![("a", vec![1]), ("b", vec![2])]);
+        if completed {
+            batch.await.unwrap();
+        } else {
+            drop(gate.hold(At::Published, batch).await);
+        }
+        let reader = writer.reader(Default::default()).await.unwrap();
+        let root = reader.manifest().await.unwrap().unwrap();
+        let s3wal::testing::ReceiptCoverage::Range(mask) = s3wal::testing::coverage(&root) else {
+            panic!("expected coverage for both fragments")
+        };
+        collect(&writer, 2).await;
+        let rest = reader.manifest().await.unwrap().unwrap();
+        assert_eq!(
+            s3wal::testing::coverage(&rest),
+            if completed {
+                s3wal::testing::ReceiptCoverage::Clean
+            } else {
+                s3wal::testing::ReceiptCoverage::Tail(mask)
+            }
+        );
+        collect(&writer, 4).await;
+        let audit = open(&store, "audit").await;
+        assert_eq!(audit.append_once("a", vec![1]).await.unwrap(), pos(2));
+        assert_eq!(audit.append_once("b", vec![2]).await.unwrap(), pos(3));
+        assert_eq!(audit.append_once("old", vec![0]).await.unwrap(), pos(1));
+    }
+}
+
+#[tokio::test]
+async fn gc_reserves_the_new_tail_when_a_writer_publishes_during_repair() {
+    let (gate, store) = network();
+    let owner = open(&store, "owner").await;
+    owner.append(vec![1]).await.unwrap();
+    collect(&owner, 2).await; // Leave an expired reservation in the registry.
+    drop(
+        gate.hold(At::Published, owner.append_once("old", vec![2]))
+            .await,
+    );
+    let collector = open(&store, "collector").await;
+    advance_cursor(&collector, 3).await;
+    let gc = Default::default();
+    let repair = gate
+        .hold(
+            At::BeforeReceiptUpdate,
+            collector.garbage_collect(&gc, None),
+        )
+        .await;
+
+    // The old plan would empty the log. Interrupt a new publication so
+    // the collector must keep both its fragment and its pending coverage.
+    let peer = open(&store, "peer").await;
+    drop(
+        gate.hold(At::Published, peer.append_once("new", vec![3]))
+            .await,
+    );
+    gate.resume.notify_one();
+    let publish = gate.hold(At::BeforeManifest, repair).await;
+    let reader = peer.reader(Default::default()).await.unwrap();
+    assert!(matches!(
+        reader
+            .update_intrinsic_cursor(pos(2), 2, "late", true)
+            .await,
+        Err(s3wal::Error::Backoff)
+    ));
+    gate.resume.notify_one();
+    publish.await.unwrap();
+    assert_eq!(replay(&store, 3).await, [3]);
+    assert!(matches!(
+        s3wal::testing::coverage(&reader.manifest().await.unwrap().unwrap()),
+        s3wal::testing::ReceiptCoverage::Tail(_)
+    ));
+    // The same handle must allocate after the adopted fragment.
+    assert_eq!(collector.append(vec![4]).await.unwrap(), pos(4));
+    collect(&collector, 5).await;
+    let audit = open(&store, "audit").await;
+    assert_eq!(audit.append_once("old", vec![2]).await.unwrap(), pos(2));
+    assert_eq!(audit.append_once("new", vec![3]).await.unwrap(), pos(3));
+    assert_eq!(audit.append(vec![5]).await.unwrap(), pos(5));
+}

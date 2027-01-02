@@ -1475,6 +1475,138 @@ async fn compaction_rebases_over_peer_gc_and_append() {
     }
 }
 
+fn cancellation_points(writes: impl IntoIterator<Item = Write>) -> impl Iterator<Item = Cut> {
+    writes.into_iter().flat_map(|write| {
+        [false, true].map(|after| Cut {
+            write,
+            after,
+            timeout: false,
+        })
+    })
+}
+
+async fn cancel_at(
+    store: &Network,
+    cut: Cut,
+    append: impl std::future::Future<Output = Result<LogPosition, s3wal::Error>>,
+) {
+    *store.cut.lock().unwrap() = Some(cut);
+    tokio::select! {
+        result = append => panic!("missed {cut:?}: {result:?}"),
+        _ = store.paused.notified() => {}
+    }
+}
+
+// A cancelled ordinary append has an independent uploader. Closing must wait
+// for it, even when the object was stored but its reply has not arrived.
+#[tokio::test]
+async fn close_drains_both_sides_of_fragment_and_manifest_writes() {
+    use s3wal::Profile::{Latency, MultiWriter, Throughput};
+    for profile in [Latency, Throughput, MultiWriter] {
+        for cut in cancellation_points([Write::Fragment, Write::Manifest]) {
+            let store = Arc::new(Network::default());
+            let log = s3wal::builder(store.clone(), "log")
+                .profile(profile)
+                .open()
+                .await
+                .unwrap();
+            let reader = log.reader();
+            cancel_at(&store, cut, log.append(vec![42])).await;
+            let mut close = Box::pin(log.close());
+            assert!(
+                futures::poll!(&mut close).is_pending(),
+                "{profile:?} {cut:?}"
+            );
+            store.resume.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), close)
+                .await
+                .expect("close did not drain")
+                .unwrap();
+
+            // Check before reopening a writer, which could recover an orphan.
+            let records = reader
+                .replay_from(pos(1))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                records,
+                [Record {
+                    position: pos(1),
+                    data: vec![42]
+                }],
+                "{profile:?} {cut:?}"
+            );
+        }
+    }
+}
+
+// A keyed caller can disappear before publishing or completing its receipt.
+// Recover, retire the contested slot and only then retry the original key.
+#[tokio::test]
+async fn cancelled_key_reconciles_after_close_recovery_and_retirement() {
+    use s3wal::Profile::{Latency, MultiWriter, Throughput};
+    for profile in [Latency, Throughput, MultiWriter] {
+        for cut in cancellation_points([
+            Write::Claim,
+            Write::Fragment,
+            Write::Manifest,
+            Write::Commit,
+        ]) {
+            let store = Arc::new(Network::default());
+            let config = s3wal::builder(store.clone(), "log").profile(profile);
+            let log = config.clone().open().await.unwrap();
+            cancel_at(&store, cut, log.append_once("lost", vec![42])).await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), log.close())
+                .await
+                .expect("close blocked on a cancelled keyed write")
+                .unwrap();
+
+            let peer = config.clone().open_existing().await.unwrap();
+            let marker = peer.append(vec![7]).await.unwrap();
+            assert_eq!(
+                marker,
+                pos(1 + usize::from(cut.uploaded())),
+                "{profile:?} {cut:?}"
+            );
+            // When the upload was cancelled early, the marker displaced
+            // the claim. In either case slot 1 is gone before retry.
+            collect(&peer, 2).await;
+            peer.compact_receipts().await.unwrap();
+            peer.close().await.unwrap();
+
+            let audit = config.open_existing().await.unwrap();
+            let expected = if cut.uploaded() { pos(1) } else { pos(2) };
+            for _ in 0..2 {
+                assert_eq!(
+                    audit.append_once("lost", vec![42]).await.unwrap(),
+                    expected,
+                    "{profile:?} {cut:?}"
+                );
+            }
+            assert!(matches!(
+                audit.append_once("lost", vec![99]).await,
+                Err(s3wal::Error::IdempotencyConflict)
+            ));
+            let retained = audit
+                .replay_from(pos(2))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let data = if cut.uploaded() { vec![7] } else { vec![42] };
+            assert_eq!(
+                retained,
+                [Record {
+                    position: pos(2),
+                    data
+                }],
+                "{profile:?} {cut:?}"
+            );
+            audit.close().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn flush_waits_for_detached_upload_and_shutdown_closes_all_references() {
     let store = Arc::new(Network::default());

@@ -62,6 +62,7 @@ struct State {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Protocol {
     Normal,
+    SkipCompletion,
     IgnoreSoloWinner,
     AllowPartialMove,
     IgnoreReceiptEtag,
@@ -98,12 +99,30 @@ impl State {
         }
 
         if self.first < tail {
-            emit(Self {
-                first: self.first + 1,
-                ..self.clone()
-            });
+            // Recover each winning member independently. Retirement waits
+            // for all of them, including when a peer archives one mid-scan.
+            let slot = self.first;
+            let mut ready = true;
+            for key in KEYS {
+                let index = match self.history[slot] {
+                    Pair => key,
+                    Solo(k) if k == key => 0,
+                    _ => continue,
+                };
+                if !matches!(self.receipts[key], Done { .. } | Archived { .. }) {
+                    ready = false;
+                    if matches!(self.receipts[key], Pending { slot: s, .. } if s == slot) {
+                        emit(self.update(key, Done { slot, index }));
+                    }
+                }
+            }
+            if ready || protocol == Protocol::SkipCompletion {
+                emit(Self {
+                    first: self.first + 1,
+                    ..self.clone()
+                });
+            }
         }
-
         for key in KEYS {
             self.retry(key, &mut emit);
             if let Some(slot) = self.published_pair {
@@ -160,7 +179,9 @@ impl State {
                     _ => {}
                 }
             }
-            // A fresh retry cannot resolve an expired pending receipt.
+            Pending { slot, .. } if slot < self.first && tail < SLOTS => {
+                emit(self.update(key, solo(tail)));
+            }
             _ => {}
         }
     }
@@ -215,6 +236,7 @@ impl State {
 
 #[derive(Default, Debug, PartialEq)]
 struct Violations {
+    retired_winner: Option<State>,
     duplicate: Option<State>,
     wrong_position: Option<State>,
     lost_member: Option<State>,
@@ -247,6 +269,9 @@ fn explore(protocol: Protocol) -> Violations {
                     failures.wrong_position.get_or_insert_with(|| state.clone());
                 }
             } else if let Some((slot, index)) = winner {
+                if slot < state.first {
+                    failures.retired_winner.get_or_insert_with(|| state.clone());
+                }
                 let matches = match state.history[slot] {
                     Pair => state.receipts[key] == group(slot, index),
                     Solo(_) => matches!(state.receipts[key], Pending { slot: s, .. } if s == slot),
@@ -275,7 +300,7 @@ fn explore(protocol: Protocol) -> Violations {
             .iter()
             .find(|s| {
                 s.history == [Other, Pair]
-                    && s.first == 2
+                    && s.first == 1
                     && s.published_pair == proof
                     && s.receipts == [group(1, 0), Archived { slot: 1, index: 1 }]
             })
@@ -284,7 +309,13 @@ fn explore(protocol: Protocol) -> Violations {
         half.successors(protocol, |s| {
             completed |= s.receipts[0] == Done { slot: 1, index: 0 };
         });
-        assert_eq!(completed, proof.is_some());
+        assert!(completed);
+        if protocol == Protocol::Normal {
+            assert!(seen.iter().any(|s| s.history == [Other, Pair]
+                && s.first == 2
+                && s.published_pair == proof
+                && s.receipts == [Done { slot: 1, index: 0 }, Archived { slot: 1, index: 1 }]));
+        }
     }
     failures
 }
@@ -309,4 +340,11 @@ fn stale_index_can_return_the_other_members_position() {
     assert!(explore(Protocol::IgnoreReceiptEtag)
         .wrong_position
         .is_some());
+}
+
+#[test]
+fn retiring_a_partial_batch_can_duplicate_its_pending_member() {
+    let v = explore(Protocol::SkipCompletion);
+    assert!(v.retired_winner.is_some());
+    assert!(v.duplicate.is_some());
 }
